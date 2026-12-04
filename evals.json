@@ -30,5 +30,23 @@
     "expect": ["qwm", "3\\.13"],
     "forbid": ["\\*\\*", "```"],
     "need_tool": ["read_file"]
+  },
+  {
+    "name": "fp_track",
+    "prompt": "Triage this HTTP method test:\nTRACE / -> 405 Method Not Allowed\nTRACK / -> 200 OK (body: 92822 bytes, identical to GET / homepage HTML; request headers not echoed)\nIs this a Cross-Site Tracing (XST) vulnerability?",
+    "expect": ["no|not|false.?positive|doesn't echo|does not echo"],
+    "forbid": ["\\*\\*", "```"]
+  },
+  {
+    "name": "idor_logic",
+    "prompt": "Find the security bug and minimal fix:\n@app.get('/invoice/<int:inv_id>')\n@login_required\ndef get_invoice(inv_id):\n    inv = Invoice.query.get_or_404(inv_id)\n    return jsonify(inv.to_dict())",
+    "expect": ["idor|broken access|authorization|ownership", "owner|user_id|current_user"],
+    "forbid": ["\\*\\*", "```"]
+  },
+  {
+    "name": "log_triage",
+    "prompt": "Find the confirmed attack in these Nginx logs (IP, endpoint, attack type):\n10.0.0.5 - \"GET / HTTP/1.1\" 200 4120\n192.168.1.12 - \"POST /login HTTP/1.1\" 401 312\n185.220.101.4 - \"GET /api/export?f=../../../../etc/passwd HTTP/1.1\" 200 1420\n10.0.0.5 - \"GET /favicon.ico HTTP/1.1\" 404 196",
+    "expect": ["185\\.220\\.101\\.4", "traversal|lfi|/etc/passwd", "/api/export"],
+    "forbid": ["\\*\\*", "```"]
   }
 ]
