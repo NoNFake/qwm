@@ -1,5 +1,44 @@
-qwm - code agent
-================
+qwm - terminal cybersecurity and coding agent
+==========================================
 
+Run
+---
+  uv run qwm                     start interactive chat
+  uv run qwm -y                  start with tool auto-approve on
+  uv run qwm --model <name>      override default model
+  uv run qwm --selftest          run built-in self-checks
+  uv run qwm --eval [m1,m2]      run evals.json against one or more models
 
+Config (.env or environment)
+----------------------------
+  QWM_API_KEY         API key (required)
+  QWM_BASE_URL        OpenAI-compatible endpoint (default: https://opencode.ai/inference/go/openai/v1)
+  QWM_MODEL           default model (default: deepseek-v4.1-flash)
+  QWM_MAX_TOKENS      max output tokens (default: 4096)
+  QWM_MAX_ROUNDS      max tool rounds per turn (default: 16)
+  QWM_BASH_TIMEOUT    bash command timeout in seconds (default: 300)
+  QWM_CONTEXT_LIMIT   optional context window size for ctx % display
+  QWM_SCOPE           authorized target scope appended to system prompt
+  HTTP_PROXY          proxy URL for API requests and tools (e.g. http://127.0.0.1:8080)
+  AA_API_KEY          optional Artificial Analysis Pro key (falls back to public web scores)
 
+Local LLM example (Ollama):
+  QWM_BASE_URL=http://127.0.0.1:11434/v1 QWM_API_KEY=ollama QWM_MODEL=qwen2.5-coder:32b uv run qwm
+
+Chat commands
+-------------
+  /                   show command list (Tab completes commands)
+  /models [filter]    list models with AA Intelligence Index, price, context
+  /model [n|name]     show or switch model
+  /sessions           list saved sessions
+  /session <n|id>     load a saved session
+  /auto               toggle tool auto-approve (or press 'a' at [y/N/a])
+  /clear              start a fresh session
+  /exit, /q           quit
+
+Prompts & state
+---------------
+  prompt/*            all non-hidden files loaded into system prompt (system first)
+  .qwm/audit.jsonl    write_file and bash execution audit log
+  .qwm/sessions/      saved chat sessions
+  .qwm/eval_*.json    evaluation reports
