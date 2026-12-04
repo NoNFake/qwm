@@ -147,7 +147,8 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT) -> None:
     stats = {"cost": 0.0, "ctx": 0, "auto": auto, "effort": effort}
     models_cache: list[dict] = []
     sessions_cache: list[dict] = []
-    print(f"qwm · {model} · /models /model /sessions /session /auto /clear /exit /q")
+    eff_tag = f" ({effort})" if effort and effort != "off" else ""
+    print(f"qwm · {model}{eff_tag} · /models /model /effort /sessions /session /auto /clear /exit /q")
 
     async def ask(question: str) -> bool:
         if stats["auto"]:
@@ -323,7 +324,7 @@ def main() -> None:
     if args.eval is not None:
         from .eval import run_eval
         models = [m.strip() for m in args.eval.split(",") if m.strip()] or [args.model]
-        asyncio.run(run_eval(SYSTEM, models))
+        asyncio.run(run_eval(SYSTEM, models, args.effort))
         return
     try:
         asyncio.run(loop(args.model, args.yes, args.effort))

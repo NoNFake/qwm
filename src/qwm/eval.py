@@ -23,7 +23,7 @@ def check_case(case: dict, text: str, tools_used: list[str]) -> list[str]:
     return errs
 
 
-async def _eval_case(session, system: str, model: str, case: dict) -> dict:
+async def _eval_case(session, system: str, model: str, case: dict, effort: str = "") -> dict:
     msgs = ([{"role": "system", "content": system}] if system else []) + [
         {"role": "user", "content": case["prompt"]}
     ]
@@ -37,7 +37,7 @@ async def _eval_case(session, system: str, model: str, case: dict) -> dict:
         return False
 
     for _ in range(4):
-        reply = await stream(session, msgs, tools=SCHEMAS, sid=sid, model=model, emit=lambda *_: None)
+        reply = await stream(session, msgs, tools=SCHEMAS, sid=sid, model=model, effort=effort, emit=lambda *_: None)
         u = reply.usage or {}
         cost += u.get("opencode", {}).get("allowance", 0)
         in_tok += u.get("prompt_tokens", 0)
@@ -69,16 +69,18 @@ async def _eval_case(session, system: str, model: str, case: dict) -> dict:
     }
 
 
-async def run_eval(system: str, models: list[str], path: Path = Path("evals.json")) -> None:
+async def run_eval(system: str, models: list[str], effort: str = "", path: Path = Path("evals.json")) -> None:
     cases = json.loads(path.read_text(encoding="utf-8"))
     report = []
+    eff = effort if effort and effort != "off" else ""
     async with aiohttp.ClientSession(trust_env=True) as session:
         for model in models:
-            print(f"\n=== {model} ===")
+            tag = f"{model} ({eff})" if eff else model
+            print(f"\n=== {tag} ===")
             results = []
             for c in cases:
                 try:
-                    r = await _eval_case(session, system, model, c)
+                    r = await _eval_case(session, system, model, c, eff)
                 except Exception as e:
                     r = {"name": c["name"], "ok": False, "errs": [str(e)], "cost": 0.0, "in": 0, "out": 0, "elapsed": 0.0}
                 status = "PASS" if r["ok"] else f"FAIL ({', '.join(r['errs'])})"
@@ -89,8 +91,8 @@ async def run_eval(system: str, models: list[str], path: Path = Path("evals.json
             tot_in = sum(r["in"] for r in results)
             tot_out = sum(r["out"] for r in results)
             tot_t = sum(r["elapsed"] for r in results)
-            print(f"SUM {model}: {passed}/{len(results)} pass · ${tot_cost:.5f} · {tot_in} in / {tot_out} out · {tot_t:.1f}s")
-            report.append({"model": model, "passed": passed, "total": len(results), "cost": tot_cost, "cases": results})
+            print(f"SUM {tag}: {passed}/{len(results)} pass · ${tot_cost:.5f} · {tot_in} in / {tot_out} out · {tot_t:.1f}s")
+            report.append({"model": model, "effort": eff or "default", "passed": passed, "total": len(results), "cost": tot_cost, "cases": results})
 
     out = Path.cwd() / ".qwm" / f"eval_{int(time.time())}.json"
     out.parent.mkdir(parents=True, exist_ok=True)

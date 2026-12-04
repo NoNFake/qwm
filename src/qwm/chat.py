@@ -18,6 +18,7 @@ class Reply:
     elapsed: float
     ttft: float
     model: str = ""
+    effort: str = ""
 
 
 
@@ -35,9 +36,10 @@ class Reply:
         ctx = f"ctx {inp}/{lim} ({inp * 100 // lim}%)" if lim > 0 else f"ctx {inp}"
         cost = o.get("allowance", 0)
         sum_s = f" (sum ${session_cost:.4f})" if session_cost > 0 else ""
+        tag = f"{self.model} ({self.effort})" if self.effort else self.model
 
         return (
-            f"{self.model} · {self.elapsed:.1f}s · {out} out ({think} reasoning)"
+            f"{tag} · {self.elapsed:.1f}s · {out} out ({think} reasoning)"
             f" · {ctx} · cache {cache}"
             f" · {speed:.0f} tok/s · ttft {self.ttft:.1f}s"
             f" · ${cost:.6f} (${o.get('list_cost', 0):.6f}){sum_s}"
@@ -148,6 +150,7 @@ async def stream(
         elapsed=time.monotonic() - t0,
         ttft=ttft,
         model=payload["model"],
+        effort=payload.get("reasoning_effort", ""),
     )
 
 
