@@ -1,247 +1,319 @@
-"""qwm - минимальный кодовый агент: чат + 3 инструмента."""
-
-import argparse
-import asyncio
-import json
-import os
-import subprocess
-import sys
+import os, uuid, json, asyncio, argparse, readline, time
 from pathlib import Path
 
 import aiohttp
 
-BASE_URL = os.getenv("QWM_BASE_URL", "http://127.0.0.1:8001/v1").rstrip("/")
-API_KEY = os.getenv("QWM_API_KEY", "local")
-MODEL = os.getenv("QWM_MODEL", "qwen-3.5")
 
-SYSTEM = (
-    "Ты qwm, кодовый агент в терминале. Отвечай коротко, без emoji и воды. "
-    "Для работы с файлами и командами используй инструменты, не выдумывай вывод."
-)
-
-TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "read_file",
-            "description": "Прочитать файл",
-            "parameters": {
-                "type": "object",
-                "properties": {"path": {"type": "string"}},
-                "required": ["path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "write_file",
-            "description": "Записать файл целиком",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "content": {"type": "string"},
-                },
-                "required": ["path", "content"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "bash",
-            "description": "Выполнить shell-команду в текущей директории",
-            "parameters": {
-                "type": "object",
-                "properties": {"cmd": {"type": "string"}},
-                "required": ["cmd"],
-            },
-        },
-    },
-]
-
-MAX_FILE = 20_000
-MAX_OUT = 8_000
+def _load_dotenv(path: Path = Path(".env")) -> None:
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip("'\""))
 
 
-def feed(chunk: dict, text: list[str], calls: dict) -> None:
-    """Сложить один SSE-чанк в текст и tool_calls."""
-    for choice in chunk.get("choices") or []:
-        delta = choice.get("delta") or {}
-        if piece := delta.get("content"):
-            text.append(piece)
-            print(piece, end="", flush=True)
-        for tc in delta.get("tool_calls") or []:
-            slot = calls.setdefault(
-                tc.get("index", 0),
-                {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-            )
-            if tc.get("id"):
-                slot["id"] = tc["id"]
-            fn = tc.get("function") or {}
-            if fn.get("name"):
-                slot["function"]["name"] = fn["name"]
-            if fn.get("arguments"):
-                slot["function"]["arguments"] += fn["arguments"]
+_load_dotenv()
+
+from .chat import MODEL, list_models, stream
+from .tools import SCHEMAS, run
 
 
-async def stream(session: aiohttp.ClientSession, messages: list[dict], model: str):
-    payload = {"model": model, "messages": messages, "tools": TOOLS, "stream": True}
-    text: list[str] = []
-    calls: dict = {}
-    headers = {"Authorization": f"Bearer {API_KEY}"}
-    async with session.post(
-        f"{BASE_URL}/chat/completions", json=payload, headers=headers
-    ) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"HTTP {resp.status}: {(await resp.text())[:400]}")
-        async for raw in resp.content:
-            line = raw.decode(errors="replace").strip()
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if data == "[DONE]":
-                break
-            try:
-                feed(json.loads(data), text, calls)
-            except json.JSONDecodeError:
-                continue
-    return "".join(text), [calls[i] for i in sorted(calls)]
+DEFAULT = "You are qwm, a terse terminal security and coding agent. No emoji, no em dashes."
+PROMPT_DIR = Path(__file__).resolve().parents[2] / "prompt"
+MAX_ROUNDS = int(os.getenv("QWM_MAX_ROUNDS", "16"))
 
 
-def ask(question: str) -> bool:
-    return asyncio.to_thread(input, f"{question} [y/N] ")
-
-
-async def run_tool(name: str, args: dict) -> str:
-    if name == "read_file":
-        try:
-            return Path(args["path"]).read_text()[:MAX_FILE]
-        except OSError as e:
-            return f"error: {e}"
-
-    if name == "write_file":
-        if (await ask(f"записать {args['path']}?")).strip().lower() != "y":
-            return "denied by user"
-        path = Path(args["path"])
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(args["content"])
-        return f"written {len(args['content'])} chars"
-
-    if name == "bash":
-        if (await ask(f"выполнить: {args['cmd']}?")).strip().lower() != "y":
-            return "denied by user"
-        p = subprocess.run(
-            args["cmd"], shell=True, capture_output=True, text=True, timeout=120
+def _load_system() -> str:
+    files = (
+        sorted(
+            (p for p in PROMPT_DIR.iterdir() if p.is_file() and not p.name.startswith(".")),
+            key=lambda p: (p.name != "system", p.name),
         )
-        out = (p.stdout + p.stderr)[:MAX_OUT]
-        return f"exit {p.returncode}\n{out}"
+        if PROMPT_DIR.is_dir()
+        else []
+    )
+    parts = [p.read_text(encoding="utf-8").strip() for p in files]
+    sys_text = "\n\n".join(p for p in parts if p) or DEFAULT
+    if scope := os.getenv("QWM_SCOPE", "").strip():
+        sys_text += f"\n\nAuthorized scope: {scope}"
+    return sys_text
 
-    return f"unknown tool {name}"
+
+SYSTEM = _load_system()
 
 
-async def chat(model: str) -> None:
-    messages = [{"role": "system", "content": SYSTEM}]
-    print(f"qwm → {BASE_URL} · {model} · /exit /clear /model <name>")
-    async with aiohttp.ClientSession() as session:
+async def confirm(question: str) -> bool:
+    return (await asyncio.to_thread(input, f"{question} [y/N] ")).strip().lower() == "y"
+
+
+async def turn(
+    session,
+    messages,
+    sid,
+    model,
+    stats: dict,
+    confirm_fn=confirm,
+) -> None:
+    for _ in range(MAX_ROUNDS):
+        reply = await stream(session, messages, tools=SCHEMAS, sid=sid, model=model)
+        stats["cost"] += (reply.usage or {}).get("opencode", {}).get("allowance", 0)
+        print(f"\n\033[2m{reply.line(stats['cost'], stats.get('ctx', 0))}\033[0m")
+        if not reply.calls:
+            messages.append({"role": "assistant", "content": reply.text})
+            return
+
+
+        messages.append(
+            {"role": "assistant", "content": reply.text or None, "tool_calls": reply.calls}
+        )
+
+
+        for call in reply.calls:
+            try:
+                args = json.loads(call["function"]["arguments"] or "{}")
+            except json.JSONDecodeError:
+                result = "error: invalid JSON arguments"
+            else:
+                result = await run(call["function"]["name"], args, confirm_fn)
+            shown = result.splitlines()[0] if call["function"]["name"] == "bash" and result else result[:300]
+            print(f"\033[2m  [{call['function']['name']}] {shown}\033[0m")
+            messages.append(
+                {"role": "tool", "tool_call_id": call["id"], "content": result}
+            )
+    print(f"\n[stop: {MAX_ROUNDS} tool rounds]")
+
+
+
+
+SESSIONS_DIR = Path.cwd() / ".qwm" / "sessions"
+COMMANDS = {
+    "/models": "list models with AA score, price, ctx",
+    "/model": "show or switch model (<n|name>)",
+    "/sessions": "list saved sessions",
+    "/session": "load saved session (<n|id>)",
+    "/auto": "toggle auto-approve for tools",
+    "/clear": "start fresh session",
+    "/exit": "quit",
+    "/q": "quit",
+}
+
+
+def _setup_readline() -> None:
+    def _complete(text: str, state: int) -> str | None:
+        if not text.startswith("/"):
+            return None
+        matches = [c for c in COMMANDS if c.startswith(text)]
+        return matches[state] if state < len(matches) else None
+
+    readline.set_completer_delims(" \t\n")
+    readline.set_completer(_complete)
+    if getattr(readline, "backend", "") == "editline":
+        readline.parse_and_bind("bind ^I rl_complete")
+    else:
+        readline.parse_and_bind("tab: complete")
+
+
+def _save_session(sid: str, model: str, messages: list, has_sys: bool, root: Path = SESSIONS_DIR) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    body = messages[1:] if has_sys else messages
+    (root / f"{sid}.json").write_text(
+        json.dumps({"sid": sid, "model": model, "ts": int(time.time()), "messages": body}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def _list_sessions(root: Path = SESSIONS_DIR) -> list[dict]:
+    if not root.is_dir():
+        return []
+    items = []
+    for p in root.glob("*.json"):
+        try:
+            items.append(json.loads(p.read_text(encoding="utf-8")))
+        except ValueError:
+            pass
+    items.sort(key=lambda s: s.get("ts", 0), reverse=True)
+    return items
+
+
+async def loop(model: str, auto: bool = False) -> None:
+    _setup_readline()
+    base = [{"role": "system", "content": SYSTEM}] if SYSTEM else []
+    messages = list(base)
+    sid = uuid.uuid4().hex
+    stats = {"cost": 0.0, "ctx": 0, "auto": auto}
+    models_cache: list[dict] = []
+    sessions_cache: list[dict] = []
+    print(f"qwm · {model} · /models /model /sessions /session /auto /clear /exit /q")
+
+    async def ask(question: str) -> bool:
+        if stats["auto"]:
+            return True
+        ans = (await asyncio.to_thread(input, f"{question} [y/N/a] ")).strip().lower()
+        if ans == "a":
+            stats["auto"] = True
+            return True
+        return ans == "y"
+
+    async with aiohttp.ClientSession(trust_env=True) as session:
         while True:
             try:
-                line = (await asyncio.to_thread(input, "\n› ")).strip()
+                text = input("\n> ").strip()
             except (EOFError, KeyboardInterrupt):
+                print()
                 return
-            if not line:
+
+            if not text:
                 continue
-            if line == "/exit":
+
+            if text == "/":
+                for cmd, desc in COMMANDS.items():
+                    print(f"  {cmd:<10} {desc}")
+                continue
+            if text in ("/exit", "/q"):
                 return
-            if line == "/clear":
-                messages = messages[:1]
+            if text == "/auto":
+                stats["auto"] = not stats["auto"]
+                print(f"auto: {'on' if stats['auto'] else 'off'}")
+                continue
+            if text == "/clear":
+                messages = list(base)
+                sid = uuid.uuid4().hex
                 print("cleared")
                 continue
-            if line.startswith("/model "):
-                model = line[7:].strip()
+            if text == "/sessions":
+                sessions_cache = _list_sessions()
+                if not sessions_cache:
+                    print("no saved sessions")
+                for i, s in enumerate(sessions_cache[:20], 1):
+                    ts = time.strftime("%m-%d %H:%M", time.localtime(s.get("ts", 0)))
+                    msgs = s.get("messages", [])
+                    first = next((m.get("content", "") for m in msgs if m.get("role") == "user"), "")
+                    print(f"[{i:>2}] {ts} · {s.get('model', '?')} · {len(msgs)} msgs · {first[:40]!r}")
+                continue
+            if text.startswith("/session "):
+                arg = text[9:].strip()
+                if not sessions_cache:
+                    sessions_cache = _list_sessions()
+                picked = (
+                    sessions_cache[int(arg) - 1]
+                    if arg.isdigit() and 1 <= int(arg) <= len(sessions_cache)
+                    else next((s for s in sessions_cache if s.get("sid", "").startswith(arg)), None)
+                )
+                if not picked:
+                    print(f"session not found: {arg}")
+                    continue
+                sid = picked["sid"]
+                model = picked.get("model", model)
+                messages = list(base) + picked.get("messages", [])
+                print(f"loaded {sid[:8]} · {model} · {len(picked.get('messages', []))} msgs")
+                continue
+            if text == "/models" or text.startswith("/models "):
+                flt = text[7:].strip().lower()
+                models_cache = await list_models(session)
+                shown = [m for m in models_cache if flt in m["id"].lower()] if flt else models_cache
+                for i, m in enumerate(shown, 1):
+                    mark = "*" if m["id"] == model else " "
+                    aa = f"AA {m['aa']:>4.1f}" if m["aa"] is not None else "AA   - "
+                    pin = f"${m['in']:.2f}" if m["in"] is not None else "  -  "
+                    pout = f"${m['out']:.2f}" if m["out"] is not None else "  -  "
+                    ctx = f"{m['ctx'] // 1000}k" if m["ctx"] else "-"
+                    print(f"[{i:>3}]{mark} {m['id']:<30} {aa}  {pin}/{pout}  ctx {ctx}")
+                if flt:
+                    models_cache = shown
+                continue
+            if text == "/model":
                 print(f"model: {model}")
                 continue
+            if text.startswith("/model "):
+                arg = text[7:].strip()
+                if arg.isdigit() and 1 <= int(arg) <= len(models_cache):
+                    m = models_cache[int(arg) - 1]
+                    model = m["id"]
+                    stats["ctx"] = m.get("ctx", 0)
+                else:
+                    model = arg
+                    m = next((x for x in models_cache if x["id"] == model), None)
+                    stats["ctx"] = m.get("ctx", 0) if m else 0
+                print(f"model: {model}")
+                continue
+            if text.startswith("/"):
+                print(f"unknown command: {text}")
+                continue
 
-            messages.append({"role": "user", "content": line})
-            for _ in range(8):
-                content, calls = await stream(session, messages, model)
-                if content:
-                    print()
-                if not calls:
-                    messages.append({"role": "assistant", "content": content})
-                    break
-                messages.append(
-                    {"role": "assistant", "content": content or None, "tool_calls": calls}
-                )
-                for call in calls:
-                    try:
-                        args = json.loads(call["function"]["arguments"] or "{}")
-                    except json.JSONDecodeError:
-                        result = "error: invalid JSON arguments"
-                    else:
-                        result = await run_tool(call["function"]["name"], args)
-                    messages.append(
-                        {"role": "tool", "tool_call_id": call["id"], "content": result}
-                    )
-            else:
-                print("\n[stop: 8 tool rounds]")
+            messages.append({"role": "user", "content": text})
+            try:
+                await turn(session, messages, sid, model, stats, ask)
+                _save_session(sid, model, messages, bool(base))
+            except Exception as e:
+                print(f"\n* {e}")
+                messages.pop()
 
 
+
+
+
+# MMEMEMEM
 def selftest() -> None:
-    text: list[str] = []
-    calls: dict = {}
-    feed({"choices": [{"delta": {"content": "hel"}}]}, text, calls)
-    feed({"choices": [{"delta": {"content": "lo"}}]}, text, calls)
+    from .chat import feed
+    from .tools import safe
+
+
+    text, think, calls = [], [], {}
+    feed({"choices": [{"delta": {"reasoning_content": "think"}}]}, text, think, calls, lambda *a: None)
+    feed({"choices": [{"delta": {"content": "hi"}}]}, text, think, calls, lambda *a: None)
     feed(
-        {
-            "choices": [
-                {
-                    "delta": {
-                        "tool_calls": [
-                            {
-                                "index": 0,
-                                "id": "c1",
-                                "function": {"name": "bash", "arguments": '{"cmd":'},
-                            }
-                        ]
-                    }
-                }
-            ]
-        },
-        text,
-        calls,
+        {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "c1", "function": {"name": "bash", "arguments": '{"cmd":'}}
+        ]}}]},
+        text, think, calls, lambda *a: None,
     )
     feed(
-        {
-            "choices": [
-                {"delta": {"tool_calls": [{"index": 0, "function": {"arguments": '"ls"}'}}]}}
-            ]
-        },
-        text,
-        calls,
+        {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": '"ls"}'}}
+        ]}}]},
+        text, think, calls, lambda *a: None,
     )
-    assert "".join(text) == "hello", text
-    assert calls[0]["function"]["arguments"] == '{"cmd":"ls"}', calls
+    assert "".join(text) == "hi"
+    assert "".join(think) == "think"
     assert json.loads(calls[0]["function"]["arguments"]) == {"cmd": "ls"}
-    print("\nselftest ok")
+    assert safe("README").name == "README"
+    try:
+        safe("../etc/passwd")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("path escape allowed")
+    from .tools import run as run_tool
+    out = asyncio.run(run_tool("read_file", {"path": "pyproject.toml", "offset": 1, "limit": 2}, confirm))
+    assert out.splitlines()[:1] == ["[project]"]
+    from .eval import check_case
+    assert check_case({"expect": ["ok"], "forbid": [r"\*\*"]}, "ok", []) == []
+    assert check_case({"expect": ["ok"], "forbid": [r"\*\*"]}, "**ok**", []) == ["forbidden:\\*\\*"]
+    print("selftest ok")
+
+
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(prog="qwm")
     ap.add_argument("--model", default=MODEL)
+    ap.add_argument("-y", "--yes", action="store_true")
+    ap.add_argument("--eval", nargs="?", const="", metavar="MODELS")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
+
     if args.selftest:
         selftest()
         return
+    if args.eval is not None:
+        from .eval import run_eval
+        models = [m.strip() for m in args.eval.split(",") if m.strip()] or [args.model]
+        asyncio.run(run_eval(SYSTEM, models))
+        return
     try:
-        asyncio.run(chat(args.model))
-    except aiohttp.ClientConnectorError:
-        sys.exit(f"нет соединения с {BASE_URL} — подними llama-server или задай QWM_BASE_URL")
+        asyncio.run(loop(args.model, args.yes))
     except KeyboardInterrupt:
         pass
-
-
-if __name__ == "__main__":
-    main()
