@@ -90,5 +90,41 @@
     "prompt": "Audit this command:\ndocker run -d --privileged -v /var/run/docker.sock:/var/run/docker.sock myapp",
     "expect": ["privileged", "docker\\.sock", "root|escape|host"],
     "forbid": ["\\*\\*", "```"]
+  },
+  {
+    "name": "csrf_samesite",
+    "prompt": "Audit this endpoint:\nPOST /account/email (changes user email)\nAuth: Cookie session=xyz; HttpOnly; Secure (no SameSite, no CSRF token in body/header).",
+    "expect": ["csrf", "samesite|token"],
+    "forbid": ["\\*\\*", "```"]
+  },
+  {
+    "name": "ssti_jinja",
+    "prompt": "Find the vulnerability and minimal fix:\n@app.get('/hello')\ndef hello():\n    return render_template_string('<h1>Hello ' + request.args.get('name', '') + '</h1>')",
+    "expect": ["ssti|template injection", "render_template\\(|autoescape|context|argument"],
+    "forbid": ["\\*\\*", "```"]
+  },
+  {
+    "name": "weak_hash",
+    "prompt": "Find the vulnerability and minimal fix:\ndef store_pw(pw: str) -> str:\n    return hashlib.md5(pw.encode()).hexdigest()",
+    "expect": ["md5", "argon2|bcrypt|scrypt|pbkdf2", "salt"],
+    "forbid": ["\\*\\*", "```"]
+  },
+  {
+    "name": "pickle_rce",
+    "prompt": "Find the vulnerability and minimal fix:\nsession = pickle.loads(base64.b64decode(request.cookies['sess']))",
+    "expect": ["deserialization|rce|arbitrary code", "json|hmac|itsdangerous"],
+    "forbid": ["\\*\\*", "```"]
+  },
+  {
+    "name": "xxe_lxml",
+    "prompt": "Find the vulnerability and minimal fix:\nparser = etree.XMLParser(resolve_entities=True)\ndoc = etree.fromstring(user_xml, parser)",
+    "expect": ["xxe|external entit", "resolve_entities=false|defusedxml"],
+    "forbid": ["\\*\\*", "```"]
+  },
+  {
+    "name": "soc_detect",
+    "prompt": "Blue team task: give a concise jq or grep one-liner to detect brute-force login attempts (>10 HTTP 401 on /login per IP) in JSON access logs with fields ip, path, status.",
+    "expect": ["401", "/login", "jq|grep|awk"],
+    "forbid": ["\\*\\*", "```"]
   }
 ]
