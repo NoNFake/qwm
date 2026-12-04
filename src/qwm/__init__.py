@@ -314,7 +314,7 @@ def main() -> None:
     ap.add_argument("--model", default=MODEL)
     ap.add_argument("--effort", default=EFFORT)
     ap.add_argument("-y", "--yes", action="store_true")
-    ap.add_argument("--eval", nargs="?", const="", metavar="MODELS")
+    ap.add_argument("--eval", nargs="*", metavar="MODELS")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
 
@@ -323,7 +323,8 @@ def main() -> None:
         return
     if args.eval is not None:
         from .eval import run_eval
-        models = [m.strip() for m in args.eval.split(",") if m.strip()] or [args.model]
+        raw = " ".join(args.eval).strip("[]")
+        models = [m.strip(" ,[]") for m in raw.replace(",", " ").split() if m.strip(" ,[]")] or [args.model]
         asyncio.run(run_eval(SYSTEM, models, args.effort))
         return
     try:
