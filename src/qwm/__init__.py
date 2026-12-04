@@ -17,7 +17,7 @@ def _load_dotenv(path: Path = Path(".env")) -> None:
 
 _load_dotenv()
 
-from .chat import MODEL, list_models, stream
+from .chat import EFFORT, MODEL, list_models, stream
 from .tools import SCHEMAS, run
 
 
@@ -58,7 +58,7 @@ async def turn(
     confirm_fn=confirm,
 ) -> None:
     for _ in range(MAX_ROUNDS):
-        reply = await stream(session, messages, tools=SCHEMAS, sid=sid, model=model)
+        reply = await stream(session, messages, tools=SCHEMAS, sid=sid, model=model, effort=stats.get("effort"))
         stats["cost"] += (reply.usage or {}).get("opencode", {}).get("allowance", 0)
         print(f"\n\033[2m{reply.line(stats['cost'], stats.get('ctx', 0))}\033[0m")
         if not reply.calls:
@@ -92,6 +92,7 @@ SESSIONS_DIR = Path.cwd() / ".qwm" / "sessions"
 COMMANDS = {
     "/models": "list models with AA score, price, ctx",
     "/model": "show or switch model (<n|name>)",
+    "/effort": "set reasoning effort (low|medium|high|xhigh|max|off)",
     "/sessions": "list saved sessions",
     "/session": "load saved session (<n|id>)",
     "/auto": "toggle auto-approve for tools",
@@ -138,12 +139,12 @@ def _list_sessions(root: Path = SESSIONS_DIR) -> list[dict]:
     return items
 
 
-async def loop(model: str, auto: bool = False) -> None:
+async def loop(model: str, auto: bool = False, effort: str = EFFORT) -> None:
     _setup_readline()
     base = [{"role": "system", "content": SYSTEM}] if SYSTEM else []
     messages = list(base)
     sid = uuid.uuid4().hex
-    stats = {"cost": 0.0, "ctx": 0, "auto": auto}
+    stats = {"cost": 0.0, "ctx": 0, "auto": auto, "effort": effort}
     models_cache: list[dict] = []
     sessions_cache: list[dict] = []
     print(f"qwm · {model} · /models /model /sessions /session /auto /clear /exit /q")
@@ -224,6 +225,16 @@ async def loop(model: str, auto: bool = False) -> None:
                 if flt:
                     models_cache = shown
                 continue
+            if text == "/effort":
+                m = next((x for x in models_cache if x["id"] == model), None)
+                sup = f" (supported: {', '.join(m['efforts'])})" if m and m.get("efforts") else ""
+                print(f"effort: {stats['effort'] or 'default'}{sup}")
+                continue
+            if text.startswith("/effort "):
+                val = text[8:].strip().lower()
+                stats["effort"] = "" if val in ("off", "default") else val
+                print(f"effort: {stats['effort'] or 'default'}")
+                continue
             if text == "/model":
                 print(f"model: {model}")
                 continue
@@ -300,6 +311,7 @@ def selftest() -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(prog="qwm")
     ap.add_argument("--model", default=MODEL)
+    ap.add_argument("--effort", default=EFFORT)
     ap.add_argument("-y", "--yes", action="store_true")
     ap.add_argument("--eval", nargs="?", const="", metavar="MODELS")
     ap.add_argument("--selftest", action="store_true")
@@ -314,6 +326,6 @@ def main() -> None:
         asyncio.run(run_eval(SYSTEM, models))
         return
     try:
-        asyncio.run(loop(args.model, args.yes))
+        asyncio.run(loop(args.model, args.yes, args.effort))
     except KeyboardInterrupt:
         pass

@@ -5,8 +5,9 @@ import aiohttp
 
 
 
-BASE  = os.getenv("QWM_BASE_URL", "https://opencode.ai/inference/go/openai/v1")
-MODEL = os.getenv("QWM_MODEL", "deepseek-v4.1-flash")
+BASE   = os.getenv("QWM_BASE_URL", "https://opencode.ai/inference/go/openai/v1")
+MODEL  = os.getenv("QWM_MODEL", "deepseek-v4.1-flash")
+EFFORT = os.getenv("QWM_EFFORT", "").strip()
 
 
 @dataclass
@@ -79,6 +80,7 @@ async def stream(
         tools=None,
         sid,
         model=None,
+        effort=None,
         emit=_print
 ) -> Reply:
     key = os.environ["QWM_API_KEY"]
@@ -89,6 +91,10 @@ async def stream(
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+
+    if eff := (effort if effort is not None else EFFORT):
+        if eff != "off":
+            payload["reasoning_effort"] = eff
 
     if tools:
         payload["tools"] = tools
@@ -282,6 +288,7 @@ async def list_models(session) -> list[dict]:
             "out": cost.get("output"),
             "ctx": lim.get("context") or 0,
             "aa": _match_aa(mid, scores),
+            "efforts": next((o.get("values") for o in (info.get("reasoning_options") or []) if o.get("type") == "effort"), []),
         })
     out.sort(key=lambda m: (m["aa"] is None, -(m["aa"] or 0), m["id"]))
     return out
