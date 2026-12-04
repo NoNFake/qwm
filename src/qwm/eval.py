@@ -37,7 +37,7 @@ async def _eval_case(session, system: str, model: str, case: dict, effort: str =
         return False
 
     for _ in range(4):
-        reply = await stream(session, msgs, tools=SCHEMAS, sid=sid, model=model, effort=effort, emit=lambda *_: None)
+        reply = await stream(session, msgs, tools=SCHEMAS, sid=sid, model=model, effort=effort, temp=0.0, emit=lambda *_: None)
         u = reply.usage or {}
         cost += u.get("opencode", {}).get("allowance", 0)
         in_tok += u.get("prompt_tokens", 0)

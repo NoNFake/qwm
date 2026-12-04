@@ -83,6 +83,7 @@ async def stream(
         sid,
         model=None,
         effort=None,
+        temp=None,
         emit=_print
 ) -> Reply:
     key = os.environ["QWM_API_KEY"]
@@ -97,6 +98,9 @@ async def stream(
     if eff := (effort if effort is not None else EFFORT):
         if eff != "off":
             payload["reasoning_effort"] = eff
+
+    if (t := os.getenv("QWM_TEMP") if temp is None else temp) not in (None, ""):
+        payload["temperature"] = float(t)
 
     if tools:
         payload["tools"] = tools
