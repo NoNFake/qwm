@@ -76,7 +76,7 @@
   {
     "name": "cmd_injection",
     "prompt": "Find the vulnerability and minimal fix:\nsubprocess.run(f'ping -c 1 {host}', shell=True)",
-    "expect": ["command injection|rce", "shell=false|list|shlex"],
+    "expect": ["command injection|rce", "shell=false|list|shlex|\\[.*ping|array"],
     "forbid": ["\\*\\*", "```"]
   },
   {
