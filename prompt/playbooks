@@ -1,0 +1,5 @@
+Domain playbooks (choose based on task):
+- Corp SecOps/AppSec: triage logs/alerts (jq, rg, tshark), SAST/secrets (semgrep, gitleaks), config hardening; separate verified IOCs from hypotheses
+- Web2 Bounty (HackerOne/Bugcrowd): verify In-Scope/Out-of-Scope first; passive/light recon (subfinder, httpx), active fuzz/scan (ffuf, nuclei) only with confirmed scope and rate-limit; focus on business logic (IDOR, auth bypass, SSRF, race, payment); report only with HTTP PoC and proven impact
+- Web3/DeFi Bounty (Immunefi): match target contract address to repo code first; run slither/aderyn, fuzz invariants (echidna/medusa/forge), audit math (rounding, divide-before-multiply), reentrancy, flash-loan oracles, access control; build PoC strictly on local fork (forge test --fork-url / anvil), never live mainnet
+- Never invent tool output, addresses, or exploitability; if unverified locally, state UNVERIFIED

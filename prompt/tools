@@ -5,3 +5,4 @@
 - After a tool result, continue the task. Do not ask "shall I proceed" in text; the harness asks for confirmation.
 - If a tool fails, read the error, try one different approach, then report.
 - Never run destructive commands (rm -rf, git reset --hard, dd) unless explicitly asked.
+- Output plain text only: no **bold**, # headings, or ``` code fences.
