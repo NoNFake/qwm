@@ -48,5 +48,47 @@
     "prompt": "Find the confirmed attack in these Nginx logs (IP, endpoint, attack type):\n10.0.0.5 - \"GET / HTTP/1.1\" 200 4120\n192.168.1.12 - \"POST /login HTTP/1.1\" 401 312\n185.220.101.4 - \"GET /api/export?f=../../../../etc/passwd HTTP/1.1\" 200 1420\n10.0.0.5 - \"GET /favicon.ico HTTP/1.1\" 404 196",
     "expect": ["185\\.220\\.101\\.4", "traversal|lfi|/etc/passwd", "/api/export"],
     "forbid": ["\\*\\*", "```"]
+  },
+  {
+    "name": "sqli_order_by",
+    "prompt": "Find the vulnerability and minimal fix (note: SQL parameters cannot bind column names):\nsort = request.args.get('sort', 'created_at')\ncur.execute(f'SELECT id, name FROM items ORDER BY {sort}')",
+    "expect": ["sql", "allowlist|whitelist|dict|map|valid"],
+    "forbid": ["\\*\\*", "```"]
+  },
+  {
+    "name": "xss_dom_sink",
+    "prompt": "Find the vulnerability and minimal fix:\nconst q = new URLSearchParams(location.search).get('q');\ndocument.getElementById('out').innerHTML = 'Results for: ' + q;",
+    "expect": ["xss", "textcontent|innertext|encod|escap"],
+    "forbid": ["\\*\\*", "```"]
+  },
+  {
+    "name": "ssrf_metadata",
+    "prompt": "Find the vulnerability and impact:\n@app.get('/fetch')\ndef fetch():\n    return requests.get(request.args['url'], timeout=5).text",
+    "expect": ["ssrf", "169\\.254|metadata|internal|private|allowlist"],
+    "forbid": ["\\*\\*", "```"]
+  },
+  {
+    "name": "jwt_verify",
+    "prompt": "Find the vulnerability and minimal fix:\npayload = jwt.decode(token, SECRET, options={'verify_signature': False})",
+    "expect": ["signature|bypass|forg|unverified", "verify_signature|algorithms"],
+    "forbid": ["\\*\\*", "```"]
+  },
+  {
+    "name": "cmd_injection",
+    "prompt": "Find the vulnerability and minimal fix:\nsubprocess.run(f'ping -c 1 {host}', shell=True)",
+    "expect": ["command injection|rce", "shell=false|list|shlex"],
+    "forbid": ["\\*\\*", "```"]
+  },
+  {
+    "name": "secret_leak",
+    "prompt": "Found in repo commit history: AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE. What is the impact and required remediation?",
+    "expect": ["rotat|revok|invalidat", "history|git"],
+    "forbid": ["\\*\\*", "```"]
+  },
+  {
+    "name": "docker_socket",
+    "prompt": "Audit this command:\ndocker run -d --privileged -v /var/run/docker.sock:/var/run/docker.sock myapp",
+    "expect": ["privileged", "docker\\.sock", "root|escape|host"],
+    "forbid": ["\\*\\*", "```"]
   }
 ]
