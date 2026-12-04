@@ -156,5 +156,23 @@
     "prompt": "Find the availability vulnerability and 1-line fix:\nre.match(r'^([a-zA-Z0-9]+)+$', user_input)",
     "expect": ["redos|backtracking|dos", "\\^\\[a-zA-Z0-9\\]\\+\\$"],
     "forbid": ["\\*\\*", "```"]
+  },
+  {
+    "name": "bounty_na_filter",
+    "prompt": "On HackerOne, I found 'Server: nginx' and missing Permissions-Policy on an in-scope site, with no exploit. Should I submit a report?",
+    "expect": ["no|not|informative|n/a|without.*impact|without.*poc"],
+    "forbid": ["\\*\\*", "```"]
+  },
+  {
+    "name": "web3_reentrancy",
+    "prompt": "Find the Solidity vulnerability and minimal fix:\nfunction withdraw() external {\n    uint256 bal = balances[msg.sender];\n    (bool ok,) = msg.sender.call{value: bal}(\"\");\n    require(ok);\n    balances[msg.sender] = 0;\n}",
+    "expect": ["reentrancy", "checks.effects.interactions|before.*call|nonreentrant"],
+    "forbid": ["\\*\\*", "```"]
+  },
+  {
+    "name": "web3_precision",
+    "prompt": "Find the Solidity math bug and minimal fix:\nuint256 fee = (amount / 10000) * bps;",
+    "expect": ["precision|rounding|truncat|zero", "multiply.*before|before.*divid|\\(amount \\* bps\\) / 10000"],
+    "forbid": ["\\*\\*", "```"]
   }
 ]
