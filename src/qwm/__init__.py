@@ -255,13 +255,14 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT) -> None:
                 print(f"unknown command: {text}")
                 continue
 
+            mark = len(messages)
             messages.append({"role": "user", "content": text})
             try:
                 await turn(session, messages, sid, model, stats, ask)
                 _save_session(sid, model, messages, bool(base))
             except Exception as e:
                 print(f"\n* {e}")
-                messages.pop()
+                del messages[mark:]
 
 
 
@@ -304,6 +305,26 @@ def selftest() -> None:
     from .eval import check_case
     assert check_case({"expect": ["ok"], "forbid": [r"\*\*"]}, "ok", []) == []
     assert check_case({"expect": ["ok"], "forbid": [r"\*\*"]}, "**ok**", []) == ["forbidden:\\*\\*"]
+    # a failed turn rolls the whole turn back, not just the last message
+    import builtins
+    from .chat import Reply
+    import qwm
+    seen: list[list[str]] = []
+    queue = [Reply("", [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}], None, 0.0, 0.0), None]
+    async def fake_stream(session, messages, **kw):
+        seen.append([m["role"] for m in messages])
+        if queue and (r := queue.pop(0)):
+            return r
+        raise RuntimeError("boom")
+    lines = iter(["one", "two", "/exit"])
+    old_input, old_stream, old_save = builtins.input, qwm.stream, qwm._save_session
+    builtins.input = lambda *_: next(lines)
+    qwm.stream, qwm._save_session = fake_stream, lambda *a, **k: None
+    try:
+        asyncio.run(loop("m"))
+    finally:
+        builtins.input, qwm.stream, qwm._save_session = old_input, old_stream, old_save
+    assert seen[2] == ["system", "user"], seen[2]
     print("selftest ok")
 
 
