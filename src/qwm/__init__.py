@@ -1,4 +1,5 @@
-import os, sys, uuid, json, asyncio, argparse, readline, termios, time, tty
+import os, sys, uuid, json, asyncio, argparse, readline, subprocess, termios, time, tty
+from importlib.metadata import metadata, version as pkg_version
 from pathlib import Path
 
 import aiohttp
@@ -22,7 +23,11 @@ from .tools import SCHEMAS, run
 
 
 DEFAULT = "You are qwm, a terse terminal security and coding agent. No emoji, no em dashes."
-PROMPT_DIR = Path(__file__).resolve().parents[2] / "prompt"
+VER = pkg_version("qwm")
+PROMPT_DIR = next(
+    (p for p in (Path(__file__).with_name("prompt"), Path(__file__).resolve().parents[2] / "prompt") if p.is_dir()),
+    Path(),
+)
 MAX_ROUNDS = int(os.getenv("QWM_MAX_ROUNDS", "16"))
 
 
@@ -107,10 +112,44 @@ COMMANDS = {
     "/sessions": "list saved sessions",
     "/session": "load saved session (<n|id>)",
     "/auto": "toggle auto-approve for tools",
+    "/update": "upgrade qwm to latest version",
     "/clear": "start fresh session",
     "/exit": "quit",
     "/q": "quit",
 }
+
+
+def _repo_slug() -> str:
+    if env := os.getenv("QWM_REPO", "").strip():
+        return env.removeprefix("https://github.com/").strip("/")
+    for u in metadata("qwm").get_all("Project-URL") or []:
+        if "github.com/" in u:
+            return u.split("github.com/", 1)[1].strip("/ ")
+    return ""
+
+
+# ponytail: numeric dot-versions only (0.1.0, v0.2.0); prerelease suffixes ignored
+def _ver(s: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in s.lstrip("v").split(".") if x.isdigit())
+
+
+async def _latest_tag(session) -> str:
+    slug = _repo_slug()
+    if not slug or slug.startswith("OWNER/"):
+        return ""
+    try:
+        async with session.get(
+            f"https://api.github.com/repos/{slug}/tags?per_page=10",
+            headers={"User-Agent": "qwm"},
+            timeout=aiohttp.ClientTimeout(total=1.5),
+        ) as r:
+            if r.status >= 400:
+                return ""
+            tags = [t.get("name", "") for t in (await r.json(content_type=None) or [])]
+    except (aiohttp.ClientError, TimeoutError, ValueError, TypeError):
+        return ""
+    best = max((t for t in tags if _ver(t)), key=_ver, default="")
+    return best if _ver(best) > _ver(VER) else ""
 
 
 def _setup_readline() -> None:
@@ -159,7 +198,6 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT) -> None:
     models_cache: list[dict] = []
     sessions_cache: list[dict] = []
     eff_tag = f" ({effort})" if effort and effort != "off" else ""
-    print(f"qwm · {model}{eff_tag} · /models /model /effort /sessions /session /auto /clear /exit /q")
 
     evloop = asyncio.get_running_loop()
     watch = {"fd": None, "on": False, "saved": None, "last": 0.0, "task": None, "stopped": False}
@@ -208,6 +246,9 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT) -> None:
         return ans == "y"
 
     async with aiohttp.ClientSession(trust_env=True) as session:
+        latest = await _latest_tag(session)
+        upd = f" · /update ({latest})" if latest else ""
+        print(f"qwm v{VER} · {model}{eff_tag}{upd} · /models /model /effort /sessions /session /auto /clear /exit /q")
         while True:
             try:
                 text = input("\n> ").strip()
@@ -232,6 +273,16 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT) -> None:
                 messages = list(base)
                 sid = uuid.uuid4().hex
                 print("cleared")
+                continue
+            if text == "/update":
+                slug = _repo_slug()
+                cmd = (
+                    ["uv", "tool", "install", "--force", f"git+https://github.com/{slug}"]
+                    if slug and not slug.startswith("OWNER/")
+                    else ["uv", "tool", "upgrade", "qwm"]
+                )
+                rc = subprocess.call(cmd)
+                print("updated, restart qwm" if rc == 0 else f"update failed (exit {rc})")
                 continue
             if text == "/sessions":
                 sessions_cache = _list_sessions()
@@ -442,6 +493,43 @@ def selftest() -> None:
     finally:
         builtins.input, qwm.stream, qwm._save_session = old_input, old_stream, old_save
     assert seen[2] == ["system", "user"], seen[2]
+
+    # responses API message conversion and SSE parsing
+    from .chat import _to_responses, _norm_usage
+    instr, inp, rtools = _to_responses(
+        [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "checking", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": '{"cmd":"ls"}'}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "exit 0\nok"},
+        ],
+        SCHEMAS,
+    )
+    assert instr == "sys", instr
+    assert inp == [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "checking"},
+        {"type": "function_call", "call_id": "c1", "name": "bash", "arguments": '{"cmd":"ls"}'},
+        {"type": "function_call_output", "call_id": "c1", "output": "exit 0\nok"},
+    ], inp
+    assert rtools and rtools[0]["name"] == "read_file" and "function" not in rtools[0], rtools
+
+    rtext, rthink, rcalls = [], [], {}
+    for ev in [
+        {"type": "response.reasoning_summary_text.delta", "delta": "think"},
+        {"type": "response.output_text.delta", "delta": "hi"},
+        {"type": "response.output_item.added", "output_index": 1, "item": {"type": "function_call", "call_id": "c2", "name": "bash", "arguments": ""}},
+        {"type": "response.function_call_arguments.delta", "output_index": 1, "delta": '{"cmd":'},
+        {"type": "response.function_call_arguments.delta", "output_index": 1, "delta": '"id"}'},
+        {"type": "response.output_item.done", "output_index": 1, "item": {"type": "function_call", "call_id": "c2", "name": "bash", "arguments": '{"cmd":"id"}'}},
+    ]:
+        feed(ev, rtext, rthink, rcalls, lambda *a: None)
+    assert "".join(rthink) == "think" and "".join(rtext) == "hi"
+    assert rcalls[1] == {"id": "c2", "type": "function", "function": {"name": "bash", "arguments": '{"cmd":"id"}'}}, rcalls
+    nu = _norm_usage({"input_tokens": 10, "output_tokens": 5, "input_tokens_details": {"cached_tokens": 4}, "output_tokens_details": {"reasoning_tokens": 2}})
+    assert nu["prompt_tokens"] == 10 and nu["completion_tokens"] == 5
+    assert nu["prompt_tokens_details"]["cached_tokens"] == 4 and nu["completion_tokens_details"]["reasoning_tokens"] == 2
+    assert PROMPT_DIR.is_dir() and _ver("v0.2.0") > _ver("0.1.0") and _ver("v0.1.0") == _ver("0.1.0")
     print("selftest ok")
 
 

@@ -57,7 +57,108 @@ async def _spin(t0: float) -> None:
         await asyncio.sleep(0.5)
 
 
+def _use_responses() -> bool:
+    v = os.getenv("QWM_RESPONSES", "").strip().lower()
+    if v in ("1", "true", "yes"):
+        return True
+    if v in ("0", "false", "no"):
+        return False
+    return "opencode.ai" in BASE
+
+
+def _to_responses(messages: list[dict], tools: list[dict] | None = None) -> tuple[str, list[dict], list[dict] | None]:
+    sys_parts: list[str] = []
+    inp: list[dict] = []
+    for m in messages:
+        role = m.get("role")
+        if role == "system":
+            if m.get("content"):
+                sys_parts.append(m["content"])
+        elif role == "user":
+            inp.append({"role": "user", "content": m.get("content") or ""})
+        elif role == "assistant":
+            if m.get("content"):
+                inp.append({"role": "assistant", "content": m["content"]})
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                inp.append({
+                    "type": "function_call",
+                    "call_id": tc.get("id", ""),
+                    "name": fn.get("name", ""),
+                    "arguments": fn.get("arguments", ""),
+                })
+        elif role == "tool":
+            inp.append({
+                "type": "function_call_output",
+                "call_id": m.get("tool_call_id", ""),
+                "output": m.get("content") if isinstance(m.get("content"), str) else json.dumps(m.get("content") or ""),
+            })
+    r_tools = None
+    if tools:
+        r_tools = [
+            {"type": "function", **t["function"]} if "function" in t else t
+            for t in tools
+        ]
+    return "\n\n".join(sys_parts), inp, r_tools
+
+
+def _norm_usage(u: dict | None) -> dict | None:
+    if not u or "prompt_tokens" in u:
+        return u
+    return {
+        **u,
+        "prompt_tokens": u.get("input_tokens", 0),
+        "completion_tokens": u.get("output_tokens", 0),
+        "prompt_tokens_details": u.get("input_tokens_details") or {},
+        "completion_tokens_details": u.get("output_tokens_details") or {},
+    }
+
+
 def feed(chunk: dict, text: list, think: list, calls: dict, emit=_print) -> None:
+    if typ := chunk.get("type"):
+        if typ in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
+            if piece := chunk.get("delta"):
+                think.append(piece)
+                emit(piece, True)
+        elif typ == "response.output_text.delta":
+            if piece := chunk.get("delta"):
+                if not text and think:
+                    emit("\n")
+                text.append(piece)
+                emit(piece)
+        elif typ == "response.output_item.added":
+            item = chunk.get("item") or {}
+            if item.get("type") == "function_call":
+                calls.setdefault(
+                    chunk.get("output_index", 0),
+                    {
+                        "id": item.get("call_id") or item.get("id") or "",
+                        "type": "function",
+                        "function": {"name": item.get("name", ""), "arguments": item.get("arguments", "")},
+                    },
+                )
+        elif typ == "response.function_call_arguments.delta":
+            slot = calls.setdefault(
+                chunk.get("output_index", 0),
+                {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+            )
+            if piece := chunk.get("delta"):
+                slot["function"]["arguments"] += piece
+        elif typ == "response.output_item.done":
+            item = chunk.get("item") or {}
+            if item.get("type") == "function_call":
+                slot = calls.setdefault(
+                    chunk.get("output_index", 0),
+                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                )
+                if cid := (item.get("call_id") or item.get("id")):
+                    slot["id"] = cid
+                if name := item.get("name"):
+                    slot["function"]["name"] = name
+                if item.get("arguments"):
+                    slot["function"]["arguments"] = item["arguments"]
+        return
+
     for choice in chunk.get("choices") or []:
         delta = choice.get("delta") or {}
         if piece := delta.get("reasoning_content"):
@@ -93,23 +194,43 @@ async def stream(
         emit=_print
 ) -> Reply:
     key = os.environ["QWM_API_KEY"]
-    payload = {
-        "model": model or MODEL,
-        "messages": messages,
-        "max_tokens": int(os.getenv("QWM_MAX_TOKENS", "4096")),
-        "stream": True,
-        "stream_options": {"include_usage": True},
-    }
+    responses = _use_responses()
+    eff = effort if effort is not None else EFFORT
+    t = os.getenv("QWM_TEMP") if temp is None else temp
+    max_tok = int(os.getenv("QWM_MAX_TOKENS", "4096"))
 
-    if eff := (effort if effort is not None else EFFORT):
-        if eff != "off":
+    if responses:
+        instr, inp, r_tools = _to_responses(messages, tools)
+        payload = {
+            "model": model or MODEL,
+            "input": inp,
+            "max_output_tokens": max_tok,
+            "stream": True,
+        }
+        if instr:
+            payload["instructions"] = instr
+        if eff and eff != "off":
+            payload["reasoning"] = {"effort": eff}
+        if t not in (None, ""):
+            payload["temperature"] = float(t)
+        if r_tools:
+            payload["tools"] = r_tools
+        endpoint = f"{BASE}/responses"
+    else:
+        payload = {
+            "model": model or MODEL,
+            "messages": messages,
+            "max_tokens": max_tok,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if eff and eff != "off":
             payload["reasoning_effort"] = eff
-
-    if (t := os.getenv("QWM_TEMP") if temp is None else temp) not in (None, ""):
-        payload["temperature"] = float(t)
-
-    if tools:
-        payload["tools"] = tools
+        if t not in (None, ""):
+            payload["temperature"] = float(t)
+        if tools:
+            payload["tools"] = tools
+        endpoint = f"{BASE}/chat/completions"
 
     headers = {
         "Authorization": f"Bearer {key}",
@@ -136,7 +257,7 @@ async def stream(
             text, think, calls, usage = [], [], {}, None
             try:
                 async with session.post(
-                    f"{BASE}/chat/completions",
+                    endpoint,
                     json=payload,
                     headers=headers,
                     timeout=aiohttp.ClientTimeout(total=120),
@@ -161,9 +282,25 @@ async def stream(
                         if data == "[DONE]":
                             break
                         chunk = json.loads(data)
+                        typ = chunk.get("type")
+                        if typ in ("error", "response.failed"):
+                            stop_spin()
+                            err = chunk.get("error") or (chunk.get("response") or {}).get("error") or {}
+                            raise RuntimeError(f"{err.get('code') or err.get('type') or typ}: {err.get('message') or chunk}")
                         if chunk.get("usage"):
                             usage = chunk["usage"]
-                        if ttft == 0.0 and (chunk.get("choices") or [{}])[0].get("delta"):
+                        elif typ == "response.completed":
+                            usage = _norm_usage((chunk.get("response") or {}).get("usage"))
+                        if ttft == 0.0 and (
+                            (chunk.get("choices") or [{}])[0].get("delta")
+                            or typ in (
+                                "response.output_item.added",
+                                "response.reasoning_summary_text.delta",
+                                "response.reasoning_text.delta",
+                                "response.output_text.delta",
+                                "response.function_call_arguments.delta",
+                            )
+                        ):
                             ttft = time.monotonic() - t0
                             stop_spin()
                         feed(chunk, text, think, calls, emit)
@@ -189,7 +326,7 @@ async def stream(
         elapsed=time.monotonic() - t0,
         ttft=ttft,
         model=payload["model"],
-        effort=payload.get("reasoning_effort", ""),
+        effort=eff if eff and eff != "off" else "",
     )
 
 

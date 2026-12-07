@@ -1,12 +1,17 @@
 qwm - terminal cybersecurity and coding agent
 ==========================================
 
+Install (global `qwm` command)
+-------------------------------
+  uv tool install git+https://github.com/OWNER/qwm
+  qwm
+
 Run
 ---
-  uv run qwm                     start interactive chat
-  uv run qwm -y                  start with tool auto-approve on
-  uv run qwm --model <name>      override default model
-  uv run qwm --effort <level>    set reasoning effort (low|medium|high|xhigh|max|off)
+  qwm                            start interactive chat (or `uv run qwm` in repo)
+  qwm -y                         start with tool auto-approve on
+  qwm --model <name>             override default model
+  qwm --effort <level>           set reasoning effort (low|medium|high|xhigh|max|off)
   uv run qwm --selftest          run built-in self-checks
   uv run qwm --eval m1,m2        run evals.json against one or more models
 
