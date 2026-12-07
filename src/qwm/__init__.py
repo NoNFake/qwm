@@ -88,14 +88,18 @@ async def turn(
 
 
         for call in reply.calls:
+            name = call["function"]["name"]
             try:
                 args = json.loads(call["function"]["arguments"] or "{}")
             except json.JSONDecodeError:
                 result = "error: invalid JSON arguments"
             else:
-                result = await run(call["function"]["name"], args, confirm_fn)
-            shown = result.splitlines()[0] if call["function"]["name"] == "bash" and result else result[:300]
-            print(f"\033[2m  [{call['function']['name']}] {shown}\033[0m")
+                raw = str(args.get("cmd") or args.get("command") or args.get("path") or "").strip()
+                target = raw.splitlines()[0][:120] if raw else ""
+                print(f"\033[2m  > {name}{f' {target}' if target else ''}\033[0m", flush=True)
+                result = await run(name, args, confirm_fn)
+            shown = result.splitlines()[0] if name == "bash" and result else result[:300]
+            print(f"\033[2m  [{name}] {shown}\033[0m")
             messages.append(
                 {"role": "tool", "tool_call_id": call["id"], "content": result}
             )

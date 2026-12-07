@@ -251,6 +251,10 @@ async def stream(
             spin.cancel()
             print("\r\033[K", end="", flush=True)
 
+    def on_emit(s: str, dim: bool = False) -> None:
+        stop_spin()
+        emit(s, dim)
+
     try:
         while True:
             ttft = 0.0
@@ -302,8 +306,7 @@ async def stream(
                             )
                         ):
                             ttft = time.monotonic() - t0
-                            stop_spin()
-                        feed(chunk, text, think, calls, emit)
+                        feed(chunk, text, think, calls, on_emit)
                 break
             except (aiohttp.ClientError, TimeoutError) as e:
                 stop_spin()
