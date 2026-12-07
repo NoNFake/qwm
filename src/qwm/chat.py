@@ -1,4 +1,4 @@
-import asyncio, json, os, re, time
+import asyncio, contextlib, json, os, re, time
 from dataclasses import dataclass
 from pathlib import Path
 import aiohttp
@@ -49,6 +49,12 @@ class Reply:
 
 def _print(text: str, dim: bool = False) -> None:
     print(f"\033[2m{text}\033[0m" if dim else text, end="", flush=True)
+
+
+async def _spin(t0: float) -> None:
+    while True:
+        print(f"\r\033[2mthinking {int(time.monotonic() - t0)}s\033[0m", end="", flush=True)
+        await asyncio.sleep(0.5)
 
 
 def feed(chunk: dict, text: list, think: list, calls: dict, emit=_print) -> None:
@@ -114,49 +120,67 @@ async def stream(
 
     t0 = time.monotonic()
     attempts = 0
+    spin = asyncio.create_task(_spin(t0)) if emit is _print else None
+    spin_done = False
 
-    while True:
-        ttft = 0.0
-        text, think, calls, usage = [], [], {}, None
-        try:
-            async with session.post(
-                f"{BASE}/chat/completions",
-                json=payload,
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=120),
-            ) as r:
-                if r.status >= 400:
-                    body = await r.text()
-                    try:
-                        e = json.loads(body)["error"]
-                        msg = f"{r.status} {e.get('code') or e.get('type') or ''}: {e.get('message')}"
-                    except (ValueError, KeyError):
-                        msg = f"{r.status}: {body[:300]}"
-                    raise RuntimeError(msg)
+    def stop_spin() -> None:
+        nonlocal spin_done
+        if spin and not spin_done:
+            spin_done = True
+            spin.cancel()
+            print("\r\033[K", end="", flush=True)
+
+    try:
+        while True:
+            ttft = 0.0
+            text, think, calls, usage = [], [], {}, None
+            try:
+                async with session.post(
+                    f"{BASE}/chat/completions",
+                    json=payload,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=120),
+                ) as r:
+                    if r.status >= 400:
+                        stop_spin()
+                        body = await r.text()
+                        try:
+                            e = json.loads(body)["error"]
+                            msg = f"{r.status} {e.get('code') or e.get('type') or ''}: {e.get('message')}"
+                        except (ValueError, KeyError):
+                            msg = f"{r.status}: {body[:300]}"
+                        raise RuntimeError(msg)
 
 
 
-                async for raw in r.content:
-                    line = raw.decode(errors="replace").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        break
-                    chunk = json.loads(data)
-                    if chunk.get("usage"):
-                        usage = chunk["usage"]
-                    if ttft == 0.0 and (chunk.get("choices") or [{}])[0].get("delta"):
-                        ttft = time.monotonic() - t0
-                    feed(chunk, text, think, calls, emit)
-            break
-        except (aiohttp.ClientError, TimeoutError) as e:
-            # a retry after partial output would print the text twice
-            if ttft != 0.0 or attempts >= 2:
-                raise
-            attempts += 1
-            print(f"\033[2mnetwork error: {e}, retry {attempts}/2\033[0m")
-            await asyncio.sleep(2)
+                    async for raw in r.content:
+                        line = raw.decode(errors="replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        chunk = json.loads(data)
+                        if chunk.get("usage"):
+                            usage = chunk["usage"]
+                        if ttft == 0.0 and (chunk.get("choices") or [{}])[0].get("delta"):
+                            ttft = time.monotonic() - t0
+                            stop_spin()
+                        feed(chunk, text, think, calls, emit)
+                break
+            except (aiohttp.ClientError, TimeoutError) as e:
+                stop_spin()
+                # a retry after partial output would print the text twice
+                if ttft != 0.0 or attempts >= 2:
+                    raise
+                attempts += 1
+                print(f"\033[2mnetwork error: {e}, retry {attempts}/2\033[0m")
+                await asyncio.sleep(2)
+    finally:
+        if spin:
+            stop_spin()
+            with contextlib.suppress(asyncio.CancelledError):
+                await spin
 
     return Reply(
         text="".join(text),
