@@ -1,4 +1,4 @@
-import os, uuid, json, asyncio, argparse, readline, time
+import os, sys, uuid, json, asyncio, argparse, readline, termios, time, tty
 from pathlib import Path
 
 import aiohttp
@@ -47,6 +47,17 @@ SYSTEM = _load_system()
 
 async def confirm(question: str) -> bool:
     return (await asyncio.to_thread(input, f"{question} [y/N] ")).strip().lower() == "y"
+
+
+def _esc_hits(data: bytes, last: float, now: float) -> tuple[bool, float]:
+    """Two bare Esc bytes within 1s stop the turn; arrows carry '[' or 'O' after Esc."""
+    for i, b in enumerate(data):
+        if b != 0x1b or data[i + 1:i + 2] in (b"[", b"O"):
+            continue
+        if last and now - last <= 1.0:
+            return True, now
+        last = now
+    return False, last
 
 
 async def turn(
@@ -150,10 +161,47 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT) -> None:
     eff_tag = f" ({effort})" if effort and effort != "off" else ""
     print(f"qwm · {model}{eff_tag} · /models /model /effort /sessions /session /auto /clear /exit /q")
 
+    evloop = asyncio.get_running_loop()
+    watch = {"fd": None, "on": False, "saved": None, "last": 0.0, "task": None, "stopped": False}
+    try:
+        watch["fd"] = sys.stdin.fileno() if sys.stdin.isatty() else None
+    except (ValueError, OSError):
+        watch["fd"] = None
+
+    def _on_key() -> None:
+        try:
+            data = os.read(watch["fd"], 64)
+        except OSError:
+            return
+        stop, watch["last"] = _esc_hits(data, watch["last"], time.monotonic())
+        if stop and watch["task"] and not watch["task"].done():
+            watch["stopped"] = True
+            watch["task"].cancel()
+
+    def _arm() -> None:
+        if watch["fd"] is None or watch["on"]:
+            return
+        watch["saved"] = termios.tcgetattr(watch["fd"])
+        tty.setcbreak(watch["fd"])
+        evloop.add_reader(watch["fd"], _on_key)
+        watch["on"] = True
+
+    def _pause() -> None:
+        if not watch["on"]:
+            return
+        evloop.remove_reader(watch["fd"])
+        if watch["saved"]:
+            termios.tcsetattr(watch["fd"], termios.TCSADRAIN, watch["saved"])
+        watch["on"] = False
+
     async def ask(question: str) -> bool:
         if stats["auto"]:
             return True
-        ans = (await asyncio.to_thread(input, f"{question} [y/N/a] ")).strip().lower()
+        _pause()
+        try:
+            ans = (await asyncio.to_thread(input, f"{question} [y/N/a] ")).strip().lower()
+        finally:
+            _arm()
         if ans == "a":
             stats["auto"] = True
             return True
@@ -257,12 +305,26 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT) -> None:
 
             mark = len(messages)
             messages.append({"role": "user", "content": text})
+            task = asyncio.create_task(turn(session, messages, sid, model, stats, ask))
+            watch["task"], watch["stopped"], watch["last"] = task, False, 0.0
+            _arm()
             try:
-                await turn(session, messages, sid, model, stats, ask)
-                _save_session(sid, model, messages, bool(base))
+                await task
+            except asyncio.CancelledError:
+                # re-raised when the outer task was cancelled (real Ctrl-C), not by double Esc
+                if asyncio.current_task().cancelling() or not watch["stopped"]:
+                    raise
+                del messages[mark:]
+                print("\n[stopped]")
+                readline.set_startup_hook(lambda: (readline.insert_text(text), readline.set_startup_hook()))
             except Exception as e:
                 print(f"\n* {e}")
                 del messages[mark:]
+            else:
+                _save_session(sid, model, messages, bool(base))
+            finally:
+                watch["task"] = None
+                _pause()
 
 
 
@@ -305,6 +367,13 @@ def selftest() -> None:
     from .eval import check_case
     assert check_case({"expect": ["ok"], "forbid": [r"\*\*"]}, "ok", []) == []
     assert check_case({"expect": ["ok"], "forbid": [r"\*\*"]}, "**ok**", []) == ["forbidden:\\*\\*"]
+    # double bare Esc within a second stops the turn; arrows and slow pairs do not
+    stop, last = _esc_hits(b"\x1b", 0.0, 100.0)
+    assert not stop and last == 100.0, (stop, last)
+    assert _esc_hits(b"\x1b", last, 100.5)[0]
+    assert _esc_hits(b"\x1b\x1b", 0.0, 100.0)[0]
+    assert not _esc_hits(b"\x1b", 100.0, 102.0)[0]
+    assert not _esc_hits(b"\x1b[A", 0.0, 100.0)[0]
 
     # stream retries network errors before the first chunk, never after one
     import aiohttp as _aio
