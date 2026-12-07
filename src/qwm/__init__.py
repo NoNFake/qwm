@@ -270,7 +270,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT) -> None:
 
 # MMEMEMEM
 def selftest() -> None:
-    from .chat import feed
+    from .chat import feed, stream
     from .tools import safe
 
 
@@ -305,6 +305,54 @@ def selftest() -> None:
     from .eval import check_case
     assert check_case({"expect": ["ok"], "forbid": [r"\*\*"]}, "ok", []) == []
     assert check_case({"expect": ["ok"], "forbid": [r"\*\*"]}, "**ok**", []) == ["forbidden:\\*\\*"]
+
+    # stream retries network errors before the first chunk, never after one
+    import aiohttp as _aio
+    class _Resp:
+        status = 200
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        @property
+        def content(self):
+            async def gen():
+                yield b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+                yield b"data: [DONE]\n\n"
+            return gen()
+    class _Boom(_Resp):
+        @property
+        def content(self):
+            async def gen():
+                yield b'data: {"choices":[{"delta":{"content":"x"}}]}\n\n'
+                raise _aio.ClientError("mid")
+            return gen()
+    class _Sess:
+        def __init__(self, resp, fails): self.resp, self.fails, self.n = resp, fails, 0
+        def post(self, *a, **k):
+            self.n += 1
+            if self.n <= self.fails:
+                raise _aio.ClientError("net")
+            return self.resp
+    old_key, old_sleep = os.environ.get("QWM_API_KEY"), asyncio.sleep
+    os.environ["QWM_API_KEY"] = "x"
+    asyncio.sleep = lambda *a, **k: old_sleep(0)
+    try:
+        s = _Sess(_Resp(), 2)
+        r = asyncio.run(stream(s, [{"role": "user", "content": "hi"}], sid="s", emit=lambda *a: None))
+        assert s.n == 3 and r.text == "ok", (s.n, r.text)
+        s = _Sess(_Boom(), 0)
+        try:
+            asyncio.run(stream(s, [], sid="s", emit=lambda *a: None))
+        except _aio.ClientError:
+            pass
+        else:
+            raise AssertionError("retried after a chunk")
+        assert s.n == 1, s.n
+    finally:
+        asyncio.sleep = old_sleep
+        if old_key is None:
+            os.environ.pop("QWM_API_KEY", None)
+        else:
+            os.environ["QWM_API_KEY"] = old_key
     # a failed turn rolls the whole turn back, not just the last message
     import builtins
     from .chat import Reply

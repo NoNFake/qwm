@@ -112,40 +112,51 @@ async def stream(
     }
 
 
-    t0, ttft = time.monotonic(), 0.0
-    text, think, calls, usage = [], [], {}, None
+    t0 = time.monotonic()
+    attempts = 0
+
+    while True:
+        ttft = 0.0
+        text, think, calls, usage = [], [], {}, None
+        try:
+            async with session.post(
+                f"{BASE}/chat/completions",
+                json=payload,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=120),
+            ) as r:
+                if r.status >= 400:
+                    body = await r.text()
+                    try:
+                        e = json.loads(body)["error"]
+                        msg = f"{r.status} {e.get('code') or e.get('type') or ''}: {e.get('message')}"
+                    except (ValueError, KeyError):
+                        msg = f"{r.status}: {body[:300]}"
+                    raise RuntimeError(msg)
 
 
-    async with session.post(
-        f"{BASE}/chat/completions",
-        json=payload,
-        headers=headers,
-        timeout=aiohttp.ClientTimeout(total=120),
-    ) as r:
-        if r.status >= 400:
-            body = await r.text()
-            try:
-                e = json.loads(body)["error"]
-                msg = f"{r.status} {e.get('code') or e.get('type') or ''}: {e.get('message')}"
-            except (ValueError, KeyError):
-                msg = f"{r.status}: {body[:300]}"
-            raise RuntimeError(msg)
 
-
-
-        async for raw in r.content:
-            line = raw.decode(errors="replace").strip()
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if data == "[DONE]":
-                break
-            chunk = json.loads(data)
-            if chunk.get("usage"):
-                usage = chunk["usage"]
-            if ttft == 0.0 and (chunk.get("choices") or [{}])[0].get("delta"):
-                ttft = time.monotonic() - t0
-            feed(chunk, text, think, calls, emit)
+                async for raw in r.content:
+                    line = raw.decode(errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    chunk = json.loads(data)
+                    if chunk.get("usage"):
+                        usage = chunk["usage"]
+                    if ttft == 0.0 and (chunk.get("choices") or [{}])[0].get("delta"):
+                        ttft = time.monotonic() - t0
+                    feed(chunk, text, think, calls, emit)
+            break
+        except (aiohttp.ClientError, TimeoutError) as e:
+            # a retry after partial output would print the text twice
+            if ttft != 0.0 or attempts >= 2:
+                raise
+            attempts += 1
+            print(f"\033[2mnetwork error: {e}, retry {attempts}/2\033[0m")
+            await asyncio.sleep(2)
 
     return Reply(
         text="".join(text),
