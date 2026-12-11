@@ -207,8 +207,10 @@ async def turn(
         final = rnd == MAX_ROUNDS
         if final:
             print(f"\n[stop: {MAX_ROUNDS} tool rounds, asking for summary]")
-        # in orchestrator mode the main model only plans; every tool runs through the sub-agent
-        tools = None if final else ([DELEGATE] if stats.get("sub") else SCHEMAS)
+        # in orchestrator mode the main model may read; every command and write goes through the sub-agent
+        tools = None if final else (
+            [*[t for t in SCHEMAS if t["function"]["name"] == "read_file"], DELEGATE] if stats.get("sub") else SCHEMAS
+        )
         reply = await stream(
             session, messages, tools=tools, sid=sid, model=model, effort=stats.get("effort")
         )
@@ -1228,7 +1230,7 @@ def selftest() -> None:
     finally:
         qwm.stream = old_stream
     assert seen_models == ["main", "cheap", "main"], seen_models
-    assert [t["function"]["name"] for t in seen_tools[0]] == ["delegate"]
+    assert [t["function"]["name"] for t in seen_tools[0]] == ["read_file", "delegate"]
     assert all(t["function"]["name"] != "delegate" for t in seen_tools[1])
     assert msgs[-2] == {"role": "tool", "tool_call_id": "c1", "content": "sub answer"}, msgs[-2]
     assert msgs[-1]["content"] == "main answer"
