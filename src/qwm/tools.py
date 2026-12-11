@@ -12,6 +12,8 @@ TIMEOUT  = int(os.getenv("QWM_BASH_TIMEOUT", "300"))
 
 # shortcut: bare hostnames are checked only when the command names a network tool, tokens that
 # end in a file extension are skipped, and targets read from a file (-iL, -l) pass unchecked.
+# Anything outside the list (python, git, socat, rsync) reaches any host, so this is a guard
+# against accidents, not a boundary.
 _NET_TOOL = re.compile(
     r"\b(nmap|masscan|naabu|rustscan|ffuf|feroxbuster|gobuster|dirb|nuclei|nikto|sqlmap|httpx|"
     r"httprobe|subfinder|amass|assetfinder|dnsx|katana|gospider|hakrawler|dalfox|jwt_tool|dig|"
@@ -32,7 +34,7 @@ def out_of_scope(cmd: str) -> list[str]:
         return []
     pats = re.findall(r"(?:\*\.)?(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+", scope.lower())
     hosts = {h.strip(".,;'\"").strip("[]") for h in re.findall(r"://(?:[^/\s@]+@)?(\[[0-9a-fA-F:]+\]|\w[^/\s:@]*)", cmd)}
-    if _NET_TOOL.search(cmd):
+    if _NET_TOOL.search(cmd.lower()):
         hosts |= {
             h for h in re.findall(r"(?<![\w.@])(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+\b", cmd)
             if h.rsplit(".", 1)[-1].lower() not in _FILE_EXT

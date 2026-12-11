@@ -977,6 +977,7 @@ def selftest() -> None:
         assert out_of_scope("dig +short @8.8.8.8 app.example.com") == []
         assert out_of_scope("curl -s https://evil.example.org/") == ["evil.example.org"]
         assert out_of_scope("nmap -sV evil.example.org") == ["evil.example.org"]
+        assert out_of_scope("NMAP -sV evil.example.org") == ["evil.example.org"]
         assert out_of_scope("subfinder -d example.com") == ["example.com"]
     finally:
         os.environ["QWM_SCOPE"] = keep or ""
