@@ -1,0 +1,231 @@
+"""Deterministic recon for white-box audits: list sink and authz candidates. No LLM calls.
+
+Usage: python -m qwm.slice [path]   writes .qwm/candidates.json
+"""
+import argparse, ast, hashlib, json, tempfile
+from pathlib import Path
+
+SKIP = {".venv", "venv", ".git", "__pycache__", "tests"}
+ROUTES = {"get", "post", "put", "patch", "delete", "route"}
+FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _name(node) -> str:
+    """Dotted callee name: subprocess.run; Path(...).read_text -> Path.read_text."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _name(node.value)
+        return f"{base}.{node.attr}" if base else node.attr
+    if isinstance(node, ast.Call):
+        return _name(node.func)
+    return ""
+
+
+def _rule(call: ast.Call) -> str | None:
+    """Sink rule for a call, or None when the call is not a sink."""
+    fn = _name(call.func)
+    kw = {k.arg: k.value for k in call.keywords}
+    # shortcut: aliases (import subprocess as sp, from subprocess import run) are not resolved
+    # -> keep an alias table per file from the import statements
+    if fn.startswith(("subprocess.", "requests.", "httpx.")):
+        return fn
+    if fn in ("os.system", "eval", "exec", "pickle.loads", "open"):
+        return fn
+    if fn == "yaml.load" and not _name(kw.get("Loader")).endswith("SafeLoader"):
+        return fn
+    if fn == "torch.load" and not (isinstance(kw.get("weights_only"), ast.Constant) and kw["weights_only"].value is True):
+        return fn
+    # shortcut: extractall is matched on any receiver (tar.extractall, zf.extractall)
+    # -> track the variable assigned from tarfile.open / zipfile.ZipFile
+    if fn.split(".")[-1] == "extractall":
+        return fn
+    # shortcut: Path.read_*/write_* is matched only on a direct Path(...) chain
+    # -> p.read_text() where p is a variable needs local type inference
+    if fn.startswith(("Path.read_", "Path.write_")):
+        return fn
+    return None
+
+
+def _authz(fn) -> str | None:
+    """The id-like argument of a route handler, or None when the function is not one."""
+    # shortcut: a route is any decorator whose last name is get/post/.../route
+    # -> check that the receiver is a known router object of the framework
+    if not any(_name(d).split(".")[-1] in ROUTES for d in fn.decorator_list):
+        return None
+    for a in [*fn.args.args, *fn.args.kwonlyargs]:
+        if a.arg in ("self", "cls"):
+            continue
+        # shortcut: id-like is decided by the argument name
+        # -> compare with the path parameters of the decorator
+        if a.arg == "id" or a.arg.endswith("_id") or "uuid" in a.arg or "slug" in a.arg:
+            return a.arg
+    return None
+
+
+def _funcs(tree) -> list:
+    return [n for n in ast.walk(tree) if isinstance(n, FUNC)]
+
+
+def _src(lines: list[str], fn) -> str:
+    """Source of a function with its decorators."""
+    start = min((d.lineno for d in fn.decorator_list), default=fn.lineno) - 1
+    return "\n".join(lines[start:fn.end_lineno])
+
+
+def _sinks(node, fn, out: list) -> None:
+    """Collect (call, rule, enclosing function) for sinks; the innermost function wins."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, FUNC):
+            _sinks(child, child, out)
+            continue
+        if isinstance(child, ast.Call) and (rule := _rule(child)):
+            out.append((child, rule, fn))
+        _sinks(child, fn, out)
+
+
+def scan(root: Path) -> list[dict]:
+    """Candidates in every .py file under root, sorted by file and line."""
+    # shortcut: the skipped directories are a fixed set
+    # -> read them from the target's .gitignore or a config
+    files, funcs = {}, []
+    for p in sorted(root.rglob("*.py")):
+        rel = p.relative_to(root).as_posix()
+        if SKIP & set(p.relative_to(root).parts):
+            continue
+        try:
+            src = p.read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(src)
+        except (OSError, SyntaxError, ValueError):
+            continue
+        files[rel] = (src, tree)
+        funcs += [(rel, f) for f in _funcs(tree)]
+
+    out = []
+    for rel, (src, tree) in files.items():
+        lines = src.splitlines()
+        found = []
+        _sinks(tree, None, found)
+        cands = [(c.lineno, "sink", rule, fn, c) for c, rule, fn in found]
+        cands += [(f.lineno, "authz", f"authz:{arg}", f, f) for f in _funcs(tree) if (arg := _authz(f))]
+        for line, kind, rule, fn, node in sorted(cands, key=lambda c: c[0]):
+            name = fn.name if fn else "<module>"
+            local = {f.name: f for f in _funcs(tree) if f is not fn}
+            helpers = []
+            if fn:
+                calls = sorted((c for c in ast.walk(fn) if isinstance(c, ast.Call)), key=lambda c: c.lineno)
+                for c in calls:
+                    h = _name(c.func).split(".")[-1]
+                    if h in local and h not in helpers:
+                        helpers.append(h)
+            # shortcut: the slice is the function plus at most 2 helpers, with no size cap
+            # -> cap by lines and add the class attributes and imports the function uses
+            parts = [_src(lines, f) for f in [fn, *(local[h] for h in helpers[:2])] if f]
+            if not fn:
+                parts = [ast.get_source_segment(src, node) or ""]
+            # shortcut: callers are matched by function name only, so obj.run() counts
+            # -> resolve the receiver type before counting it
+            callers = (
+                sorted(
+                    f"{f}:{g.name}" for f, g in funcs
+                    if g is not fn and any(_name(c.func).split(".")[-1] == name for c in ast.walk(g) if isinstance(c, ast.Call))
+                )
+                if fn else []
+            )
+            out.append({
+                "id": hashlib.sha1(f"{rel}:{line}:{rule}".encode()).hexdigest()[:8],
+                "kind": kind,
+                "rule": rule,
+                "file": rel,
+                "line": line,
+                "func_name": name,
+                "code_slice": "\n\n".join(parts),
+                "callers": callers,
+            })
+    return sorted(out, key=lambda c: (c["file"], c["line"]))
+
+
+def write(cands: list[dict], out: Path) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(cands, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+FIXTURE = '''\
+import subprocess, yaml, torch
+from fastapi import APIRouter
+
+router = APIRouter()
+
+
+def build(cmd):
+    return cmd.split()
+
+
+def run_job(name):
+    return subprocess.run(build(name), shell=True)
+
+
+def safe(data):
+    return yaml.safe_load(data), torch.load("m.pt", weights_only=True)
+
+
+@router.get("/users/{user_id}")
+def read_user(user_id):
+    return {"id": user_id}
+
+
+def caller():
+    return run_job("ls")
+'''
+
+
+def selftest() -> None:
+    def rules(code: str) -> list[str]:
+        return [r for n in ast.walk(ast.parse(code)) if isinstance(n, ast.Call) and (r := _rule(n))]
+
+    assert rules("yaml.load(x)") == ["yaml.load"]
+    assert rules("yaml.load(x, Loader=yaml.SafeLoader)") == []
+    assert rules("torch.load('m')") == ["torch.load"]
+    assert rules("torch.load('m', weights_only=True)") == []
+    assert rules("Path(p).write_text(s)") == ["Path.write_text"]
+    assert rules("os.system(c); eval(c); pickle.loads(b)") == ["os.system", "eval", "pickle.loads"]
+    assert rules("tar.extractall(); zf.extractall()") == ["tar.extractall", "zf.extractall"]
+    assert rules("len(x) + json.dumps(y)") == []
+
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "app.py").write_text(FIXTURE, encoding="utf-8")
+        (Path(d) / "tests").mkdir()
+        (Path(d) / "tests" / "test_app.py").write_text("import os\nos.system('x')\n", encoding="utf-8")
+        cands = scan(Path(d))
+        out = Path(d) / "candidates.json"
+        write(cands, out)
+        assert json.loads(out.read_text(encoding="utf-8")) == cands
+    assert [(c["kind"], c["rule"], c["func_name"]) for c in cands] == [
+        ("sink", "subprocess.run", "run_job"),
+        ("authz", "authz:user_id", "read_user"),
+    ], cands
+    sink, authz = cands
+    assert sink["file"] == "app.py" and sink["line"] == 12, sink
+    assert sink["callers"] == ["app.py:caller"], sink["callers"]
+    assert "def build(cmd)" in sink["code_slice"] and "def run_job(name)" in sink["code_slice"]
+    assert "@router.get" in authz["code_slice"] and authz["callers"] == []
+    assert len({c["id"] for c in cands}) == 2
+    print("selftest ok")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="python -m qwm.slice", description=__doc__.splitlines()[0])
+    ap.add_argument("path", nargs="?", default=".", help="repository root to scan")
+    ap.add_argument("--selftest", action="store_true")
+    args = ap.parse_args()
+    if args.selftest:
+        selftest()
+        return
+    cands = scan(Path(args.path))
+    out = Path.cwd() / ".qwm" / "candidates.json"
+    write(cands, out)
+    print(f"{len(cands)} candidates -> {out}")
+
+
+if __name__ == "__main__":
+    main()
