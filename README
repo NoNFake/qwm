@@ -73,7 +73,7 @@ Chat commands
   /model [n|name]     pick or switch model; bare /model opens the list
   /effort [level]     pick or set effort; bare /effort opens the list
   /scope [text]       show or set scope; /scope - clears it
-  /session [n|id]     pick or load a saved session; bare /session opens the list
+  /session [n|id]     pick or load a session; its history is reprinted
   /auto               toggle tool auto-approve (or press 'a' at [y/N/a])
   /update             upgrade qwm to latest version
   /clear              start a fresh session

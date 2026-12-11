@@ -288,6 +288,26 @@ def _session_label(s: dict) -> str:
     return f"{ts} · {s.get('model', '?')} · {len(msgs)} msgs · {first[:40]!r}"
 
 
+def _print_history(messages: list[dict], cap: int = 4000) -> None:
+    rows = [
+        m for m in messages
+        if m.get("role") in ("user", "assistant")
+        and isinstance(m.get("content"), str)
+        and m["content"].strip()
+    ]
+    if not rows:
+        return
+    print(f"\033[2m--- history: {len(rows)} messages ---\033[0m")
+    for i, m in enumerate(rows):
+        if i:
+            print()
+        text = m["content"].strip()
+        if len(text) > cap:
+            text = text[:cap] + f"\n\033[2m[... {len(text) - cap} chars omitted]\033[0m"
+        print(f"\033[2m{'you' if m['role'] == 'user' else 'assistant'}:\033[0m {text}")
+    print("\033[2m--- end history ---\033[0m")
+
+
 def _model_label(m: dict) -> str:
     aa = f"AA {m['aa']:>4.1f}" if m["aa"] is not None else "AA   - "
     pin = f"${m['in']:.2f}" if m["in"] is not None else "  -  "
@@ -490,6 +510,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
         saved = [m for m in s.get("messages", []) if isinstance(m, dict)]
         messages = list(base) + saved
         print(f"loaded {sid[:8]} · {model} · {len(saved)} msgs")
+        _print_history(saved)
 
     evloop = asyncio.get_running_loop()
     watch = {"fd": None, "on": False, "saved": None, "last": 0.0, "task": None, "stopped": False}
