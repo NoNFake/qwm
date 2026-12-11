@@ -135,6 +135,28 @@ def _typed(data: bytes) -> str:
     return "" if b"\x1b" in data else "".join(c for c in data.decode("utf-8", "ignore") if c.isprintable())
 
 
+def _full_context(e: Exception) -> bool:
+    """True when the error says the history does not fit the model's context window."""
+    return any(
+        w in str(e).lower()
+        for w in ("context length", "context_length", "context window", "maximum context", "too long", "too many tokens")
+    )
+
+
+def _drop_oldest(messages: list[dict]) -> int:
+    """Drop the oldest half of the user turns, keep the system messages; return how many messages went.
+
+    The cut is at a user message, so no tool result is left without the call that made it.
+    """
+    users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    cut = users[-max(1, len(users) // 2)] if users else 0
+    head = [m for m in messages[:cut] if m.get("role") == "system"]
+    if cut == len(head):
+        return 0
+    messages[:] = head + messages[cut:]
+    return cut - len(head)
+
+
 LABELS = {"bash": "Bash", "read_file": "Read", "write_file": "Write", "delegate": "Delegate"}
 
 
@@ -931,31 +953,38 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
 
             mark = len(messages)
             messages.append({"role": "user", "content": text})
-            task = asyncio.create_task(turn(session, messages, sid, model, stats, ask))
-            watch["task"], watch["stopped"], watch["last"], watch["typed"] = task, False, 0.0, ""
-            _arm()
-            try:
-                await task
-            except asyncio.CancelledError:
-                # re-raised when the outer task was cancelled (real Ctrl-C), not by double Esc
-                if asyncio.current_task().cancelling() or not watch["stopped"]:
-                    raise
-                del messages[mark:]
-                print("\n[stopped]")
-                prefill = text
-            except Exception as e:
-                print(f"\n* {e}")
-                if "context" in str(e).lower():
-                    print("[context may be full: the history is never trimmed, /clear starts over, /session loads an older chat]")
-                del messages[mark:]
-            else:
+            watch["typed"] = ""
+            while True:
+                task = asyncio.create_task(turn(session, messages, sid, model, stats, ask))
+                watch["task"], watch["stopped"], watch["last"] = task, False, 0.0
+                _arm()
                 try:
-                    _save_session(sid, model, messages, bool(base))
-                except OSError as e:
-                    print(f"\n* session not saved: {e}")
-            finally:
-                watch["task"] = None
-                _pause()
+                    await task
+                except asyncio.CancelledError:
+                    # re-raised when the outer task was cancelled (real Ctrl-C), not by double Esc
+                    if asyncio.current_task().cancelling() or not watch["stopped"]:
+                        raise
+                    del messages[mark:]
+                    print("\n[stopped]")
+                    prefill = text
+                except Exception as e:
+                    if _full_context(e) and (n := _drop_oldest(messages)):
+                        mark = len(messages) - 1  # the current user message is the last one
+                        print(f"\n* {e}\n[context is full: dropped {n} old messages, retrying]")
+                        continue
+                    print(f"\n* {e}")
+                    if _full_context(e):
+                        print("[context is full and nothing older is left to drop: /clear starts over, /session loads an older chat]")
+                    del messages[mark:]
+                else:
+                    try:
+                        _save_session(sid, model, messages, bool(base))
+                    except OSError as e:
+                        print(f"\n* session not saved: {e}")
+                finally:
+                    watch["task"] = None
+                    _pause()
+                break
             prefill += watch["typed"]  # keys typed while the turn was running wait in the next prompt
 
 
@@ -1109,6 +1138,19 @@ def selftest() -> None:
             os.environ["QWM_API_KEY"] = old_key
     # a failed turn rolls the whole turn back, not just the last message
     import builtins
+    # trimming for a full context cuts at a user message and keeps the system message
+    from qwm import _drop_oldest, _full_context
+    hist = [{"role": "system", "content": "s"}]
+    for i in range(4):
+        hist += [
+            {"role": "user", "content": f"u{i}"},
+            {"role": "assistant", "content": "a", "tool_calls": [{"id": "c"}]},
+            {"role": "tool", "tool_call_id": "c", "content": "t"},
+        ]
+    assert _drop_oldest(hist) == 6 and hist[1]["content"] == "u2" and hist[0]["role"] == "system", hist
+    assert _drop_oldest(hist) == 3 and hist[1]["content"] == "u3", hist
+    assert _drop_oldest(hist) == 0, hist
+    assert _full_context(RuntimeError("400: context length exceeded")) and not _full_context(RuntimeError("429 rate limit"))
     from .chat import Reply
     import qwm
     seen: list[list[str]] = []
@@ -1340,6 +1382,29 @@ def selftest() -> None:
         finally:
             builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old_input, old_stream, old_save, old_tag
         assert "context length exceeded" in buf.getvalue() and "/clear" in buf.getvalue(), buf.getvalue()
+        # in a longer chat the same error drops the oldest half of the turns and retries
+        seen_users: list[list[str]] = []
+        n_calls = 0
+
+        async def once_full(session, messages, **kw):
+            nonlocal n_calls
+            seen_users.append([m.get("content") for m in messages if m["role"] == "user"])
+            n_calls += 1
+            if n_calls == 4:
+                raise RuntimeError("400: context length exceeded")
+            return Reply("ok", [], None, 0.0, 0.0)
+
+        lines = iter(["one", "two", "three", "four", "/exit"])
+        old_input, old_stream, old_save, old_tag = builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag
+        builtins.input = lambda *_: next(lines)
+        qwm.stream, qwm._save_session, qwm._latest_tag = once_full, lambda *a, **k: None, no_tag
+        try:
+            with _piped_stdin():
+                asyncio.run(loop("m"))
+        finally:
+            builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old_input, old_stream, old_save, old_tag
+        assert seen_users[3] == ["one", "two", "three", "four"], seen_users  # the call that fails
+        assert seen_users[4] == ["three", "four"] and len(seen_users) == 5, seen_users  # retried, oldest half gone
     # orchestrator mode: the main model gets a delegate tool that runs a turn on the sub-agent model
     seen_models, seen_tools = [], []
     async def orch_stream(session, messages, tools=None, **kw):
