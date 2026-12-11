@@ -9,6 +9,7 @@ MAX_TAIL = 2_000
 MAX_PRINT = 20_000
 HEAD_OUT = MAX_OUT - MAX_TAIL
 TIMEOUT  = int(os.getenv("QWM_BASH_TIMEOUT", "300"))
+_SECRET_ENV = {"QWM_API_KEY", "AA_API_KEY"}
 
 # shortcut: bare hostnames are checked only when the command names a network tool, tokens that
 # end in a file extension are skipped, and targets read from a file (-iL, -l) pass unchecked.
@@ -264,6 +265,8 @@ async def run(
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 start_new_session=True,
+                # commands run code from the repository under test; it has no use for the API keys
+                env={k: v for k, v in os.environ.items() if k not in _SECRET_ENV},
             )
             head: list[str] = []
             tail: deque[str] = deque()

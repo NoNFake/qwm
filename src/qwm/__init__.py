@@ -1233,6 +1233,16 @@ def selftest() -> None:
         assert new == "written 4 chars (new file)", new
         assert res == "written 4 chars (+1 -1 lines)", res
         assert "-b" in buf.getvalue() and "+c" in buf.getvalue(), buf.getvalue()
+        # bash commands run without the API keys in their environment
+        old_keys = {k: os.environ.get(k) for k in ("QWM_API_KEY", "AA_API_KEY")}
+        os.environ["QWM_API_KEY"], os.environ["AA_API_KEY"] = "secret-one", "secret-two"
+        try:
+            with contextlib.redirect_stdout(buf):
+                env_out = asyncio.run(run_tool("bash", {"cmd": 'echo "[$QWM_API_KEY][$AA_API_KEY]"'}, yes))
+        finally:
+            for k, v in old_keys.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        assert "[][]" in env_out and "secret" not in env_out, env_out
     # orchestrator mode: the main model gets a delegate tool that runs a turn on the sub-agent model
     seen_models, seen_tools = [], []
     async def orch_stream(session, messages, tools=None, **kw):
