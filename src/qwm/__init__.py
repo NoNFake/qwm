@@ -908,6 +908,8 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 prefill = text
             except Exception as e:
                 print(f"\n* {e}")
+                if "context" in str(e).lower():
+                    print("[context may be full: the history is never trimmed, /clear starts over, /session loads an older chat]")
                 del messages[mark:]
             else:
                 try:
@@ -1243,6 +1245,20 @@ def selftest() -> None:
             for k, v in old_keys.items():
                 os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
         assert "[][]" in env_out and "secret" not in env_out, env_out
+        # a context-length error tells the user how to get out
+        async def full_stream(session, messages, **kw):
+            raise RuntimeError("400: context length exceeded")
+        lines = iter(["hi", "/exit"])
+        buf = io.StringIO()
+        old_input, old_stream, old_save, old_tag = builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag
+        builtins.input = lambda *_: next(lines)
+        qwm.stream, qwm._save_session, qwm._latest_tag = full_stream, lambda *a, **k: None, no_tag
+        try:
+            with contextlib.redirect_stdout(buf):
+                asyncio.run(loop("m"))
+        finally:
+            builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old_input, old_stream, old_save, old_tag
+        assert "context length exceeded" in buf.getvalue() and "/clear" in buf.getvalue(), buf.getvalue()
     # orchestrator mode: the main model gets a delegate tool that runs a turn on the sub-agent model
     seen_models, seen_tools = [], []
     async def orch_stream(session, messages, tools=None, **kw):
