@@ -986,11 +986,14 @@ def selftest() -> None:
     else:
         raise AssertionError("path escape allowed")
     from .tools import run as run_tool
-    out = asyncio.run(run_tool("read_file", {"path": "pyproject.toml", "offset": 1, "limit": 2}, confirm))
-    assert out.splitlines()[:1] == ["[project]"]
+    import tempfile
+    # read against a temp file, so the selftest does not depend on the current directory
+    with tempfile.TemporaryDirectory() as d, contextlib.chdir(d):
+        (Path(d) / "pyproject.toml").write_text('[project]\nname = "qwm"\n', encoding="utf-8")
+        out = asyncio.run(run_tool("read_file", {"path": "pyproject.toml", "offset": 1, "limit": 2}, confirm))
+    assert out.splitlines()[:1] == ["[project]"], out
     # read_file streams and caps; a huge single line must not be read whole
     from .tools import MAX_FILE as _mf, _read_text
-    import tempfile
     with tempfile.TemporaryDirectory() as d:
         fp = Path(d) / "f.txt"
         fp.write_text("a\nb\nc\n", encoding="utf-8")
