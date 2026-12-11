@@ -213,9 +213,19 @@ def _ver(s: str) -> tuple[int, ...]:
 
 
 async def _latest_tag(session) -> str:
+    if os.getenv("QWM_UPDATE_CHECK", "1").strip().lower() in ("0", "off", "no", "false"):
+        return ""
     slug = _repo_slug()
     if not slug or slug.startswith("OWNER/"):
         return ""
+    cp = Path.cwd() / ".qwm" / "cache_update.json"
+    try:
+        if cp.is_file() and time.time() - cp.stat().st_mtime < 3600:
+            cached = json.loads(cp.read_text(encoding="utf-8"))
+            if isinstance(cached, dict):
+                return cached.get("latest", "")
+    except (OSError, ValueError):
+        pass
     try:
         async with session.get(
             f"https://api.github.com/repos/{slug}/tags?per_page=10",
@@ -228,7 +238,13 @@ async def _latest_tag(session) -> str:
     except (aiohttp.ClientError, TimeoutError, ValueError, TypeError):
         return ""
     best = max((t for t in tags if _ver(t)), key=_ver, default="")
-    return best if _ver(best) > _ver(VER) else ""
+    best = best if _ver(best) > _ver(VER) else ""
+    try:
+        cp.parent.mkdir(parents=True, exist_ok=True)
+        cp.write_text(json.dumps({"ts": int(time.time()), "latest": best}), encoding="utf-8")
+    except OSError:
+        pass
+    return best
 
 
 def _setup_readline() -> None:
@@ -609,13 +625,14 @@ def selftest() -> None:
             return r
         raise RuntimeError("boom")
     lines = iter(["one", "two", "/exit"])
-    old_input, old_stream, old_save = builtins.input, qwm.stream, qwm._save_session
+    async def no_tag(_): return ""
+    old_input, old_stream, old_save, old_tag = builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag
     builtins.input = lambda *_: next(lines)
-    qwm.stream, qwm._save_session = fake_stream, lambda *a, **k: None
+    qwm.stream, qwm._save_session, qwm._latest_tag = fake_stream, lambda *a, **k: None, no_tag
     try:
         asyncio.run(loop("m"))
     finally:
-        builtins.input, qwm.stream, qwm._save_session = old_input, old_stream, old_save
+        builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old_input, old_stream, old_save, old_tag
     assert seen[2] == ["system", "user"], seen[2]
     # /scope rewrites the system message and applies to the next turn
     seen_sys: list[str] = []
@@ -623,13 +640,13 @@ def selftest() -> None:
         seen_sys.append(messages[0]["content"])
         return Reply("ok", [], None, 0.0, 0.0)
     lines = iter(["/scope https://t.example", "hi", "/exit"])
-    old_input, old_stream, old_save = builtins.input, qwm.stream, qwm._save_session
+    old_input, old_stream, old_save, old_tag = builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag
     builtins.input = lambda *_: next(lines)
-    qwm.stream, qwm._save_session = scope_stream, lambda *a, **k: None
+    qwm.stream, qwm._save_session, qwm._latest_tag = scope_stream, lambda *a, **k: None, no_tag
     try:
         asyncio.run(loop("m"))
     finally:
-        builtins.input, qwm.stream, qwm._save_session = old_input, old_stream, old_save
+        builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old_input, old_stream, old_save, old_tag
     assert "Authorized scope: https://t.example" in seen_sys[0], seen_sys
     # the round cap still ends with a tools-free answer, not a dangling tool result
     capped = [Reply("", [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}], None, 0.0, 0.0)]
