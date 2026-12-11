@@ -250,10 +250,17 @@ def _list_sessions(root: Path = SESSIONS_DIR) -> list[dict]:
     items = []
     for p in root.glob("*.json"):
         try:
-            items.append(json.loads(p.read_text(encoding="utf-8")))
-        except ValueError:
-            pass
-    items.sort(key=lambda s: s.get("ts", 0), reverse=True)
+            rec = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(rec, dict):
+            items.append(rec)
+
+    def _ts(s: dict):
+        t = s.get("ts", 0)
+        return t if isinstance(t, (int, float)) else 0
+
+    items.sort(key=_ts, reverse=True)
     return items
 
 
@@ -373,13 +380,18 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT) -> None:
                     if arg.isdigit() and 1 <= int(arg) <= len(sessions_cache)
                     else next((s for s in sessions_cache if s.get("sid", "").startswith(arg)), None)
                 )
-                if not picked:
+                if (
+                    not picked
+                    or not isinstance(picked.get("sid"), str)
+                    or not isinstance(picked.get("messages", []), list)
+                ):
                     print(f"session not found: {arg}")
                     continue
                 sid = picked["sid"]
-                model = picked.get("model", model)
-                messages = list(base) + picked.get("messages", [])
-                print(f"loaded {sid[:8]} · {model} · {len(picked.get('messages', []))} msgs")
+                model = picked.get("model", model) if isinstance(picked.get("model"), str) else model
+                saved = [m for m in picked.get("messages", []) if isinstance(m, dict)]
+                messages = list(base) + saved
+                print(f"loaded {sid[:8]} · {model} · {len(saved)} msgs")
                 continue
             if text == "/models" or text.startswith("/models "):
                 flt = text[7:].strip().lower()
@@ -442,7 +454,10 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT) -> None:
                 print(f"\n* {e}")
                 del messages[mark:]
             else:
-                _save_session(sid, model, messages, bool(base))
+                try:
+                    _save_session(sid, model, messages, bool(base))
+                except OSError as e:
+                    print(f"\n* session not saved: {e}")
             finally:
                 watch["task"] = None
                 _pause()

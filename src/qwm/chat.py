@@ -370,7 +370,7 @@ async def _cached_json(session, url: str, cache_name: str, headers: dict | None 
     if cp.is_file() and time.time() - cp.stat().st_mtime < ttl:
         try:
             return json.loads(cp.read_text(encoding="utf-8"))
-        except ValueError:
+        except (OSError, ValueError):
             pass
     hdrs = {"User-Agent": "qwm", **(headers or {})}
     try:
@@ -433,7 +433,7 @@ async def _aa_scores(session, ids: list[str]) -> dict[str, float]:
     if cp.is_file() and time.time() - cp.stat().st_mtime < 86400:
         try:
             return json.loads(cp.read_text(encoding="utf-8"))
-        except ValueError:
+        except (OSError, ValueError):
             pass
 
     scores: dict[str, float] = {}

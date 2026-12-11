@@ -67,10 +67,13 @@ def safe(path: str) -> Path:
 
 def _audit(tool: str, args: dict, outcome: str) -> None:
     p = Path.cwd() / ".qwm" / "audit.jsonl"
-    p.parent.mkdir(parents=True, exist_ok=True)
     rec = {"ts": int(time.time()), "tool": tool, "args": args, "out": outcome[:500]}
-    with p.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 def _kill_group(proc: asyncio.subprocess.Process) -> None:
