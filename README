@@ -70,21 +70,19 @@ Chat commands
 -------------
   /                   show command list
   /help [command]     show all commands or detailed usage for one
-  /models [filter]    list models with AA Intelligence Index, price, context
-  /model [n|name]     show or switch model; bare /model opens an arrow-key picker
-  /effort [level]     show or set effort; bare /effort lists levels
+  /model [n|name]     pick or switch model; bare /model opens the list
+  /effort [level]     pick or set effort; bare /effort opens the list
   /scope [text]       show or set scope; /scope - clears it
-  /sessions           list saved sessions
-  /session [n|id]     load a saved session; bare /session lists
+  /session [n|id]     pick or load a saved session; bare /session opens the list
   /auto               toggle tool auto-approve (or press 'a' at [y/N/a])
   /update             upgrade qwm to latest version
   /clear              start a fresh session
   /exit, /q           quit
 
-Tab completes command names and arguments: /effort levels, /model ids and
-numbers, /session numbers and ids, /help command names. Press Tab twice to
-list all matches. A bare command prints its usage and options. In the model
-picker: Up/Down or j/k move, PgUp/PgDn page, Enter selects, Esc cancels.
+Tab completes command names and arguments: /effort levels, /session numbers
+and ids, /help command names. Press Tab twice to list all matches. Bare
+/model, /effort and /session open the list picker: Up/Down or j/k move,
+PgUp/PgDn page, Enter selects, Esc cancels.
 
 Prompts & state
 ---------------

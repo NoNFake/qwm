@@ -183,12 +183,10 @@ async def turn(
 
 SESSIONS_DIR = Path.cwd() / ".qwm" / "sessions"
 COMMANDS = {
-    "/models": "list models with AA score, price, ctx",
-    "/model": "show or switch model (<n|name>)",
-    "/effort": "set reasoning effort (low|medium|high|xhigh|max|off)",
+    "/model": "pick a model or switch to <n|name>",
+    "/effort": "pick or set reasoning effort",
     "/scope": "show or set authorized scope (<text>)",
-    "/sessions": "list saved sessions",
-    "/session": "load saved session (<n|id>)",
+    "/session": "pick or load a saved session",
     "/auto": "toggle auto-approve for tools",
     "/update": "upgrade qwm to latest version",
     "/clear": "start fresh session",
@@ -198,12 +196,10 @@ COMMANDS = {
 }
 
 USAGE = {
-    "/models": "/models [filter]    list models; filter matches the id",
-    "/model": "/model <n|name>      switch model; /models shows n and names",
-    "/effort": "/effort <level>     low | medium | high | xhigh | max | off",
+    "/model": "/model [n|name]      switch model; bare /model opens the picker",
+    "/effort": "/effort [level]     pick or set low | medium | high | xhigh | max | off",
     "/scope": "/scope <text>        set authorized scope; /scope - clears it",
-    "/sessions": "/sessions         list saved sessions",
-    "/session": "/session <n|id>    load a saved session; bare /session lists",
+    "/session": "/session [n|id]    load a saved session; bare /session opens the picker",
     "/auto": "/auto                 toggle tool auto-approve",
     "/update": "/update             upgrade qwm to the latest version",
     "/clear": "/clear               start a fresh session",
@@ -285,15 +281,11 @@ def _complete_matches(text: str, models: list[dict], sessions: list[dict]) -> li
     return list(dict.fromkeys(o for o in opts if o and o.startswith(arg)))
 
 
-def _show_sessions(items: list[dict]) -> None:
-    if not items:
-        print("no saved sessions")
-        return
-    for i, s in enumerate(items[:20], 1):
-        ts = time.strftime("%m-%d %H:%M", time.localtime(s.get("ts", 0)))
-        msgs = s.get("messages", [])
-        first = next((str(m.get("content") or "") for m in msgs if m.get("role") == "user"), "")
-        print(f"[{i:>2}] {ts} · {s.get('model', '?')} · {len(msgs)} msgs · {first[:40]!r}")
+def _session_label(s: dict) -> str:
+    ts = time.strftime("%m-%d %H:%M", time.localtime(s.get("ts", 0)))
+    msgs = s.get("messages", [])
+    first = next((str(m.get("content") or "") for m in msgs if m.get("role") == "user"), "")
+    return f"{ts} · {s.get('model', '?')} · {len(msgs)} msgs · {first[:40]!r}"
 
 
 def _model_label(m: dict) -> str:
@@ -465,7 +457,7 @@ def _list_sessions(root: Path = SESSIONS_DIR) -> list[dict]:
             rec = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if isinstance(rec, dict):
+        if isinstance(rec, dict) and isinstance(rec.get("sid"), str):
             msgs = rec.get("messages")
             rec["messages"] = [m for m in msgs if isinstance(m, dict)] if isinstance(msgs, list) else []
             ts = rec.get("ts", 0)
@@ -490,6 +482,14 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
     sid = uuid.uuid4().hex
     stats = {"cost": 0.0, "ctx": 0, "auto": auto, "effort": effort}
     eff_tag = f" · effort {effort or 'default'}"
+
+    def load_session(s: dict) -> None:
+        nonlocal sid, model, messages
+        sid = s["sid"]
+        model = s.get("model", model) if isinstance(s.get("model"), str) else model
+        saved = [m for m in s.get("messages", []) if isinstance(m, dict)]
+        messages = list(base) + saved
+        print(f"loaded {sid[:8]} · {model} · {len(saved)} msgs")
 
     evloop = asyncio.get_running_loop()
     watch = {"fd": None, "on": False, "saved": None, "last": 0.0, "task": None, "stopped": False}
@@ -587,9 +587,20 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 rc = subprocess.call(cmd)
                 print("updated, restart qwm" if rc == 0 else f"update failed (exit {rc})")
                 continue
-            if text in ("/sessions", "/session"):
+            if text == "/session":
                 sessions_cache = _list_sessions()
-                _show_sessions(sessions_cache)
+                if not sessions_cache:
+                    print("no saved sessions")
+                    continue
+                if not sys.stdin.isatty():
+                    for i, s in enumerate(sessions_cache, 1):
+                        print(f"[{i:>2}] {_session_label(s)}")
+                    continue
+                start = next((i for i, s in enumerate(sessions_cache) if s.get("sid") == sid), 0)
+                labels = [f"{i:>2} {_session_label(s)}" for i, s in enumerate(sessions_cache, 1)]
+                picked = _pick(labels, "session", start)
+                if picked is not None:
+                    load_session(sessions_cache[picked])
                 continue
             if text.startswith("/session "):
                 arg = text[9:].strip()
@@ -600,33 +611,26 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                     if arg.isdigit() and 1 <= int(arg) <= len(sessions_cache)
                     else next((s for s in sessions_cache if s.get("sid", "").startswith(arg)), None)
                 )
-                if (
-                    not picked
-                    or not isinstance(picked.get("sid"), str)
-                    or not isinstance(picked.get("messages", []), list)
-                ):
+                if not picked:
                     print(f"session not found: {arg}")
                     continue
-                sid = picked["sid"]
-                model = picked.get("model", model) if isinstance(picked.get("model"), str) else model
-                saved = [m for m in picked.get("messages", []) if isinstance(m, dict)]
-                messages = list(base) + saved
-                print(f"loaded {sid[:8]} · {model} · {len(saved)} msgs")
-                continue
-            if text == "/models" or text.startswith("/models "):
-                flt = text[7:].strip().lower()
-                models_cache = await list_models(session)
-                shown = [m for m in models_cache if flt in m["id"].lower()] if flt else models_cache
-                for i, m in enumerate(shown, 1):
-                    mark = "*" if m["id"] == model else " "
-                    print(f"[{i:>3}]{mark} {_model_label(m)}")
-                if flt:
-                    models_cache = shown
+                load_session(picked)
                 continue
             if text == "/effort":
-                m = next((x for x in models_cache if x["id"] == model), None)
-                sup = f" · model supports: {', '.join(m['efforts'])}" if m and m.get("efforts") else ""
-                print(f"effort: {stats['effort'] or 'default'} · options: {', '.join(EFFORTS)}, off{sup}")
+                opts = [*EFFORTS, "off"]
+                cur = stats["effort"] or "off"
+                if not sys.stdin.isatty():
+                    print(f"effort: {stats['effort'] or 'default'} · options: {', '.join(opts)}")
+                    continue
+                labels = [f"{'*' if o == cur else ' '} {o}" for o in opts]
+                picked = _pick(labels, "effort", opts.index(cur) if cur in opts else 0)
+                if picked is None:
+                    print(f"effort: {stats['effort'] or 'default'}")
+                    continue
+                val = "" if opts[picked] == "off" else opts[picked]
+                stats["effort"] = val
+                _save_prefs({**_load_prefs(), "effort": val})
+                print(f"effort: {val or 'default'} · saved")
                 continue
             if text.startswith("/effort "):
                 val = _effort(text[8:])
@@ -652,7 +656,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 if not models_cache:
                     models_cache = await list_models(session)
                 if not models_cache:
-                    print("model: no models; run /models")
+                    print("model: no models available; check QWM_BASE_URL or network")
                     continue
                 if not sys.stdin.isatty():
                     for i, m in enumerate(models_cache, 1):
@@ -673,11 +677,11 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 arg = text[7:].strip()
                 if arg.isdigit():
                     if not models_cache:
-                        print("model: run /models first to load the list")
+                        print("model: open /model to load the picker first")
                         continue
                     n = int(arg)
                     if not 1 <= n <= len(models_cache):
-                        print(f"model: no [{n}]; run /models to see 1..{len(models_cache)}")
+                        print(f"model: no [{n}]; open /model to see 1..{len(models_cache)}")
                         continue
                     m = models_cache[n - 1]
                     model = m["id"]
