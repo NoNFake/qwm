@@ -1,4 +1,4 @@
-import os, sys, uuid, json, asyncio, argparse, difflib, readline, select, shutil, subprocess, termios, time, tty
+import os, sys, uuid, json, asyncio, argparse, difflib, select, shutil, subprocess, termios, time, tty
 from importlib.metadata import metadata, version as pkg_version
 from pathlib import Path
 
@@ -418,25 +418,20 @@ def _pick(items: list[str], title: str = "select", start: int = 0) -> int | None
             print(f"\x1b[{drawn - 1}A\r", end="", flush=True)
 
 
-def _setup_readline(models=lambda: [], sessions=lambda: []) -> None:
-    def _complete(text: str, state: int) -> str | None:
-        # readline passes only the current word; the whole line names the command
-        line = readline.get_line_buffer()
-        matches = _complete_matches(line, models(), sessions())
-        return matches[state] if state < len(matches) else None
+def _prompt_session(models=lambda: [], sessions=lambda: []):
+    """Session whose menu lists commands with descriptions as soon as / is typed."""
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.completion import Completer, Completion
 
-    def _display(_sub: str, matches: list[str], _longest: int) -> None:
-        print()
-        print("  " + "  ".join(matches))
+    class _C(Completer):
+        def get_completions(self, document, complete_event):
+            line = document.text_before_cursor
+            word = line.rsplit(" ", 1)[-1]
+            for m in _complete_matches(line, models(), sessions()):
+                yield Completion(m, start_position=-len(word), display_meta=COMMANDS.get(m, ""))
 
-    readline.set_completer_delims(" \t\n")
-    readline.set_completer(_complete)
-    if hasattr(readline, "set_completion_display_matches_hook"):
-        readline.set_completion_display_matches_hook(_display)
-    if getattr(readline, "backend", "") == "editline":
-        readline.parse_and_bind("bind ^I rl_complete")
-    else:
-        readline.parse_and_bind("tab: complete")
+    # the menu is clipped to the reserved rows minus one, so all commands need room
+    return PromptSession(completer=_C(), complete_while_typing=True, reserve_space_for_menu=len(COMMANDS) + 1)
 
 
 def _prefs_path() -> Path:
@@ -499,8 +494,9 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
     os.environ["QWM_SCOPE"] = scope
     models_cache: list[dict] = []
     sessions_cache: list[dict] = []
-    _setup_readline(lambda: models_cache, lambda: sessions_cache or _list_sessions())
-    base = [{"role": "system", "content": _system(scope)}] if SYSTEM else []
+    ps = _prompt_session(lambda: models_cache, lambda: sessions_cache or _list_sessions()) if sys.stdin.isatty() else None
+    prefill = ""
+    base =[{"role": "system", "content": _system(scope)}] if SYSTEM else []
     messages = list(base)
     sid = uuid.uuid4().hex
     stats = {"cost": 0.0, "ctx": 0, "auto": auto, "effort": effort}
@@ -569,10 +565,12 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
         if note := _ignored_env_note():
             print(f"\033[2m{note}\033[0m")
         print(f"qwm v{VER} · {model}{eff_tag} · {mode}{scope_tag}{upd}")
-        print(f"\033[2mcommands: {' '.join(COMMANDS)} · /help <cmd> · Tab completes options\033[0m")
+        print("\033[2mtype / for commands · /help <cmd> · Tab completes options\033[0m")
         while True:
             try:
-                text = input(f"\n{model} [{stats['effort'] or 'default'}]> ").strip()
+                msg = f"\n{model} [{stats['effort'] or 'default'}]> "
+                text = (await ps.prompt_async(msg, default=prefill) if ps else input(msg)).strip()
+                prefill = ""
             except (EOFError, KeyboardInterrupt):
                 print()
                 return
@@ -736,7 +734,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                     raise
                 del messages[mark:]
                 print("\n[stopped]")
-                readline.set_startup_hook(lambda: (readline.insert_text(text), readline.set_startup_hook()))
+                prefill = text
             except Exception as e:
                 print(f"\n* {e}")
                 del messages[mark:]

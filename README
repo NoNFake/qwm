@@ -86,10 +86,11 @@ Chat commands
   /clear              start a fresh session
   /exit, /q           quit
 
-Tab completes command names and arguments: /effort levels, /session numbers
-and ids, /help command names. Press Tab twice to list all matches. Bare
-/model, /effort and /session open the list picker: Up/Down or j/k move,
-PgUp/PgDn page, Enter selects, Esc cancels.
+Typing / opens a menu of the commands with their descriptions; it narrows as
+you type. Tab completes command names and arguments: /effort levels, /session
+numbers and ids, /help command names. Bare /model, /effort and /session open
+the list picker: Up/Down or j/k move, PgUp/PgDn page, Enter selects, Esc
+cancels.
 
 Prompts & state
 ---------------
