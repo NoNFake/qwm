@@ -3,7 +3,7 @@
 Reads .qwm/candidates.json, keeps only CANDIDATE verdicts in .qwm/triage.json.
 Usage: python -m qwm.triage [--model M] [--effort E]
 """
-import argparse, asyncio, json, re, tempfile, uuid
+import argparse, asyncio, json, os, re, tempfile, uuid
 from pathlib import Path
 
 import aiohttp
@@ -79,9 +79,6 @@ async def run(cands: list[dict], model: str, effort: str, out_path: Path | None 
     kept, failed, stats = [], 0, {"cost": 0.0}
     try:
         for cand in cands:
-            # written before each candidate so a crash never leaves a stale file or loses finished verdicts
-            if out_path is not None:
-                _write(out_path, kept)
             try:
                 v = await _verdict(session, cand, model, effort, stream_fn, stats)
             except Exception as e:  # one failed call must not throw away the whole run
@@ -90,11 +87,15 @@ async def run(cands: list[dict], model: str, effort: str, out_path: Path | None 
                 continue
             if v["verdict"] == "CANDIDATE":
                 kept.append({**cand, **v})
+            # written after each decision, so a kill keeps the finished verdicts; a run that decides
+            # nothing (wrong key, no network) leaves the previous file alone
+            if out_path is not None:
+                _write(out_path, kept)
     finally:
         if own:
             await session_cm.__aexit__(None, None, None)
-    if out_path is not None:
-        _write(out_path, kept)
+    if out_path is not None and not cands:
+        _write(out_path, kept)  # nothing to triage: an old file must not stay
     print(f"total {len(cands)} / kept {len(kept)} / dropped {len(cands) - len(kept)} / errors {failed} · ${stats['cost']:.4f}")
     return kept
 
@@ -151,11 +152,23 @@ def selftest() -> None:
         out = Path(d) / "triage.json"
         kept = asyncio.run(run(cands[:2], "fake-model", "", out, session=object(), stream_fn=flaky_stream))
         saved = json.loads(out.read_text(encoding="utf-8"))
-    assert [k["id"] for k in kept] == ["b"] and [k["id"] for k in saved] == ["b"], (kept, saved)
+        assert [k["id"] for k in kept] == ["b"] and [k["id"] for k in saved] == ["b"], (kept, saved)
+
+        # a run where every call fails must not overwrite the previous file
+        async def dead_stream(session, messages, **kw):
+            raise RuntimeError("401 unauthorized")
+
+        kept = asyncio.run(run(cands[:2], "fake-model", "", out, session=object(), stream_fn=dead_stream))
+        assert kept == [] and [k["id"] for k in saved] == ["b"], kept
+        # empty input clears it
+        asyncio.run(run([], "fake-model", "", out, session=object(), stream_fn=dead_stream))
+        assert json.loads(out.read_text(encoding="utf-8")) == []
     print("selftest ok")
 
 
 async def _amain(args) -> None:
+    if not os.getenv("QWM_API_KEY", "").strip():
+        raise SystemExit("qwm: QWM_API_KEY is not set; put it in ~/.config/qwm/.env or export it")
     in_path = Path(args.input)
     cands = json.loads(in_path.read_text(encoding="utf-8"))
     eff = _effort(args.effort)
