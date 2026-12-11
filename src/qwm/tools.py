@@ -160,7 +160,11 @@ async def run(
 
         if name == "write_file":
             path = safe(args["path"])
-            if not await confirm(f"write {path.name}?"):
+            try:
+                shown = path.relative_to(Path.cwd().resolve())
+            except ValueError:
+                shown = path
+            if not await confirm(f"write {shown}?"):
                 _audit(name, {"path": args["path"]}, "denied")
                 return "denied by user"
             path.parent.mkdir(parents=True, exist_ok=True)

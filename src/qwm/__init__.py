@@ -67,6 +67,12 @@ PROMPT_DIR = next(
     Path(),
 )
 MAX_ROUNDS = int(os.getenv("QWM_MAX_ROUNDS", "16"))
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def _effort(value: str) -> str:
+    v = value.strip().lower()
+    return "" if v in ("", "off", "default", "none") else v
 
 
 def _load_system() -> str:
@@ -180,11 +186,13 @@ COMMANDS = {
     "/models": "list models with AA score, price, ctx",
     "/model": "show or switch model (<n|name>)",
     "/effort": "set reasoning effort (low|medium|high|xhigh|max|off)",
+    "/scope": "show or set authorized scope (<text>)",
     "/sessions": "list saved sessions",
     "/session": "load saved session (<n|id>)",
     "/auto": "toggle auto-approve for tools",
     "/update": "upgrade qwm to latest version",
     "/clear": "start fresh session",
+    "/help": "show this list",
     "/exit": "quit",
     "/q": "quit",
 }
@@ -267,9 +275,10 @@ def _list_sessions(root: Path = SESSIONS_DIR) -> list[dict]:
     return items
 
 
-async def loop(model: str, auto: bool = False, effort: str = EFFORT) -> None:
+async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str = "") -> None:
     _setup_readline()
-    base = [{"role": "system", "content": SYSTEM}] if SYSTEM else []
+    scope = (scope or os.getenv("QWM_SCOPE", "")).strip()
+    base = [{"role": "system", "content": _system(scope)}] if SYSTEM else []
     messages = list(base)
     sid = uuid.uuid4().hex
     stats = {"cost": 0.0, "ctx": 0, "auto": auto, "effort": effort}
@@ -325,10 +334,13 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT) -> None:
 
     async with aiohttp.ClientSession(trust_env=True) as session:
         latest = await _latest_tag(session)
-        upd = f" · /update ({latest})" if latest else ""
+        upd = f" · update {latest} available" if latest else ""
+        mode = "auto" if stats["auto"] else "ask"
+        scope_tag = f" · scope: {scope}" if scope else ""
         if note := _ignored_env_note():
             print(f"\033[2m{note}\033[0m")
-        print(f"qwm v{VER} · {model}{eff_tag}{upd} · /models /model /effort /sessions /session /auto /clear /exit /q")
+        print(f"qwm v{VER} · {model}{eff_tag} · {mode}{scope_tag}{upd}")
+        print(f"\033[2mcommands: {' '.join(COMMANDS)} · / for help\033[0m")
         while True:
             try:
                 text = input("\n> ").strip()
@@ -339,7 +351,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT) -> None:
             if not text:
                 continue
 
-            if text == "/":
+            if text in ("/", "/help"):
                 for cmd, desc in COMMANDS.items():
                     print(f"  {cmd:<10} {desc}")
                 continue
@@ -352,6 +364,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT) -> None:
             if text == "/clear":
                 messages = list(base)
                 sid = uuid.uuid4().hex
+                stats["cost"] = 0.0
                 print("cleared")
                 continue
             if text == "/update":
@@ -416,9 +429,21 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT) -> None:
                 print(f"effort: {stats['effort'] or 'default'}{sup}")
                 continue
             if text.startswith("/effort "):
-                val = text[8:].strip().lower()
-                stats["effort"] = "" if val in ("off", "default") else val
+                val = _effort(text[8:])
+                if val and val not in EFFORTS:
+                    print(f"effort: invalid {text[8:].strip()!r}; use {', '.join(EFFORTS)} or off")
+                    continue
+                stats["effort"] = val
                 print(f"effort: {stats['effort'] or 'default'}")
+                continue
+            if text == "/scope":
+                print(f"scope: {scope or 'not set'}")
+                continue
+            if text.startswith("/scope "):
+                scope = text[7:].strip()
+                base[:] = [{"role": "system", "content": _system(scope)}] if SYSTEM else []
+                messages = list(base) + [m for m in messages if m.get("role") != "system"]
+                print(f"scope: {scope or 'cleared'}")
                 continue
             if text == "/model":
                 print(f"model: {model}")
@@ -592,6 +617,20 @@ def selftest() -> None:
     finally:
         builtins.input, qwm.stream, qwm._save_session = old_input, old_stream, old_save
     assert seen[2] == ["system", "user"], seen[2]
+    # /scope rewrites the system message and applies to the next turn
+    seen_sys: list[str] = []
+    async def scope_stream(session, messages, **kw):
+        seen_sys.append(messages[0]["content"])
+        return Reply("ok", [], None, 0.0, 0.0)
+    lines = iter(["/scope https://t.example", "hi", "/exit"])
+    old_input, old_stream, old_save = builtins.input, qwm.stream, qwm._save_session
+    builtins.input = lambda *_: next(lines)
+    qwm.stream, qwm._save_session = scope_stream, lambda *a, **k: None
+    try:
+        asyncio.run(loop("m"))
+    finally:
+        builtins.input, qwm.stream, qwm._save_session = old_input, old_stream, old_save
+    assert "Authorized scope: https://t.example" in seen_sys[0], seen_sys
     # the round cap still ends with a tools-free answer, not a dangling tool result
     capped = [Reply("", [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}], None, 0.0, 0.0)]
     seen_tools: list = []
@@ -676,22 +715,30 @@ def selftest() -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(prog="qwm")
     ap.add_argument("--model", default=MODEL)
-    ap.add_argument("--effort", default=EFFORT)
-    ap.add_argument("-y", "--yes", action="store_true")
+    ap.add_argument("--effort", default=EFFORT, help="low|medium|high|xhigh|max|off")
+    ap.add_argument("--scope", default=None, help="authorized target scope for this session")
+    ap.add_argument("-y", "--yes", action="store_true", help="auto-approve tools")
     ap.add_argument("--eval", nargs="*", metavar="MODELS")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--version", action="version", version=f"qwm {VER}")
     args = ap.parse_args()
 
     if args.selftest:
         selftest()
         return
+    if not os.getenv("QWM_API_KEY", "").strip():
+        raise SystemExit("qwm: QWM_API_KEY is not set; put it in ~/.config/qwm/.env or export it")
+    effort = _effort(args.effort)
+    if effort and effort not in EFFORTS:
+        raise SystemExit(f"qwm: invalid effort {args.effort!r}; use {', '.join(EFFORTS)} or off")
     if args.eval is not None:
         from .eval import run_eval
         raw = " ".join(args.eval).strip("[]")
         models = [m.strip(" ,[]") for m in raw.replace(",", " ").split() if m.strip(" ,[]")] or [args.model]
-        asyncio.run(run_eval(SYSTEM, models, args.effort))
+        scope = (args.scope or os.getenv("QWM_SCOPE", "")).strip()
+        asyncio.run(run_eval(_system(scope), models, effort))
         return
     try:
-        asyncio.run(loop(args.model, args.yes, args.effort))
+        asyncio.run(loop(args.model, args.yes, effort, args.scope))
     except KeyboardInterrupt:
         pass
