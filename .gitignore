@@ -12,3 +12,4 @@ about
 # secrets & runtime state
 .env
 .qwm/
+*handoff*.md
