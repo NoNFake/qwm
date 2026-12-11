@@ -1,4 +1,4 @@
-import asyncio, contextlib, json, os, re, signal, subprocess, time
+import asyncio, contextlib, difflib, json, os, re, signal, subprocess, time
 from fnmatch import fnmatch
 from collections import deque
 from pathlib import Path
@@ -43,6 +43,19 @@ def out_of_scope(cmd: str) -> list[str]:
         and not any(fnmatch(h.lower(), p) for p in pats)
     )
 
+
+DELEGATE = {
+    "type": "function",
+    "function": {
+        "name": "delegate",
+        "description": "Hand a self-contained task to a cheaper, faster sub-agent that has the same tools; returns its final answer",
+        "parameters": {
+            "type": "object",
+            "properties": {"task": {"type": "string"}},
+            "required": ["task"],
+        },
+    },
+}
 
 SCHEMAS = [
     {
@@ -177,6 +190,22 @@ def _read_text(path: Path, offset: int, limit: int | None) -> tuple[str, bool]:
     return "".join(parts), truncated
 
 
+MAX_DIFF = 40
+
+
+def _show_diff(old: str, new: str) -> tuple[int, int]:
+    """Print a capped unified diff; return the added and removed line counts."""
+    diff = list(difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=2))
+    added = sum(1 for l in diff if l.startswith("+") and not l.startswith("+++"))
+    removed = sum(1 for l in diff if l.startswith("-") and not l.startswith("---"))
+    for l in diff[:MAX_DIFF]:
+        color = "\033[32m" if l.startswith("+") else "\033[31m" if l.startswith("-") else "\033[2m"
+        print(f"{color}{l}\033[0m")
+    if len(diff) > MAX_DIFF:
+        print(f"\033[2m  ... {len(diff) - MAX_DIFF} more diff lines\033[0m")
+    return added, removed
+
+
 async def run(
     name: str,
     args: dict,
@@ -198,12 +227,21 @@ async def run(
                 shown = path.relative_to(Path.cwd().resolve())
             except ValueError:
                 shown = path
+            res = f"written {len(args['content'])} chars"
+            if path.is_file():
+                # show the change before the confirmation, so the user sees what will be overwritten
+                with contextlib.suppress(OSError):
+                    old = path.read_text(encoding="utf-8", errors="replace")
+                    if old != args["content"]:
+                        added, removed = _show_diff(old, args["content"])
+                        res += f" (+{added} -{removed} lines)"
+            else:
+                res += " (new file)"
             if not await confirm(f"write {shown}?"):
                 _audit(name, {"path": args["path"]}, "denied")
                 return "denied by user"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(args["content"], encoding="utf-8")
-            res = f"written {len(args['content'])} chars"
             _audit(name, {"path": args["path"]}, res)
             return res
 

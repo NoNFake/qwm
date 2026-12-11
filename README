@@ -79,6 +79,7 @@ Chat commands
   /model [n|name]     pick or switch model; bare /model opens the list
   /effort [level]     pick or set effort; bare /effort opens the list
   /scope [text]       show or set scope; /scope - clears it
+  /orch               pick the main model, then the sub-agent; /orch off disables
   /session [n|id]     pick or load a session; its history is reprinted
   /auto               toggle tool auto-approve (or press 'a' at [y/N/a])
   /update             upgrade qwm to latest version
@@ -91,6 +92,27 @@ you type. Tab completes command names and arguments: /effort levels, /session
 numbers and ids, /help command names. Bare /model, /effort and /session open
 the list picker: Up/Down or j/k move, PgUp/PgDn page, Enter selects, Esc
 cancels.
+
+Orchestrator mode
+-----------------
+  Shift+Tab toggles the orchestrator without losing what you typed.
+
+Normal mode: one model does everything. Orchestrator mode: the main model
+thinks and hands self-contained tasks to a sub-agent through the `delegate`
+tool. The sub-agent is the cheaper, faster model you picked; it works with the
+same tools and confirmations in its own context and returns its answer. Its
+output is marked with `│`, and its cost is added to the session total.
+
+`/orch` opens the model list twice: first for the main model, then for the
+sub-agent. Both are saved in `~/.config/qwm/prefs.json` and reused; Shift+Tab
+opens the list when nothing is saved yet. In orchestrator mode `/model` is not
+used. The mode itself starts off on every start.
+
+Tool output
+-----------
+Each tool call prints one line with a short result: `● Bash  <command>` then
+`└ exit 0 · N lines`. A file write prints a unified diff before the
+confirmation, capped at 40 lines, and reports `+N -M lines`.
 
 Prompts & state
 ---------------

@@ -1,4 +1,4 @@
-import os, sys, uuid, json, asyncio, argparse, difflib, select, shutil, subprocess, termios, time, tty
+import os, sys, uuid, json, asyncio, argparse, contextlib, difflib, select, shutil, subprocess, termios, time, tty
 from importlib.metadata import metadata, version as pkg_version
 from pathlib import Path
 
@@ -57,7 +57,7 @@ _load_env_file(
 )
 
 from .chat import BASE, EFFORT, MODEL, list_models, stream
-from .tools import SCHEMAS, run
+from .tools import DELEGATE, SCHEMAS, run
 
 
 DEFAULT = "You are qwm, a terse terminal security and coding agent. No emoji, no em dashes."
@@ -130,6 +130,70 @@ def _esc_hits(data: bytes, last: float, now: float) -> tuple[bool, float]:
     return False, last
 
 
+LABELS = {"bash": "Bash", "read_file": "Read", "write_file": "Write", "delegate": "Delegate"}
+
+
+def _summary(name: str, result: str) -> str:
+    """One readable line for a tool result."""
+    lines = result.splitlines()
+    first = lines[0] if lines else ""
+    if first.startswith(("error:", "denied", "blocked:", "timeout")):
+        return first[:300]
+    if name == "bash":
+        return f"{first} · {len(lines) - 1} lines"
+    if name == "read_file":
+        return f"{len(lines)} lines"
+    if name == "delegate":
+        return "done"
+    return first[:300]
+
+
+class _Tagged:
+    """stdout wrapper that puts a tag at the start of every line, for sub-agent output."""
+
+    def __init__(self, tag: str):
+        self.tag, self.at_start = tag, True
+
+    def write(self, s: str) -> int:
+        out = []
+        for ch in s:
+            if self.at_start:
+                out.append(self.tag)
+                self.at_start = False
+            out.append(ch)
+            if ch in "\r\n":
+                self.at_start = True
+        sys.__stdout__.write("".join(out))
+        return len(s)
+
+    def flush(self) -> None:
+        sys.__stdout__.flush()
+
+    def fileno(self) -> int:
+        # input() asks for this to decide whether it is interactive
+        return 1
+
+
+async def _delegate(session, task, sid, model, stats, confirm_fn, messages) -> str:
+    """Run the task on the sub-agent model in its own context; return its final answer."""
+    system = messages[0]["content"] if messages and messages[0].get("role") == "system" else SYSTEM
+    msgs = [
+        {
+            "role": "system",
+            "content": system + "\nYou are a sub-agent: do the task with the tools, then reply with the result only.",
+        },
+        {"role": "user", "content": task},
+    ]
+    sub = {"cost": 0.0, "ctx": 0, "effort": stats.get("effort")}
+    with contextlib.redirect_stdout(_Tagged("\033[2m  │ \033[0m")):
+        await turn(session, msgs, sid, model, sub, confirm_fn)
+    stats["cost"] += sub["cost"]
+    return next(
+        (m["content"] for m in reversed(msgs) if m["role"] == "assistant" and m.get("content")),
+        "sub-agent returned no answer",
+    )
+
+
 async def turn(
     session,
     messages,
@@ -143,8 +207,12 @@ async def turn(
         final = rnd == MAX_ROUNDS
         if final:
             print(f"\n[stop: {MAX_ROUNDS} tool rounds, asking for summary]")
+        if final:
+            tools = None
+        else:
+            tools = [*SCHEMAS, DELEGATE] if stats.get("sub") else SCHEMAS
         reply = await stream(
-            session, messages, tools=None if final else SCHEMAS, sid=sid, model=model, effort=stats.get("effort")
+            session, messages, tools=tools, sid=sid, model=model, effort=stats.get("effort")
         )
         stats["cost"] += (reply.usage or {}).get("opencode", {}).get("allowance", 0)
         print(f"\n\033[2m{reply.line(stats['cost'], stats.get('ctx', 0))}\033[0m")
@@ -168,12 +236,21 @@ async def turn(
                 if not isinstance(args, dict):
                     result = "error: tool arguments must be a JSON object"
                 else:
-                    raw = str(args.get("cmd") or args.get("command") or args.get("path") or "").strip()
+                    raw = str(
+                        args.get("cmd") or args.get("command") or args.get("path") or args.get("task") or ""
+                    ).strip()
                     target = raw.splitlines()[0][:120] if raw else ""
-                    print(f"\033[2m  > {name}{f' {target}' if target else ''}\033[0m", flush=True)
-                    result = await run(name, args, confirm_fn)
-            shown = result.splitlines()[0] if name == "bash" and result else result[:300]
-            print(f"\033[2m  [{name}] {shown}\033[0m")
+                    print(f"\033[2m● {LABELS.get(name, name)}  {target}\033[0m", flush=True)
+                    if name == "delegate" and stats.get("sub"):
+                        task = str(args.get("task") or "").strip()
+                        result = (
+                            await _delegate(session, task, sid, stats["sub"], stats, confirm_fn, messages)
+                            if task
+                            else "error: missing 'task'"
+                        )
+                    else:
+                        result = await run(name, args, confirm_fn)
+            print(f"\033[2m  └ {_summary(name, result)}\033[0m")
             messages.append(
                 {"role": "tool", "tool_call_id": call["id"], "content": result}
             )
@@ -186,6 +263,7 @@ COMMANDS = {
     "/model": "pick a model or switch to <n|name>",
     "/effort": "pick or set reasoning effort",
     "/scope": "show or set authorized scope (<text>)",
+    "/orch": "pick the orchestrator and sub-agent models",
     "/session": "pick or load a saved session",
     "/auto": "toggle auto-approve for tools",
     "/update": "upgrade qwm to latest version",
@@ -200,6 +278,7 @@ USAGE = {
     "/model": "/model [n|name]      switch model; bare /model opens the picker",
     "/effort": "/effort [level]     pick or set low | medium | high | xhigh | max | off",
     "/scope": "/scope <text>        set authorized scope; /scope - clears it",
+    "/orch": "/orch                pick the main model, then the sub-agent; /orch off disables",
     "/session": "/session [n|id]    load a saved session; bare /session opens the picker",
     "/auto": "/auto                 toggle tool auto-approve",
     "/update": "/update             upgrade qwm to the latest version",
@@ -278,6 +357,8 @@ def _complete_matches(text: str, models: list[dict], sessions: list[dict]) -> li
         opts += [str(s.get("sid", ""))[:8] for s in sessions if s.get("sid")]
     elif head == "/help":
         opts = list(COMMANDS) + [c[1:] for c in COMMANDS]
+    elif head == "/orch":
+        opts = ["off"]
     else:
         return []
     return list(dict.fromkeys(o for o in opts if o and o.startswith(arg)))
@@ -422,6 +503,7 @@ def _prompt_session(models=lambda: [], sessions=lambda: []):
     """Session whose menu lists commands with descriptions as soon as / is typed."""
     from prompt_toolkit import PromptSession
     from prompt_toolkit.completion import Completer, Completion
+    from prompt_toolkit.key_binding import KeyBindings
 
     class _C(Completer):
         def get_completions(self, document, complete_event):
@@ -430,8 +512,20 @@ def _prompt_session(models=lambda: [], sessions=lambda: []):
             for m in _complete_matches(line, models(), sessions()):
                 yield Completion(m, start_position=-len(word), display_meta=COMMANDS.get(m, ""))
 
+    kb = KeyBindings()
+
+    @kb.add("s-tab")
+    def _(event):
+        # None marks Shift+Tab for the caller; what was typed stays in the session buffer
+        event.app.exit(result=None)
+
     # the menu is clipped to the reserved rows minus one, so all commands need room
-    return PromptSession(completer=_C(), complete_while_typing=True, reserve_space_for_menu=len(COMMANDS) + 1)
+    return PromptSession(
+        completer=_C(),
+        complete_while_typing=True,
+        reserve_space_for_menu=len(COMMANDS) + 1,
+        key_bindings=kb,
+    )
 
 
 def _prefs_path() -> Path:
@@ -499,8 +593,61 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
     base =[{"role": "system", "content": _system(scope)}] if SYSTEM else []
     messages = list(base)
     sid = uuid.uuid4().hex
-    stats = {"cost": 0.0, "ctx": 0, "auto": auto, "effort": effort}
+    stats = {"cost": 0.0, "ctx": 0, "auto": auto, "effort": effort, "sub": ""}
     eff_tag = f" · effort {effort or 'default'}"
+    plain = model  # the normal-mode model; orchestrator mode has its own main model
+
+    def ctx_of(mid: str) -> int:
+        return next((m.get("ctx", 0) for m in models_cache if m["id"] == mid), 0)
+
+    def orch_off() -> None:
+        nonlocal model
+        if stats["sub"]:
+            model, stats["sub"] = plain, ""
+            stats["ctx"] = ctx_of(model)
+        print(f"orchestrator: off · model {model}")
+
+    def orch_on() -> bool:
+        nonlocal model, plain
+        p = _load_prefs()
+        main, sub = p.get("orch_main"), p.get("orch_sub")
+        if not (isinstance(main, str) and isinstance(sub, str) and main and sub):
+            return False
+        if not stats["sub"]:
+            plain = model
+        model, stats["sub"] = main, sub
+        stats["ctx"] = ctx_of(model)
+        print(f"orchestrator: on · main {model} · sub-agent {sub}")
+        return True
+
+    async def pick_orch() -> None:
+        nonlocal model, plain, models_cache
+        if not models_cache:
+            models_cache = await list_models(session)
+        if not models_cache:
+            print("orchestrator: no models available; check QWM_BASE_URL or network")
+            return
+        if not sys.stdin.isatty():
+            for i, m in enumerate(models_cache, 1):
+                print(f"[{i:>3}] {m['id']}")
+            print("orchestrator: run /orch in a terminal to pick the main and the sub-agent model")
+            return
+        ids = [m["id"] for m in models_cache]
+        labels = [_model_label(m) for m in models_cache]
+        main = _pick(labels, "orchestrator: main model", ids.index(model) if model in ids else 0)
+        if main is None:
+            print("orchestrator: unchanged")
+            return
+        sub = _pick(labels, "orchestrator: sub-agent model", ids.index(stats["sub"]) if stats["sub"] in ids else 0)
+        if sub is None:
+            print("orchestrator: unchanged")
+            return
+        if not stats["sub"]:
+            plain = model
+        model, stats["sub"] = ids[main], ids[sub]
+        stats["ctx"] = models_cache[main].get("ctx", 0)
+        _save_prefs({**_load_prefs(), "orch_main": model, "orch_sub": stats["sub"]})
+        print(f"orchestrator: on · main {model} · sub-agent {stats['sub']} · saved")
 
     def load_session(s: dict) -> None:
         nonlocal sid, model, messages
@@ -562,19 +709,30 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
         upd = f" · update {latest} available" if latest else ""
         mode = "auto" if stats["auto"] else "ask"
         scope_tag = f" · scope: {scope}" if scope else ""
+        orch_tag = f" · orchestrator → {stats['sub']}" if stats["sub"] else ""
         if note := _ignored_env_note():
             print(f"\033[2m{note}\033[0m")
-        print(f"qwm v{VER} · {model}{eff_tag} · {mode}{scope_tag}{upd}")
-        print("\033[2mtype / for commands · /help <cmd> · Tab completes options\033[0m")
+        print(f"qwm v{VER} · {model}{eff_tag} · {mode}{orch_tag}{scope_tag}{upd}")
+        print("\033[2mtype / for commands · /help <cmd> · Tab completes options · Shift+Tab toggles the orchestrator\033[0m")
         while True:
             try:
-                msg = f"\n{model} [{stats['effort'] or 'default'}]> "
-                text = (await ps.prompt_async(msg, default=prefill) if ps else input(msg)).strip()
+                tag = " orchestrator" if stats["sub"] else ""
+                msg = f"\n{model} [{stats['effort'] or 'default'}]{tag}> "
+                raw = await ps.prompt_async(msg, default=prefill) if ps else input(msg)
                 prefill = ""
             except (EOFError, KeyboardInterrupt):
                 print()
                 return
 
+            if raw is None:  # Shift+Tab: toggle the orchestrator, keep what was typed
+                prefill = ps.default_buffer.text
+                if stats["sub"]:
+                    orch_off()
+                elif not orch_on():
+                    await pick_orch()
+                continue
+
+            text = raw.strip()
             if not text:
                 continue
 
@@ -674,6 +832,18 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 base[:] = [{"role": "system", "content": _system(scope)}] if SYSTEM else []
                 messages = list(base) + [m for m in messages if m.get("role") != "system"]
                 print(f"scope: {scope or 'cleared'}")
+                continue
+            if text == "/orch":
+                await pick_orch()
+                continue
+            if text.startswith("/orch "):
+                if text[6:].strip().lower() in ("-", "off"):
+                    orch_off()
+                else:
+                    print("orchestrator: /orch picks both models · /orch off disables")
+                continue
+            if stats["sub"] and text.startswith("/model"):
+                print("model: orchestrator mode is on; /orch picks the main and the sub-agent model")
                 continue
             if text == "/model":
                 if not models_cache:
@@ -1026,6 +1196,44 @@ def selftest() -> None:
     assert _pick_move(b"\x1b[5~", 1, 10, 3) == 0
     assert _pick_move(b"\x1b[F", 0, 10, 3) == 9
     assert _pick_move(b"x", 1, 10, 3) is None
+    # tool results are summarised on one readable line
+    from qwm import _summary
+    assert _summary("bash", "exit 0\na\nb") == "exit 0 · 2 lines"
+    assert _summary("bash", "error: boom\nmore") == "error: boom"
+    assert _summary("read_file", "a\nb\nc") == "3 lines"
+    assert _summary("write_file", "written 4 chars (+1 -1 lines)") == "written 4 chars (+1 -1 lines)"
+    assert _summary("delegate", "some long answer") == "done"
+    # write_file shows a diff before the confirmation and counts the changed lines
+    import io
+    async def yes(_): return True
+    with tempfile.TemporaryDirectory() as d, contextlib.chdir(d):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            new = asyncio.run(run_tool("write_file", {"path": "f.txt", "content": "a\nb\n"}, yes))
+            res = asyncio.run(run_tool("write_file", {"path": "f.txt", "content": "a\nc\n"}, yes))
+        assert new == "written 4 chars (new file)", new
+        assert res == "written 4 chars (+1 -1 lines)", res
+        assert "-b" in buf.getvalue() and "+c" in buf.getvalue(), buf.getvalue()
+    # orchestrator mode: the main model gets a delegate tool that runs a turn on the sub-agent model
+    seen_models, seen_tools = [], []
+    async def orch_stream(session, messages, tools=None, **kw):
+        seen_models.append(kw.get("model"))
+        seen_tools.append(tools)
+        if len(seen_models) == 1:
+            return Reply("", [{"id": "c1", "type": "function", "function": {"name": "delegate", "arguments": '{"task": "do it"}'}}], None, 0.0, 0.0)
+        return Reply("sub answer" if len(seen_models) == 2 else "main answer", [], None, 0.0, 0.0)
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    old_stream = qwm.stream
+    qwm.stream = orch_stream
+    try:
+        asyncio.run(qwm.turn(None, msgs, "s", "main", {"cost": 0.0, "sub": "cheap"}, yes))
+    finally:
+        qwm.stream = old_stream
+    assert seen_models == ["main", "cheap", "main"], seen_models
+    assert [t["function"]["name"] for t in seen_tools[0]][-1] == "delegate"
+    assert all(t["function"]["name"] != "delegate" for t in seen_tools[1])
+    assert msgs[-2] == {"role": "tool", "tool_call_id": "c1", "content": "sub answer"}, msgs[-2]
+    assert msgs[-1]["content"] == "main answer"
     print("selftest ok")
 
 
