@@ -37,6 +37,19 @@ the command uses a network tool (nmap, curl, dig, ...). Loopback is always
 allowed, `*.example.com` covers subdomains but not the apex, IPs match exactly.
 Without a scope nothing is blocked.
 
+White-box scanner
+-----------------
+Four stages, each a module; they read and write files under .qwm/ of the current directory.
+
+  python -m qwm.slice [path]     stage 1, no model: list sink and authz candidates -> .qwm/candidates.json
+  python -m qwm.triage           stage 2: one model call per candidate, keep the likely ones -> .qwm/triage.json
+  python -m qwm.poc --repo .     stage 3: run a model-written PoC per candidate, keep only what prints a canary -> .qwm/verified.json
+  python -m qwm.report --repo .  stage 4: one markdown report per verified finding -> reports/<id>_<vuln_type>.md
+
+Stage 3 runs model-written code in a temp directory with your file and network rights; the API
+keys are removed from its environment. Add --python <venv_python> to run the PoC with the
+target's real dependencies instead of mocks. Each module has --selftest.
+
 Config files
 ------------
 Precedence per key: environment > home config > workdir `.env`.

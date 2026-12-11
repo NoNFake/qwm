@@ -148,6 +148,8 @@ async def verify(session, cand: dict, repo: Path, model: str, effort: str, pytho
             stats["cost"] += (reply.usage or {}).get("opencode", {}).get("allowance", 0)
         script = _script(reply.text)
         out, code = await _run(script, repo, python)
+        # shortcut: the gate sees the canary in the output, it cannot tell that the sink produced it
+        # -> run the PoC against a build of the target where only the sink can reach the canary
         if code == 0 and f"CANARY={canary}" in out:
             return {"poc": script, "canary": canary, "attempts": attempt, "output": out}
         last = {"script": script, "exit_code": code, "output": out[-2_000:]}
