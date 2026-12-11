@@ -967,6 +967,19 @@ def selftest() -> None:
     from .chat import feed, stream
     from .tools import safe
 
+    @contextlib.contextmanager
+    def _piped_stdin():
+        # loop() must take the plain input() path even when the selftest runs in a terminal
+        class _Stdin:
+            def isatty(self):
+                return False
+
+        old, sys.stdin = sys.stdin, _Stdin()
+        try:
+            yield
+        finally:
+            sys.stdin = old
+
 
     text, think, calls = [], [], {}
     feed({"choices": [{"delta": {"reasoning_content": "think"}}]}, text, think, calls, lambda *a: None)
@@ -1111,7 +1124,8 @@ def selftest() -> None:
     builtins.input = lambda *_: next(lines)
     qwm.stream, qwm._save_session, qwm._latest_tag = fake_stream, lambda *a, **k: None, no_tag
     try:
-        asyncio.run(loop("m"))
+        with _piped_stdin():
+            asyncio.run(loop("m"))
     finally:
         builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old_input, old_stream, old_save, old_tag
     assert seen[2] == ["system", "user"], seen[2]
@@ -1125,7 +1139,8 @@ def selftest() -> None:
     builtins.input = lambda *_: next(lines)
     qwm.stream, qwm._save_session, qwm._latest_tag = scope_stream, lambda *a, **k: None, no_tag
     try:
-        asyncio.run(loop("m"))
+        with _piped_stdin():
+            asyncio.run(loop("m"))
     finally:
         builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old_input, old_stream, old_save, old_tag
     assert "Authorized scope: https://t.example" in seen_sys[0], seen_sys
@@ -1320,7 +1335,7 @@ def selftest() -> None:
         builtins.input = lambda *_: next(lines)
         qwm.stream, qwm._save_session, qwm._latest_tag = full_stream, lambda *a, **k: None, no_tag
         try:
-            with contextlib.redirect_stdout(buf):
+            with contextlib.redirect_stdout(buf), _piped_stdin():
                 asyncio.run(loop("m"))
         finally:
             builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old_input, old_stream, old_save, old_tag
