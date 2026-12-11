@@ -28,9 +28,13 @@ def _rule(call: ast.Call) -> str | None:
     kw = {k.arg: k.value for k in call.keywords}
     # shortcut: aliases (import subprocess as sp, from subprocess import run) are not resolved
     # -> keep an alias table per file from the import statements
-    if fn.startswith(("subprocess.", "requests.", "httpx.")):
+    if fn.startswith(("subprocess.", "requests.", "httpx.")) and fn.split(".")[-1] not in ("Session", "AsyncClient", "Client"):
         return fn
-    if fn in ("os.system", "eval", "exec", "pickle.loads", "open"):
+    if fn in ("os.system", "eval", "exec", "pickle.loads"):
+        return fn
+    # shortcut: static open("config.json") is skipped by name only
+    # -> a literal with format placeholders still needs a check
+    if fn == "open" and not (call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str)):
         return fn
     if fn == "yaml.load" and not _name(kw.get("Loader")).endswith("SafeLoader"):
         return fn
@@ -191,6 +195,11 @@ def selftest() -> None:
     assert rules("os.system(c); eval(c); pickle.loads(b)") == ["os.system", "eval", "pickle.loads"]
     assert rules("tar.extractall(); zf.extractall()") == ["tar.extractall", "zf.extractall"]
     assert rules("len(x) + json.dumps(y)") == []
+    assert rules("requests.Session(); httpx.Client(); httpx.AsyncClient()") == []
+    assert rules("requests.get(url); httpx.post(url)") == ["requests.get", "httpx.post"]
+    assert rules("open('config.json')") == []
+    assert rules("open(path)") == ["open"]
+    assert rules("open(f'data/{name}')") == ["open"]
 
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "app.py").write_text(FIXTURE, encoding="utf-8")
