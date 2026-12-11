@@ -696,8 +696,28 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
         if stats["auto"]:
             return True
         _pause()
+        print(f"{question} [y/N/a] ", end="", flush=True)
         try:
-            ans = (await asyncio.to_thread(input, f"{question} [y/N/a] ")).strip().lower()
+            if watch["fd"] is None:
+                ans = input().strip().lower()
+            else:
+                # read through the loop, not input() in a thread: Ctrl-C can then cancel the wait at once,
+                # and no thread is left holding stdin
+                line = evloop.create_future()
+
+                def _answer() -> None:
+                    try:
+                        data = os.read(watch["fd"], 1024)  # canonical mode hands over one line per read
+                    except OSError:
+                        data = b""
+                    if not line.done():
+                        line.set_result(data.decode(errors="replace"))
+
+                evloop.add_reader(watch["fd"], _answer)
+                try:
+                    ans = (await line).strip().lower()
+                finally:
+                    evloop.remove_reader(watch["fd"])
         finally:
             _arm()
         if ans == "a":
