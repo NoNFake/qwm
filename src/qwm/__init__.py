@@ -467,7 +467,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
     messages = list(base)
     sid = uuid.uuid4().hex
     stats = {"cost": 0.0, "ctx": 0, "auto": auto, "effort": effort}
-    eff_tag = f" ({effort})" if effort and effort != "off" else ""
+    eff_tag = f" · effort {effort or 'default'}"
 
     evloop = asyncio.get_running_loop()
     watch = {"fd": None, "on": False, "saved": None, "last": 0.0, "task": None, "stopped": False}
@@ -526,7 +526,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
         print(f"\033[2mcommands: {' '.join(COMMANDS)} · /help <cmd> · Tab completes options\033[0m")
         while True:
             try:
-                text = input("\n> ").strip()
+                text = input(f"\n{model} [{stats['effort'] or 'default'}]> ").strip()
             except (EOFError, KeyboardInterrupt):
                 print()
                 return
@@ -639,12 +639,12 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 labels = [f"{'*' if m['id'] == model else ' '} {_model_label(m)}" for m in models_cache]
                 picked = _pick(labels, "model", start)
                 if picked is None:
-                    print(f"model: {model}")
+                    print(f"model: {model} · effort {stats['effort'] or 'default'}")
                     continue
                 m = models_cache[picked]
                 model = m["id"]
                 stats["ctx"] = m.get("ctx", 0)
-                print(f"model: {model}")
+                print(f"model: {model} · effort {stats['effort'] or 'default'}")
                 continue
             if text.startswith("/model "):
                 arg = text[7:].strip()
@@ -663,7 +663,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                     model = arg
                     m = next((x for x in models_cache if x["id"] == model), None)
                     stats["ctx"] = m.get("ctx", 0) if m else 0
-                print(f"model: {model}")
+                print(f"model: {model} · effort {stats['effort'] or 'default'}")
                 continue
             if text.startswith("/"):
                 close = difflib.get_close_matches(text.split(" ", 1)[0], COMMANDS, n=1, cutoff=0.4)

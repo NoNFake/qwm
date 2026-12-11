@@ -20,6 +20,9 @@ Run
   uv run qwm --selftest          run built-in self-checks
   uv run qwm --eval m1,m2        run evals.json against one or more models
 
+The prompt shows the active model and effort, e.g. `qwen4-max-free [high]>`.
+Use `/model` to pick a model and `/effort` to change the level.
+
 Scope
 -----
   qwm --scope "https://app.example.com/*, staging only, no DoS"
