@@ -1,4 +1,4 @@
-import os, sys, uuid, json, asyncio, argparse, readline, subprocess, termios, time, tty
+import os, sys, uuid, json, asyncio, argparse, difflib, readline, subprocess, termios, time, tty
 from importlib.metadata import metadata, version as pkg_version
 from pathlib import Path
 
@@ -197,6 +197,21 @@ COMMANDS = {
     "/q": "quit",
 }
 
+USAGE = {
+    "/models": "/models [filter]    list models; filter matches the id",
+    "/model": "/model <n|name>      switch model; /models shows n and names",
+    "/effort": "/effort <level>     low | medium | high | xhigh | max | off",
+    "/scope": "/scope <text>        set authorized scope; /scope - clears it",
+    "/sessions": "/sessions         list saved sessions",
+    "/session": "/session <n|id>    load a saved session; bare /session lists",
+    "/auto": "/auto                 toggle tool auto-approve",
+    "/update": "/update             upgrade qwm to the latest version",
+    "/clear": "/clear               start a fresh session",
+    "/help": "/help [command]       show all commands or one command's usage",
+    "/exit": "/exit                 quit",
+    "/q": "/q                       quit",
+}
+
 
 def _repo_slug() -> str:
     if env := os.getenv("QWM_REPO", "").strip():
@@ -247,15 +262,55 @@ async def _latest_tag(session) -> str:
     return best
 
 
-def _setup_readline() -> None:
+def _complete_matches(text: str, models: list[dict], sessions: list[dict]) -> list[str]:
+    if not text.startswith("/"):
+        return []
+    parts = text.split(" ")
+    if len(parts) == 1:
+        return [c for c in COMMANDS if c.startswith(text)]
+    if len(parts) > 2:
+        return []
+    head, arg = parts
+    if head == "/effort":
+        opts = [*EFFORTS, "off", "default"]
+    elif head == "/model":
+        opts = [m.get("id", "") for m in models] + [str(i) for i in range(1, len(models) + 1)]
+    elif head == "/session":
+        opts = [str(i) for i in range(1, len(sessions) + 1)]
+        opts += [str(s.get("sid", ""))[:8] for s in sessions if s.get("sid")]
+    elif head == "/help":
+        opts = list(COMMANDS) + [c[1:] for c in COMMANDS]
+    else:
+        return []
+    return list(dict.fromkeys(o for o in opts if o and o.startswith(arg)))
+
+
+def _show_sessions(items: list[dict]) -> None:
+    if not items:
+        print("no saved sessions")
+        return
+    for i, s in enumerate(items[:20], 1):
+        ts = time.strftime("%m-%d %H:%M", time.localtime(s.get("ts", 0)))
+        msgs = s.get("messages", [])
+        first = next((str(m.get("content") or "") for m in msgs if m.get("role") == "user"), "")
+        print(f"[{i:>2}] {ts} · {s.get('model', '?')} · {len(msgs)} msgs · {first[:40]!r}")
+
+
+def _setup_readline(models=lambda: [], sessions=lambda: []) -> None:
     def _complete(text: str, state: int) -> str | None:
-        if not text.startswith("/"):
-            return None
-        matches = [c for c in COMMANDS if c.startswith(text)]
+        # readline passes only the current word; the whole line names the command
+        line = readline.get_line_buffer()
+        matches = _complete_matches(line, models(), sessions())
         return matches[state] if state < len(matches) else None
+
+    def _display(_sub: str, matches: list[str], _longest: int) -> None:
+        print()
+        print("  " + "  ".join(matches))
 
     readline.set_completer_delims(" \t\n")
     readline.set_completer(_complete)
+    if hasattr(readline, "set_completion_display_matches_hook"):
+        readline.set_completion_display_matches_hook(_display)
     if getattr(readline, "backend", "") == "editline":
         readline.parse_and_bind("bind ^I rl_complete")
     else:
@@ -283,6 +338,8 @@ def _list_sessions(root: Path = SESSIONS_DIR) -> list[dict]:
         if isinstance(rec, dict):
             msgs = rec.get("messages")
             rec["messages"] = [m for m in msgs if isinstance(m, dict)] if isinstance(msgs, list) else []
+            ts = rec.get("ts", 0)
+            rec["ts"] = ts if isinstance(ts, (int, float)) else 0
             items.append(rec)
 
     def _ts(s: dict):
@@ -294,14 +351,14 @@ def _list_sessions(root: Path = SESSIONS_DIR) -> list[dict]:
 
 
 async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str = "") -> None:
-    _setup_readline()
     scope = (scope or os.getenv("QWM_SCOPE", "")).strip()
+    models_cache: list[dict] = []
+    sessions_cache: list[dict] = []
+    _setup_readline(lambda: models_cache, lambda: sessions_cache or _list_sessions())
     base = [{"role": "system", "content": _system(scope)}] if SYSTEM else []
     messages = list(base)
     sid = uuid.uuid4().hex
     stats = {"cost": 0.0, "ctx": 0, "auto": auto, "effort": effort}
-    models_cache: list[dict] = []
-    sessions_cache: list[dict] = []
     eff_tag = f" ({effort})" if effort and effort != "off" else ""
 
     evloop = asyncio.get_running_loop()
@@ -358,7 +415,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
         if note := _ignored_env_note():
             print(f"\033[2m{note}\033[0m")
         print(f"qwm v{VER} · {model}{eff_tag} · {mode}{scope_tag}{upd}")
-        print(f"\033[2mcommands: {' '.join(COMMANDS)} · / for help\033[0m")
+        print(f"\033[2mcommands: {' '.join(COMMANDS)} · /help <cmd> · Tab completes options\033[0m")
         while True:
             try:
                 text = input("\n> ").strip()
@@ -372,6 +429,11 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
             if text in ("/", "/help"):
                 for cmd, desc in COMMANDS.items():
                     print(f"  {cmd:<10} {desc}")
+                continue
+            if text.startswith("/help "):
+                cmd = text[6:].strip()
+                cmd = cmd if cmd.startswith("/") else "/" + cmd
+                print(f"  {USAGE.get(cmd, f'unknown command: {cmd}')}")
                 continue
             if text in ("/exit", "/q"):
                 return
@@ -395,15 +457,9 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 rc = subprocess.call(cmd)
                 print("updated, restart qwm" if rc == 0 else f"update failed (exit {rc})")
                 continue
-            if text == "/sessions":
+            if text in ("/sessions", "/session"):
                 sessions_cache = _list_sessions()
-                if not sessions_cache:
-                    print("no saved sessions")
-                for i, s in enumerate(sessions_cache[:20], 1):
-                    ts = time.strftime("%m-%d %H:%M", time.localtime(s.get("ts", 0)))
-                    msgs = s.get("messages", [])
-                    first = next((str(m.get("content") or "") for m in msgs if m.get("role") == "user"), "")
-                    print(f"[{i:>2}] {ts} · {s.get('model', '?')} · {len(msgs)} msgs · {first[:40]!r}")
+                _show_sessions(sessions_cache)
                 continue
             if text.startswith("/session "):
                 arg = text[9:].strip()
@@ -443,8 +499,8 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 continue
             if text == "/effort":
                 m = next((x for x in models_cache if x["id"] == model), None)
-                sup = f" (supported: {', '.join(m['efforts'])})" if m and m.get("efforts") else ""
-                print(f"effort: {stats['effort'] or 'default'}{sup}")
+                sup = f" · model supports: {', '.join(m['efforts'])}" if m and m.get("efforts") else ""
+                print(f"effort: {stats['effort'] or 'default'} · options: {', '.join(EFFORTS)}, off{sup}")
                 continue
             if text.startswith("/effort "):
                 val = _effort(text[8:])
@@ -455,21 +511,30 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 print(f"effort: {stats['effort'] or 'default'}")
                 continue
             if text == "/scope":
-                print(f"scope: {scope or 'not set'}")
+                print(f"scope: {scope or 'not set'} · set with /scope <text>, clear with /scope -")
                 continue
             if text.startswith("/scope "):
                 scope = text[7:].strip()
+                if scope.lower() in ("-", "clear", "off", "none"):
+                    scope = ""
                 base[:] = [{"role": "system", "content": _system(scope)}] if SYSTEM else []
                 messages = list(base) + [m for m in messages if m.get("role") != "system"]
                 print(f"scope: {scope or 'cleared'}")
                 continue
             if text == "/model":
-                print(f"model: {model}")
+                print(f"model: {model} · switch with /model <n|name> · list with /models")
                 continue
             if text.startswith("/model "):
                 arg = text[7:].strip()
-                if arg.isdigit() and 1 <= int(arg) <= len(models_cache):
-                    m = models_cache[int(arg) - 1]
+                if arg.isdigit():
+                    if not models_cache:
+                        print("model: run /models first to load the list")
+                        continue
+                    n = int(arg)
+                    if not 1 <= n <= len(models_cache):
+                        print(f"model: no [{n}]; run /models to see 1..{len(models_cache)}")
+                        continue
+                    m = models_cache[n - 1]
                     model = m["id"]
                     stats["ctx"] = m.get("ctx", 0)
                 else:
@@ -479,7 +544,9 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 print(f"model: {model}")
                 continue
             if text.startswith("/"):
-                print(f"unknown command: {text}")
+                close = difflib.get_close_matches(text.split(" ", 1)[0], COMMANDS, n=1, cutoff=0.4)
+                hint = f" · did you mean {close[0]}?" if close else ""
+                print(f"unknown command: {text}{hint}")
                 continue
 
             mark = len(messages)
@@ -738,6 +805,14 @@ def selftest() -> None:
     by_sid = {s["sid"]: s for s in got}
     assert by_sid["ok"]["messages"] == [{"role": "user", "content": None}], got
     assert by_sid["s"]["messages"] == [], got
+    # tab completion offers command arguments; /help has per-command usage
+    from qwm import USAGE, _complete_matches
+    assert "high" in _complete_matches("/effort ", [], [])
+    assert _complete_matches("/effort x", [], []) == ["xhigh"]
+    assert {"m1", "1"} <= set(_complete_matches("/model ", [{"id": "m1"}], []))
+    assert {"1", "abcdef01"} <= set(_complete_matches("/session ", [], [{"sid": "abcdef01"}]))
+    assert "/help" in _complete_matches("/he", [], [])
+    assert "/effort" in USAGE and "high" in USAGE["/effort"]
     print("selftest ok")
 
 
