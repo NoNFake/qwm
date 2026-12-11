@@ -37,7 +37,8 @@ def _applies(patch: str, repo: Path) -> bool | None:
         return None
     r = subprocess.run(
         ["git", "apply", "--check", "--recount", "-C1", "-"],
-        input=patch, cwd=repo, capture_output=True, text=True,
+        # git rejects a patch without its final newline, and one with CRLF line ends
+        input=patch.replace("\r\n", "\n").strip() + "\n", cwd=repo, capture_output=True, text=True,
     )
     return r.returncode == 0
 
@@ -165,6 +166,8 @@ def selftest() -> None:
         if shutil.which("git"):
             assert "applies cleanly" in one, one
             assert "does not apply cleanly" in written[1].read_text(encoding="utf-8")
+            # a model often omits the final newline; git calls that a corrupt patch
+            assert _applies(good.rstrip("\n"), repo) and _applies(good.replace("\n", "\r\n"), repo)
         assert _json('prose {"severity": "Low", "summary": "s", "patch": "p"} tail')["severity"] == "Low"
         try:
             _json('{"severity": "Low"}')
