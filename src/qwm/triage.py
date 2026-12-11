@@ -8,8 +8,7 @@ from pathlib import Path
 
 import aiohttp
 
-from . import turn
-from .chat import EFFORT, MODEL
+from .chat import EFFORT, MODEL, Reply, stream
 
 SYSTEM = """You are a security triage agent. You see one code slice and decide whether untrusted input reaches a dangerous sink, or an authz/IDOR gap exists.
 Reply with strict JSON only: no markdown, no prose, no code fences.
@@ -40,12 +39,8 @@ def parse_verdict(text: str) -> dict | None:
     return v
 
 
-async def _deny(_: str) -> bool:
-    return False
-
-
-async def _verdict(session, cand: dict, model: str, effort: str, turn_fn=turn) -> dict:
-    """One fresh context per candidate; one retry on invalid JSON, then DROP/invalid_json."""
+async def _verdict(session, cand: dict, model: str, effort: str, stream_fn=stream, stats=None) -> dict:
+    """One fresh context per candidate, no tools; one retry on invalid JSON, then DROP/invalid_json."""
     payload = {
         "kind": cand["kind"],
         "rule": cand["rule"],
@@ -57,11 +52,14 @@ async def _verdict(session, cand: dict, model: str, effort: str, turn_fn=turn) -
     # -> pass file paths so a later stage can fetch more context on demand
     user = json.dumps(payload, ensure_ascii=False)
     for _ in range(2):
-        msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
-        stats = {"cost": 0.0, "ctx": 0, "effort": effort}
-        await turn_fn(session, msgs, uuid.uuid4().hex, model, stats, _deny)
-        text = next((m.get("content") for m in reversed(msgs) if m["role"] == "assistant"), "")
-        if (v := parse_verdict(text or "")) is not None:
+        reply = await stream_fn(
+            session,
+            [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
+            sid=uuid.uuid4().hex, model=model, effort=effort, emit=lambda *_: None,
+        )
+        if stats is not None:
+            stats["cost"] += (reply.usage or {}).get("opencode", {}).get("allowance", 0)
+        if (v := parse_verdict(reply.text)) is not None:
             return v
     return {"verdict": "DROP", "reason": "invalid_json"}
 
@@ -73,19 +71,19 @@ def _write(path: Path, kept: list[dict]) -> None:
     tmp.replace(path)
 
 
-async def run(cands: list[dict], model: str, effort: str, in_path: Path, out_path: Path | None = None, session=None, turn_fn=turn) -> list[dict]:
+async def run(cands: list[dict], model: str, effort: str, in_path: Path, out_path: Path | None = None, session=None, stream_fn=stream) -> list[dict]:
     own = session is None
     if own:
         session_cm = aiohttp.ClientSession(trust_env=True)
         session = await session_cm.__aenter__()
-    kept, failed = [], 0
+    kept, failed, stats = [], 0, {"cost": 0.0}
     try:
         for cand in cands:
             # written before each candidate so a crash never leaves a stale file or loses finished verdicts
             if out_path is not None:
                 _write(out_path, kept)
             try:
-                v = await _verdict(session, cand, model, effort, turn_fn)
+                v = await _verdict(session, cand, model, effort, stream_fn, stats)
             except Exception as e:  # one failed call must not throw away the whole run
                 failed += 1
                 print(f"error {cand['id']}: {e}")
@@ -97,7 +95,7 @@ async def run(cands: list[dict], model: str, effort: str, in_path: Path, out_pat
             await session_cm.__aexit__(None, None, None)
     if out_path is not None:
         _write(out_path, kept)
-    print(f"total {len(cands)} / kept {len(kept)} / dropped {len(cands) - len(kept)} / errors {failed}")
+    print(f"total {len(cands)} / kept {len(kept)} / dropped {len(cands) - len(kept)} / errors {failed} · ${stats['cost']:.4f}")
     return kept
 
 
@@ -111,10 +109,9 @@ def selftest() -> None:
     queue = [good_drop, good_cand, "not json at all", '{"verdict": "DROP", "reason": "ok on retry"}', "garbage", "still garbage"]
     calls = []
 
-    async def fake_turn(session, msgs, sid, model, stats, confirm_fn):
-        calls.append((model, [m["role"] for m in msgs], bool(stats.get("sub"))))
-        # simulate the assistant reply turn() would append
-        msgs.append({"role": "assistant", "content": queue.pop(0)})
+    async def fake_stream(session, messages, *, sid, model=None, effort=None, emit=None, **kw):
+        calls.append((model, [m["role"] for m in messages], kw.get("tools")))
+        return Reply(queue.pop(0), [], {"opencode": {"allowance": 0.01}}, 0.0, 0.0)
 
     cands = [
         {"id": "a", "kind": "sink", "rule": "open", "file": "app.py", "line": 3, "callers": [], "code_slice": "open(p)"},
@@ -124,14 +121,18 @@ def selftest() -> None:
     ]
 
     async def go():
-        return await run(cands, "fake-model", "", Path("/tmp/x.json"), None, session=object(), turn_fn=fake_turn)
+        return await run(cands, "fake-model", "", Path("/tmp/x.json"), None, session=object(), stream_fn=fake_stream)
 
     kept = asyncio.run(go())
     assert [k["id"] for k in kept] == ["b"], kept
     assert kept[0]["vuln_type"] == "path_traversal" and kept[0]["taint_path"]
     assert len(calls) == 6, calls  # DROP, CANDIDATE, bad+retry, bad+retry(invalid_json DROP)
     assert all(roles == ["system", "user"] for _, roles, _ in calls), calls  # fully isolated contexts
-    assert all(not sub for _, _, sub in calls)
+    assert all(tools is None for _, _, tools in calls), calls  # no tools: a denied tool call must not cost extra rounds
+    queue.append(good_drop)
+    cost = {"cost": 0.0}
+    asyncio.run(_verdict(object(), cands[0], "fake-model", "", fake_stream, cost))
+    assert cost["cost"] == 0.01, cost  # every call's cost is added to the run total
 
     assert parse_verdict(good_drop)["verdict"] == "DROP"
     assert parse_verdict("```json\n" + good_cand + "\n```")["verdict"] == "CANDIDATE"
@@ -141,14 +142,14 @@ def selftest() -> None:
     assert parse_verdict('{"verdict": "MAYBE"}') is None
 
     # one failed API call must not end the run, and the file must hold what was decided before it
-    async def flaky_turn(session, msgs, sid, model, stats, confirm_fn):
-        if '"file_line": "app.py:3"' in msgs[1]["content"]:
+    async def flaky_stream(session, messages, **kw):
+        if '"file_line": "app.py:3"' in messages[1]["content"]:
             raise RuntimeError("429 rate limit")
-        msgs.append({"role": "assistant", "content": good_cand})
+        return Reply(good_cand, [], None, 0.0, 0.0)
 
     with tempfile.TemporaryDirectory() as d:
         out = Path(d) / "triage.json"
-        kept = asyncio.run(run(cands[:2], "fake-model", "", Path("/tmp/x.json"), out, session=object(), turn_fn=flaky_turn))
+        kept = asyncio.run(run(cands[:2], "fake-model", "", Path("/tmp/x.json"), out, session=object(), stream_fn=flaky_stream))
         saved = json.loads(out.read_text(encoding="utf-8"))
     assert [k["id"] for k in kept] == ["b"] and [k["id"] for k in saved] == ["b"], (kept, saved)
     print("selftest ok")
