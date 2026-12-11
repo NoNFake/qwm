@@ -54,7 +54,11 @@ async def _eval_case(session, system: str, model: str, case: dict, effort: str =
             except json.JSONDecodeError:
                 res = "error: invalid JSON"
             else:
-                res = await run(name, args, deny)
+                res = (
+                    await run(name, args, deny)
+                    if isinstance(args, dict)
+                    else "error: tool arguments must be a JSON object"
+                )
             msgs.append({"role": "tool", "tool_call_id": call["id"], "content": res})
 
     errs = check_case(case, text, tools_used)

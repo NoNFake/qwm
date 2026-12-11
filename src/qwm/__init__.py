@@ -159,10 +159,13 @@ async def turn(
             except json.JSONDecodeError:
                 result = "error: invalid JSON arguments"
             else:
-                raw = str(args.get("cmd") or args.get("command") or args.get("path") or "").strip()
-                target = raw.splitlines()[0][:120] if raw else ""
-                print(f"\033[2m  > {name}{f' {target}' if target else ''}\033[0m", flush=True)
-                result = await run(name, args, confirm_fn)
+                if not isinstance(args, dict):
+                    result = "error: tool arguments must be a JSON object"
+                else:
+                    raw = str(args.get("cmd") or args.get("command") or args.get("path") or "").strip()
+                    target = raw.splitlines()[0][:120] if raw else ""
+                    print(f"\033[2m  > {name}{f' {target}' if target else ''}\033[0m", flush=True)
+                    result = await run(name, args, confirm_fn)
             shown = result.splitlines()[0] if name == "bash" and result else result[:300]
             print(f"\033[2m  [{name}] {shown}\033[0m")
             messages.append(
@@ -605,6 +608,18 @@ def selftest() -> None:
         qwm.stream, qwm.MAX_ROUNDS = old_stream, old_rounds
     assert seen_tools == [SCHEMAS, None], seen_tools
     assert msgs[-1] == {"role": "assistant", "content": "final"}, msgs[-1]
+    # non-object tool arguments fail one call, not the whole turn
+    bad = [Reply("", [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "[]"}}], None, 0.0, 0.0)]
+    async def bad_stream(session, messages, tools=None, **kw):
+        return bad.pop(0) if bad else Reply("done", [], None, 0.0, 0.0)
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    old_stream = qwm.stream
+    qwm.stream = bad_stream
+    try:
+        asyncio.run(qwm.turn(None, msgs, "s", "m", {"cost": 0.0}, no))
+    finally:
+        qwm.stream = old_stream
+    assert msgs[-2]["role"] == "tool" and "JSON object" in msgs[-2]["content"], msgs
 
     # responses API message conversion and SSE parsing
     from .chat import _to_responses, _norm_usage

@@ -148,6 +148,8 @@ async def run(
     args: dict,
     confirm
 ) -> str:
+    if not isinstance(args, dict):
+        return "error: tool arguments must be a JSON object"
     try:
         if name == "read_file":
             path = safe(args["path"])
