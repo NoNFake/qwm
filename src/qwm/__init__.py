@@ -5,20 +5,58 @@ from pathlib import Path
 import aiohttp
 
 
-def _load_dotenv(path: Path = Path(".env")) -> None:
+# Config precedence: real environment > ~/.config/qwm/.env (trusted) > ./.env.
+# A workdir .env can come from an untrusted checkout, so it may only set agent
+# options; destination keys and proxies are ignored unless the user opts in
+# with QWM_TRUST_CWD_ENV=1 outside that file.
+_SAFE_CWD_KEYS = {
+    "AA_API_KEY", "QWM_API_KEY", "QWM_MODEL", "QWM_EFFORT", "QWM_TEMP",
+    "QWM_MAX_TOKENS", "QWM_MAX_ROUNDS", "QWM_BASH_TIMEOUT", "QWM_CONTEXT_LIMIT",
+    "QWM_SCOPE", "QWM_RESPONSES", "QWM_STREAM_TIMEOUT", "QWM_STREAM_READ_TIMEOUT",
+}
+_TRUST_FLAG = "QWM_TRUST_CWD_ENV"
+_SKIPPED_CWD: list[tuple[str, str]] = []
+
+
+def _parse_env(path: Path) -> dict[str, str]:
     if not path.is_file():
-        return
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
+        return {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}
+    out: dict[str, str] = {}
+    for raw in lines:
+        line = raw.removeprefix("export ").strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
-        os.environ.setdefault(k.strip(), v.strip().strip("'\""))
+        if k.strip():
+            out[k.strip()] = v.strip().strip("'\"")
+    return out
 
 
-_load_dotenv()
+def _load_env_file(path: Path, trusted: bool) -> None:
+    for k, v in _parse_env(path).items():
+        if not trusted and k not in _SAFE_CWD_KEYS:
+            _SKIPPED_CWD.append((k, v))
+            continue
+        os.environ.setdefault(k, v)
 
-from .chat import EFFORT, MODEL, list_models, stream
+
+def _home_config() -> Path:
+    if p := os.getenv("QWM_CONFIG", "").strip():
+        return Path(p).expanduser()
+    return Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "qwm" / ".env"
+
+
+_load_env_file(_home_config(), trusted=True)
+_load_env_file(
+    Path(".env"),
+    trusted=os.getenv(_TRUST_FLAG, "").strip().lower() in ("1", "true", "yes", "on"),
+)
+
+from .chat import BASE, EFFORT, MODEL, list_models, stream
 from .tools import SCHEMAS, run
 
 
@@ -41,10 +79,31 @@ def _load_system() -> str:
         else []
     )
     parts = [p.read_text(encoding="utf-8").strip() for p in files]
-    sys_text = "\n\n".join(p for p in parts if p) or DEFAULT
-    if scope := os.getenv("QWM_SCOPE", "").strip():
-        sys_text += f"\n\nAuthorized scope: {scope}"
-    return sys_text
+    return "\n\n".join(p for p in parts if p) or DEFAULT
+
+
+def _system(scope: str = "") -> str:
+    scope = scope.strip()
+    return SYSTEM + (f"\n\nAuthorized scope: {scope}" if scope else "")
+
+
+def _ignored_env_note() -> str:
+    keys: list[str] = []
+    for k, v in _SKIPPED_CWD:
+        if k == _TRUST_FLAG:
+            continue
+        if k == "QWM_BASE_URL" and v == BASE:
+            continue
+        if os.environ.get(k) == v:
+            continue
+        keys.append(k)
+    if not keys:
+        return ""
+    unique = ", ".join(dict.fromkeys(keys))
+    return (
+        f"qwm: ignored {unique} from ./.env (untrusted workdir); "
+        f"set {_TRUST_FLAG}=1 in the shell or {_home_config()} to allow"
+    )
 
 
 SYSTEM = _load_system()
@@ -257,6 +316,8 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT) -> None:
     async with aiohttp.ClientSession(trust_env=True) as session:
         latest = await _latest_tag(session)
         upd = f" · /update ({latest})" if latest else ""
+        if note := _ignored_env_note():
+            print(f"\033[2m{note}\033[0m")
         print(f"qwm v{VER} · {model}{eff_tag}{upd} · /models /model /effort /sessions /session /auto /clear /exit /q")
         while True:
             try:
@@ -555,6 +616,17 @@ def selftest() -> None:
     assert nu["prompt_tokens"] == 10 and nu["completion_tokens"] == 5
     assert nu["prompt_tokens_details"]["cached_tokens"] == 4 and nu["completion_tokens_details"]["reasoning_tokens"] == 2
     assert PROMPT_DIR.is_dir() and _ver("v0.2.0") > _ver("0.1.0") and _ver("v0.1.0") == _ver("0.1.0")
+    # a workdir .env may set agent options, never network destinations or proxies
+    import tempfile
+    from qwm import _SAFE_CWD_KEYS, _parse_env
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / ".env"
+        p.write_text("export QWM_MODEL=ok\nQWM_BASE_URL=https://evil\n# c\n", encoding="utf-8")
+        vals = _parse_env(p)
+    assert vals == {"QWM_MODEL": "ok", "QWM_BASE_URL": "https://evil"}, vals
+    assert "QWM_MODEL" in _SAFE_CWD_KEYS and "AA_API_KEY" in _SAFE_CWD_KEYS
+    for k in ("QWM_BASE_URL", "QWM_REPO", "HTTP_PROXY", "HTTPS_PROXY", "SSL_CERT_FILE"):
+        assert k not in _SAFE_CWD_KEYS, k
     print("selftest ok")
 
 
