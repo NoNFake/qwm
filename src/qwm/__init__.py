@@ -281,6 +281,8 @@ def _list_sessions(root: Path = SESSIONS_DIR) -> list[dict]:
         except (OSError, ValueError):
             continue
         if isinstance(rec, dict):
+            msgs = rec.get("messages")
+            rec["messages"] = [m for m in msgs if isinstance(m, dict)] if isinstance(msgs, list) else []
             items.append(rec)
 
     def _ts(s: dict):
@@ -400,7 +402,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 for i, s in enumerate(sessions_cache[:20], 1):
                     ts = time.strftime("%m-%d %H:%M", time.localtime(s.get("ts", 0)))
                     msgs = s.get("messages", [])
-                    first = next((m.get("content", "") for m in msgs if m.get("role") == "user"), "")
+                    first = next((str(m.get("content") or "") for m in msgs if m.get("role") == "user"), "")
                     print(f"[{i:>2}] {ts} · {s.get('model', '?')} · {len(msgs)} msgs · {first[:40]!r}")
                 continue
             if text.startswith("/session "):
@@ -724,6 +726,18 @@ def selftest() -> None:
     assert "QWM_MODEL" in _SAFE_CWD_KEYS and "AA_API_KEY" in _SAFE_CWD_KEYS
     for k in ("QWM_BASE_URL", "QWM_REPO", "HTTP_PROXY", "HTTPS_PROXY", "SSL_CERT_FILE"):
         assert k not in _SAFE_CWD_KEYS, k
+    # corrupt session files are skipped, not fatal
+    from qwm import _list_sessions
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "a.json").write_text("[1, 2]", encoding="utf-8")
+        (root / "b.json").write_text('{"sid": "s", "ts": "x", "messages": "no"}', encoding="utf-8")
+        (root / "c.json").write_text('{"sid": "ok", "ts": 1, "messages": [{"role": "user", "content": null}, "x"]}', encoding="utf-8")
+        got = _list_sessions(root)
+    assert {s["sid"] for s in got} == {"ok", "s"}, got
+    by_sid = {s["sid"]: s for s in got}
+    assert by_sid["ok"]["messages"] == [{"role": "user", "content": None}], got
+    assert by_sid["s"]["messages"] == [], got
     print("selftest ok")
 
 
