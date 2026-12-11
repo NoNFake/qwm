@@ -130,6 +130,11 @@ def _esc_hits(data: bytes, last: float, now: float) -> tuple[bool, float]:
     return False, last
 
 
+def _typed(data: bytes) -> str:
+    """Text typed while a turn runs: printable characters only, nothing from an escape sequence."""
+    return "" if b"\x1b" in data else "".join(c for c in data.decode("utf-8", "ignore") if c.isprintable())
+
+
 LABELS = {"bash": "Bash", "read_file": "Read", "write_file": "Write", "delegate": "Delegate"}
 
 
@@ -668,7 +673,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
         _print_history(saved)
 
     evloop = asyncio.get_running_loop()
-    watch = {"fd": None, "on": False, "saved": None, "last": 0.0, "task": None, "stopped": False}
+    watch = {"fd": None, "on": False, "saved": None, "last": 0.0, "task": None, "stopped": False, "typed": ""}
     try:
         watch["fd"] = sys.stdin.fileno() if sys.stdin.isatty() else None
     except (ValueError, OSError):
@@ -683,6 +688,8 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
         if stop and watch["task"] and not watch["task"].done():
             watch["stopped"] = True
             watch["task"].cancel()
+        else:
+            watch["typed"] += _typed(data)
 
     def _arm() -> None:
         if watch["fd"] is None or watch["on"]:
@@ -925,7 +932,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
             mark = len(messages)
             messages.append({"role": "user", "content": text})
             task = asyncio.create_task(turn(session, messages, sid, model, stats, ask))
-            watch["task"], watch["stopped"], watch["last"] = task, False, 0.0
+            watch["task"], watch["stopped"], watch["last"], watch["typed"] = task, False, 0.0, ""
             _arm()
             try:
                 await task
@@ -949,6 +956,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
             finally:
                 watch["task"] = None
                 _pause()
+            prefill += watch["typed"]  # keys typed while the turn was running wait in the next prompt
 
 
 
@@ -1035,6 +1043,8 @@ def selftest() -> None:
     assert _esc_hits(b"\x1b\x1b", 0.0, 100.0)[0]
     assert not _esc_hits(b"\x1b", 100.0, 102.0)[0]
     assert not _esc_hits(b"\x1b[A", 0.0, 100.0)[0]
+    # keys typed during a turn are kept as text, escape sequences and control keys are dropped
+    assert _typed("привет".encode()) == "привет" and _typed(b"a\r\x7f") == "a" and _typed(b"\x1b[A") == ""
 
     # stream retries network errors before the first chunk, never after one
     import aiohttp as _aio
