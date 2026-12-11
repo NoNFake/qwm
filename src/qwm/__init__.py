@@ -1274,6 +1274,8 @@ def selftest() -> None:
         assert new == "written 4 chars (new file)", new
         assert res == "written 4 chars (+1 -1 lines)", res
         assert "-b" in buf.getvalue() and "+c" in buf.getvalue(), buf.getvalue()
+        bad = asyncio.run(run_tool("write_file", {"path": "f.txt", "content": {"a": 1}}, yes))
+        assert bad == "error: content must be a string", bad
         # bash commands run without the API keys in their environment
         old_keys = {k: os.environ.get(k) for k in ("QWM_API_KEY", "AA_API_KEY")}
         os.environ["QWM_API_KEY"], os.environ["AA_API_KEY"] = "secret-one", "secret-two"

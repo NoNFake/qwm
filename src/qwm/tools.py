@@ -225,6 +225,8 @@ async def run(
             return text + (f"\n[truncated at {MAX_FILE} chars]" if truncated else "")
 
         if name == "write_file":
+            if not isinstance(args.get("content"), str):
+                return "error: content must be a string"
             path = safe(args["path"])
             try:
                 shown = path.relative_to(Path.cwd().resolve())
