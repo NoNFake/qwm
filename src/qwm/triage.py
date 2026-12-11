@@ -71,7 +71,7 @@ def _write(path: Path, kept: list[dict]) -> None:
     tmp.replace(path)
 
 
-async def run(cands: list[dict], model: str, effort: str, in_path: Path, out_path: Path | None = None, session=None, stream_fn=stream) -> list[dict]:
+async def run(cands: list[dict], model: str, effort: str, out_path: Path | None = None, session=None, stream_fn=stream) -> list[dict]:
     own = session is None
     if own:
         session_cm = aiohttp.ClientSession(trust_env=True)
@@ -121,7 +121,7 @@ def selftest() -> None:
     ]
 
     async def go():
-        return await run(cands, "fake-model", "", Path("/tmp/x.json"), None, session=object(), stream_fn=fake_stream)
+        return await run(cands, "fake-model", "", None, session=object(), stream_fn=fake_stream)
 
     kept = asyncio.run(go())
     assert [k["id"] for k in kept] == ["b"], kept
@@ -149,7 +149,7 @@ def selftest() -> None:
 
     with tempfile.TemporaryDirectory() as d:
         out = Path(d) / "triage.json"
-        kept = asyncio.run(run(cands[:2], "fake-model", "", Path("/tmp/x.json"), out, session=object(), stream_fn=flaky_stream))
+        kept = asyncio.run(run(cands[:2], "fake-model", "", out, session=object(), stream_fn=flaky_stream))
         saved = json.loads(out.read_text(encoding="utf-8"))
     assert [k["id"] for k in kept] == ["b"] and [k["id"] for k in saved] == ["b"], (kept, saved)
     print("selftest ok")
@@ -159,7 +159,7 @@ async def _amain(args) -> None:
     in_path = Path(args.input)
     cands = json.loads(in_path.read_text(encoding="utf-8"))
     eff = _effort(args.effort)
-    await run(cands, args.model, eff, in_path, Path(args.output))
+    await run(cands, args.model, eff, Path(args.output))
 
 
 def _effort(v: str) -> str:

@@ -749,14 +749,12 @@ name = "qwm"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "aiodns" },
     { name = "aiohttp", extra = ["speedups"] },
     { name = "prompt-toolkit" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "aiodns", specifier = ">=4.0.4" },
     { name = "aiohttp", extras = ["speedups"], specifier = ">=3.14.5" },
     { name = "prompt-toolkit", specifier = ">=3.0" },
 ]
