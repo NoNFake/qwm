@@ -66,7 +66,7 @@ Chat commands
   /                   show command list
   /help [command]     show all commands or detailed usage for one
   /models [filter]    list models with AA Intelligence Index, price, context
-  /model [n|name]     show or switch model (bare /model shows how)
+  /model [n|name]     show or switch model; bare /model opens an arrow-key picker
   /effort [level]     show or set effort; bare /effort lists levels
   /scope [text]       show or set scope; /scope - clears it
   /sessions           list saved sessions
@@ -78,7 +78,8 @@ Chat commands
 
 Tab completes command names and arguments: /effort levels, /model ids and
 numbers, /session numbers and ids, /help command names. Press Tab twice to
-list all matches. A bare command prints its usage and options.
+list all matches. A bare command prints its usage and options. In the model
+picker: Up/Down or j/k move, PgUp/PgDn page, Enter selects, Esc cancels.
 
 Prompts & state
 ---------------

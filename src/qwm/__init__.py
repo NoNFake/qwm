@@ -1,4 +1,4 @@
-import os, sys, uuid, json, asyncio, argparse, difflib, readline, subprocess, termios, time, tty
+import os, sys, uuid, json, asyncio, argparse, difflib, readline, select, shutil, subprocess, termios, time, tty
 from importlib.metadata import metadata, version as pkg_version
 from pathlib import Path
 
@@ -296,6 +296,114 @@ def _show_sessions(items: list[dict]) -> None:
         print(f"[{i:>2}] {ts} · {s.get('model', '?')} · {len(msgs)} msgs · {first[:40]!r}")
 
 
+def _model_label(m: dict) -> str:
+    aa = f"AA {m['aa']:>4.1f}" if m["aa"] is not None else "AA   - "
+    pin = f"${m['in']:.2f}" if m["in"] is not None else "  -  "
+    pout = f"${m['out']:.2f}" if m["out"] is not None else "  -  "
+    ctx = f"{m['ctx'] // 1000}k" if m["ctx"] else "-"
+    return f"{m['id']:<30} {aa}  {pin}/{pout}  ctx {ctx}"
+
+
+def _read_key(fd: int) -> bytes:
+    b = os.read(fd, 1)
+    if b != b"\x1b":
+        return b
+
+    def more() -> bytes:
+        r, _, _ = select.select([fd], [], [], 0.03)
+        return os.read(fd, 1) if r else b""
+
+    c = more()
+    if not c:
+        return b"\x1b"
+    seq = b"\x1b" + c
+    if c not in (b"[", b"O"):
+        return seq
+    d = more()
+    if not d:
+        return seq
+    seq += d
+    if d in b"123456":
+        seq += more()
+    return seq
+
+
+def _pick_move(key: bytes, sel: int, count: int, page: int) -> int | None:
+    if key in (b"\x1b[A", b"k"):
+        return max(0, sel - 1)
+    if key in (b"\x1b[B", b"j"):
+        return min(count - 1, sel + 1)
+    if key == b"\x1b[5~":
+        return max(0, sel - page)
+    if key == b"\x1b[6~":
+        return min(count - 1, sel + page)
+    if key in (b"\x1b[H", b"\x1b[1~"):
+        return 0
+    if key in (b"\x1b[F", b"\x1b[4~"):
+        return count - 1
+    return None
+
+
+def _pick(items: list[str], title: str = "select", start: int = 0) -> int | None:
+    if not items or not sys.stdin.isatty():
+        return None
+    fd = sys.stdin.fileno()
+    size = shutil.get_terminal_size()
+    width = max(20, size.columns - 4)
+    rows = max(1, min(len(items), size.lines - 4))
+    labels = [s[:width] for s in items]
+    sel = max(0, min(start, len(items) - 1))
+    offset = max(0, min(sel, len(items) - rows))
+    drawn = 0
+
+    def draw() -> None:
+        nonlocal drawn
+        lines = []
+        for i in range(offset, min(offset + rows, len(labels))):
+            if i == sel:
+                lines.append(f"\x1b[7m> {labels[i]}\x1b[0m\x1b[K")
+            else:
+                lines.append(f"  {labels[i]}\x1b[K")
+        if drawn:
+            print(f"\x1b[{drawn - 1}A\r", end="", flush=True)
+        print("\n".join(lines), end="", flush=True)
+        drawn = len(lines)
+
+    old = termios.tcgetattr(fd)
+    print(f"\x1b[2m  {title}: ↑/↓ move · PgUp/PgDn · Enter select · Esc cancel\x1b[0m")
+    try:
+        tty.setcbreak(fd)
+        print("\x1b[?25l", end="", flush=True)
+        draw()
+        while True:
+            key = _read_key(fd)
+            if key in (b"\r", b"\n"):
+                return sel
+            if key in (b"\x1b", b"q", b"Q"):
+                return None
+            nxt = _pick_move(key, sel, len(items), rows)
+            if nxt is None:
+                continue
+            sel = nxt
+            if sel < offset:
+                offset = sel
+            elif sel >= offset + rows:
+                offset = sel - rows + 1
+            draw()
+    except KeyboardInterrupt:
+        return None
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        print("\x1b[?25h", end="", flush=True)
+        if drawn:
+            print(f"\x1b[{drawn - 1}A\r", end="", flush=True)
+            for i in range(drawn):
+                print("\x1b[2K", end="")
+                if i < drawn - 1:
+                    print("\n", end="")
+            print(f"\x1b[{drawn - 1}A\r", end="", flush=True)
+
+
 def _setup_readline(models=lambda: [], sessions=lambda: []) -> None:
     def _complete(text: str, state: int) -> str | None:
         # readline passes only the current word; the whole line names the command
@@ -489,11 +597,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 shown = [m for m in models_cache if flt in m["id"].lower()] if flt else models_cache
                 for i, m in enumerate(shown, 1):
                     mark = "*" if m["id"] == model else " "
-                    aa = f"AA {m['aa']:>4.1f}" if m["aa"] is not None else "AA   - "
-                    pin = f"${m['in']:.2f}" if m["in"] is not None else "  -  "
-                    pout = f"${m['out']:.2f}" if m["out"] is not None else "  -  "
-                    ctx = f"{m['ctx'] // 1000}k" if m["ctx"] else "-"
-                    print(f"[{i:>3}]{mark} {m['id']:<30} {aa}  {pin}/{pout}  ctx {ctx}")
+                    print(f"[{i:>3}]{mark} {_model_label(m)}")
                 if flt:
                     models_cache = shown
                 continue
@@ -522,7 +626,25 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 print(f"scope: {scope or 'cleared'}")
                 continue
             if text == "/model":
-                print(f"model: {model} · switch with /model <n|name> · list with /models")
+                if not models_cache:
+                    models_cache = await list_models(session)
+                if not models_cache:
+                    print("model: no models; run /models")
+                    continue
+                if not sys.stdin.isatty():
+                    for i, m in enumerate(models_cache, 1):
+                        print(f"[{i:>3}] {m['id']}")
+                    continue
+                start = next((i for i, m in enumerate(models_cache) if m["id"] == model), 0)
+                labels = [f"{'*' if m['id'] == model else ' '} {_model_label(m)}" for m in models_cache]
+                picked = _pick(labels, "model", start)
+                if picked is None:
+                    print(f"model: {model}")
+                    continue
+                m = models_cache[picked]
+                model = m["id"]
+                stats["ctx"] = m.get("ctx", 0)
+                print(f"model: {model}")
                 continue
             if text.startswith("/model "):
                 arg = text[7:].strip()
@@ -813,6 +935,15 @@ def selftest() -> None:
     assert {"1", "abcdef01"} <= set(_complete_matches("/session ", [], [{"sid": "abcdef01"}]))
     assert "/help" in _complete_matches("/he", [], [])
     assert "/effort" in USAGE and "high" in USAGE["/effort"]
+    # model picker navigation clamps and pages
+    from qwm import _pick_move
+    assert _pick_move(b"\x1b[A", 0, 5, 3) == 0
+    assert _pick_move(b"\x1b[B", 4, 5, 3) == 4
+    assert _pick_move(b"j", 1, 5, 3) == 2
+    assert _pick_move(b"\x1b[6~", 0, 10, 3) == 3
+    assert _pick_move(b"\x1b[5~", 1, 10, 3) == 0
+    assert _pick_move(b"\x1b[F", 0, 10, 3) == 9
+    assert _pick_move(b"x", 1, 10, 3) is None
     print("selftest ok")
 
 
