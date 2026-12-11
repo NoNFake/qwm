@@ -1,0 +1,267 @@
+"""Stage 3 PoC gate: run a model-written proof of concept in a temp dir, keep only what prints the canary.
+
+Reads .qwm/triage.json, writes .qwm/verified.json.
+Usage: python -m qwm.poc [--model M] [--effort E] [--repo .] [--python VENV_PYTHON]
+"""
+import argparse, asyncio, contextlib, json, os, re, secrets, sys, tempfile
+from pathlib import Path
+
+import aiohttp
+
+from .chat import EFFORT, MODEL, Reply, stream
+from .tools import _SECRET_ENV, _kill_group, _num_env
+from .triage import _write
+
+MAX_TRIES = 3
+TIMEOUT = _num_env("QWM_POC_TIMEOUT", 60)  # seconds per run, None = no limit
+MAX_OUT = 8_000
+
+SYSTEM = """You write one proof-of-concept script for a vulnerability that triage kept as a candidate.
+The script runs alone in an empty temp directory; the repository root is on sys.path.
+Prove the vulnerability by making the vulnerable code produce a canary value that only you know.
+Rules:
+- One self-contained Python script. No network. Do not start servers or daemons. Do not write outside the current directory. Do not modify the repository.
+- Build the malicious input yourself and pass it through the vulnerable code: import the target and call the function, or load the target file by path. If the input arrives through a framework object (request, session), set it up on the imported module or install your own stub module in sys.modules before importing the target.
+- Missing third-party packages import as MagicMock. A mocked decorator called with one function returns that function; everything else is a plain mock.
+- The canary must come out of the sink: command output, evaluated value, file content, or the argument the sink received. Printing it without going through the sink is not a proof.
+- On success print exactly one final line: CANARY=<canary>. On failure exit with a non-zero status.
+- Reply with the script only. No markdown, no explanation."""
+
+# shortcut: missing packages become mocks and a mocked decorator keeps the function, which covers
+# the common "handler behind a framework decorator" case -> install real dependencies with --python
+RUNNER = '''\
+import importlib.abc, importlib.util, runpy, sys
+from unittest.mock import MagicMock
+
+repo, script = sys.argv[1], sys.argv[2]
+sys.path.insert(0, repo)
+
+
+class _Mock(MagicMock):
+    def __call__(self, *a, **k):
+        return a[0] if len(a) == 1 and not k and callable(a[0]) else super().__call__(*a, **k)
+
+
+class _Loader(importlib.abc.Loader):
+    def create_module(self, spec):
+        m = _Mock(name=spec.name)
+        m.__name__, m.__path__, m.__spec__, m.__loader__ = spec.name, [], spec, self
+        return m
+
+    def exec_module(self, module):
+        pass
+
+
+class _Finder(importlib.abc.MetaPathFinder):
+    """Anything that is not installed and not in the standard library imports as a mock."""
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] in sys.stdlib_module_names:
+            return None
+        for finder in sys.meta_path:
+            if finder is not self:
+                try:
+                    if finder.find_spec(fullname, path, target):
+                        return None
+                except Exception:
+                    pass
+        return importlib.util.spec_from_loader(fullname, _Loader())
+
+
+sys.meta_path.append(_Finder())
+runpy.run_path(script, run_name="__main__")
+'''
+
+
+def _script(text: str) -> str:
+    """The script in the reply: inside a code fence when there is one, the whole text otherwise."""
+    m = re.search(r"```(?:python)?\n(.*?)```", text, re.S)
+    return (m.group(1) if m else text).strip()
+
+
+async def _run(script: str, repo: Path, python: str | None) -> tuple[str, int]:
+    """Run the script in an empty temp dir; return (output, exit code)."""
+    env = {k: v for k, v in os.environ.items() if k not in _SECRET_ENV}
+    env["PYTHONPATH"] = str(repo)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"  # the repository must stay untouched
+    # shortcut: the script runs with the user's file and network rights, only the API keys are removed
+    # -> run the PoC in a container or a network namespace
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "poc.py").write_text(script, encoding="utf-8")
+        if python:
+            cmd = [python, "poc.py"]
+        else:
+            (Path(d) / "runner.py").write_text(RUNNER, encoding="utf-8")
+            cmd = [sys.executable, "runner.py", str(repo), "poc.py"]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=d,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
+            env=env,
+        )
+
+        async def read() -> bytes:
+            chunks, total = [], 0
+            while total < MAX_OUT and (chunk := await proc.stdout.read(4096)):
+                chunks.append(chunk)
+                total += len(chunk)
+            return b"".join(chunks)
+
+        try:
+            out = await asyncio.wait_for(read(), timeout=TIMEOUT)
+            await asyncio.wait_for(proc.wait(), timeout=5)
+            code = proc.returncode
+        except asyncio.TimeoutError:
+            _kill_group(proc)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=2)
+            out, code = f"timeout after {TIMEOUT:g}s".encode(), 1
+    return out.decode(errors="replace"), code
+
+
+async def verify(session, cand: dict, repo: Path, model: str, effort: str, python: str | None = None, stream_fn=stream, stats=None) -> dict | None:
+    """Proof for one candidate, or None when no try prints the canary."""
+    canary = "qwm-" + secrets.token_hex(8)
+    payload = {
+        "vuln_type": cand["vuln_type"],
+        "rule": cand["rule"],
+        "file_line": f"{cand['file']}:{cand['line']}",
+        "source": cand["source"],
+        "sink": cand["sink"],
+        "taint_path": cand["taint_path"],
+        "exploit_strategy": cand["exploit_strategy"],
+        "code_slice": cand.get("code_slice", ""),
+        "repo": str(repo),
+        "canary": canary,
+    }
+    last = {}
+    for attempt in range(1, MAX_TRIES + 1):
+        user = json.dumps({**payload, "previous_attempt": last} if last else payload, ensure_ascii=False)
+        reply = await stream_fn(
+            session,
+            [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
+            sid=secrets.token_hex(16), model=model, effort=effort, emit=lambda *_: None,
+        )
+        if stats is not None:
+            stats["cost"] += (reply.usage or {}).get("opencode", {}).get("allowance", 0)
+        script = _script(reply.text)
+        out, code = await _run(script, repo, python)
+        if code == 0 and f"CANARY={canary}" in out:
+            return {"poc": script, "canary": canary, "attempts": attempt, "output": out}
+        last = {"script": script, "exit_code": code, "output": out[-2_000:]}
+    return None
+
+
+async def run(cands: list[dict], repo: Path, model: str, effort: str, out_path: Path | None = None, python: str | None = None, session=None, stream_fn=stream) -> list[dict]:
+    own = session is None
+    if own:
+        session_cm = aiohttp.ClientSession(trust_env=True)
+        session = await session_cm.__aenter__()
+    kept, failed, stats = [], 0, {"cost": 0.0}
+    try:
+        for cand in cands:
+            try:
+                proof = await verify(session, cand, repo, model, effort, python, stream_fn, stats)
+            except Exception as e:  # one failed call must not throw away the whole run
+                failed += 1
+                print(f"error {cand['id']}: {e}")
+                continue
+            if proof is None:
+                print(f"discarded {cand['id']}: no canary after {MAX_TRIES} tries")
+                continue
+            kept.append({**cand, **proof})
+            if out_path is not None:  # after each proof, so a kill keeps the finished ones
+                _write(out_path, kept)
+    finally:
+        if own:
+            await session_cm.__aexit__(None, None, None)
+    if out_path is not None and not cands:
+        _write(out_path, kept)
+    print(f"total {len(cands)} / verified {len(kept)} / discarded {len(cands) - len(kept)} / errors {failed} · ${stats['cost']:.4f}")
+    return kept
+
+
+def selftest() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        repo = Path(d) / "repo"
+        repo.mkdir()
+        (repo / "target.py").write_text("import nowhere\n\n\ndef run(value):\n    return eval(value)\n", encoding="utf-8")
+        cand = {
+            "id": "t1", "kind": "sink", "rule": "eval", "file": "target.py", "line": 5, "func_name": "run",
+            "code_slice": "def run(value):\n    return eval(value)", "callers": [],
+            "verdict": "CANDIDATE", "vuln_type": "code_injection", "source": "target.py:1", "sink": "target.py:5",
+            "taint_path": ["value", "eval(value)"], "exploit_strategy": "pass a quoted string to run()",
+        }
+
+        def stream_of(*names):
+            """Fake model: one reply per name; the canary comes from the request, as for the real model."""
+            queue = list(names)
+
+            async def fn(session, messages, **kw):
+                canary = json.loads(messages[1]["content"])["canary"]
+                if not queue:
+                    raise AssertionError("more tries than expected")
+                script = {
+                    "good": 'import target\nprint("CANARY=" + target.run(repr(%s)))' % json.dumps(canary),
+                    "wrong": 'print("CANARY=qwm-0000")',
+                    "crash": "raise SystemExit(3)",
+                }[queue.pop(0)]
+                return Reply("```python\n" + script + "\n```", [], {"opencode": {"allowance": 0.01}}, 0.0, 0.0)
+
+            return fn
+
+        os.environ["QWM_API_KEY"], os.environ["AA_API_KEY"] = "secret-one", "secret-two"
+        # first try proves it through eval, with the missing package mocked and no .pyc left in the repository
+        proof = asyncio.run(verify(object(), cand, repo, "fake-model", "", stream_fn=stream_of("good")))
+        assert proof and proof["attempts"] == 1 and "CANARY=" + proof["canary"] in proof["output"], proof
+        assert not (repo / "__pycache__").exists()
+        # a crash and a wrong canary are fed back; the third try proves it
+        proof = asyncio.run(verify(object(), cand, repo, "fake-model", "", stream_fn=stream_of("crash", "wrong", "good")))
+        assert proof and proof["attempts"] == 3, proof
+        # no canary after MAX_TRIES: discarded
+        assert asyncio.run(verify(object(), cand, repo, "fake-model", "", stream_fn=stream_of("crash", "wrong", "crash"))) is None
+        # the run writes only the verified ones
+        out = Path(d) / "verified.json"
+        kept = asyncio.run(run([cand, {**cand, "id": "t2"}], repo, "fake-model", "", out, session=object(),
+                                 stream_fn=stream_of("good", "crash", "wrong", "crash")))
+        saved = json.loads(out.read_text(encoding="utf-8"))
+        assert [k["id"] for k in kept] == ["t1"] and [k["id"] for k in saved] == ["t1"], (kept, saved)
+        # the keys never reach the script
+        res = asyncio.run(_run('import os\nprint(os.environ.get("QWM_API_KEY"), os.environ.get("AA_API_KEY"))', repo, None))
+        assert res == ("None None\n", 0), res
+        assert _script("```python\nprint(1)\n```") == "print(1)" and _script("print(2)") == "print(2)"
+    print("selftest ok")
+
+
+async def _amain(args) -> None:
+    if not os.getenv("QWM_API_KEY", "").strip():
+        raise SystemExit("qwm: QWM_API_KEY is not set; put it in ~/.config/qwm/.env or export it")
+    cands = [c for c in json.loads(Path(args.input).read_text(encoding="utf-8")) if c.get("verdict") == "CANDIDATE"]
+    await run(cands, Path(args.repo).resolve(), args.model, _effort(args.effort), Path(args.output), args.python)
+
+
+def _effort(v: str) -> str:
+    v = (v or "").strip().lower()
+    return "" if v in ("", "off", "default", "none") else v
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="python -m qwm.poc", description=__doc__.splitlines()[0])
+    ap.add_argument("--model", default=MODEL)
+    ap.add_argument("--effort", default=EFFORT)
+    ap.add_argument("--input", default=".qwm/triage.json")
+    ap.add_argument("--output", default=".qwm/verified.json")
+    ap.add_argument("--repo", default=".", help="repository root the candidates were found in")
+    ap.add_argument("--python", default=None, help="interpreter with the target's dependencies; default mocks missing imports")
+    ap.add_argument("--selftest", action="store_true")
+    args = ap.parse_args()
+    if args.selftest:
+        selftest()
+        return
+    asyncio.run(_amain(args))
+
+
+if __name__ == "__main__":
+    main()
