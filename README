@@ -6,7 +6,7 @@ qwm - terminal cybersecurity and coding agent
 
 Install (global `qwm` command)
 -------------------------------
-  uv tool install git+https://github.com/OWNER/qwm
+  uv tool install git+https://github.com/NoNFake/qwm
   qwm
 
 Run
@@ -15,21 +15,46 @@ Run
   qwm -y                         start with tool auto-approve on
   qwm --model <name>             override default model
   qwm --effort <level>           set reasoning effort (low|medium|high|xhigh|max|off)
+  qwm --scope "<text>"           set the authorized target scope for this session
+  qwm --version                  print version
   uv run qwm --selftest          run built-in self-checks
   uv run qwm --eval m1,m2        run evals.json against one or more models
+
+Scope
+-----
+  qwm --scope "https://app.example.com/*, staging only, no DoS"
+  /scope                         show the current scope
+  /scope <text>                  change it mid-session
+
+Config files
+------------
+Precedence per key: environment > home config > workdir `.env`.
+
+  $QWM_CONFIG or ~/.config/qwm/.env   trusted; may set any key
+  ./.env                              workdir file; agent keys only
+
+A `./.env` that came from a cloned repo cannot change QWM_BASE_URL,
+QWM_REPO, proxies or TLS settings. That stops an untrusted checkout from
+receiving QWM_API_KEY or making /update install arbitrary code. Opt in with
+QWM_TRUST_CWD_ENV=1 in the shell or the home config when the workdir is
+yours (e.g. a local Ollama or proxy setup).
 
 Config (.env or environment)
 ----------------------------
   QWM_API_KEY         API key (required)
   QWM_BASE_URL        OpenAI-compatible endpoint (default: https://opencode.ai/inference/go/openai/v1)
   QWM_MODEL           default model (default: deepseek-v4.1-flash)
-  QWM_EFFORT          reasoning effort (low|medium|high|xhigh|max|none)
+  QWM_EFFORT          reasoning effort (low|medium|high|xhigh|max|none|off)
   QWM_TEMP            sampling temperature (eval uses 0.0)
   QWM_MAX_TOKENS      max output tokens (default: 4096)
   QWM_MAX_ROUNDS      max tool rounds per turn (default: 16)
   QWM_BASH_TIMEOUT    bash command timeout in seconds (default: 300)
+  QWM_STREAM_TIMEOUT  total stream timeout in seconds (default: 600, 0 = off)
+  QWM_STREAM_READ_TIMEOUT  max silence between chunks (default: 180, 0 = off)
   QWM_CONTEXT_LIMIT   optional context window size for ctx % display
   QWM_SCOPE           authorized target scope appended to system prompt
+  QWM_REPO            override the repo slug used by /update (trusted config only)
+  QWM_TRUST_CWD_ENV   set to 1 to let ./.env set every key (trusted workdir only)
   HTTP_PROXY          proxy URL for API requests and tools (e.g. http://127.0.0.1:8080)
   AA_API_KEY          optional Artificial Analysis Pro key (falls back to public web scores)
 
@@ -39,12 +64,15 @@ Local LLM example (Ollama):
 Chat commands
 -------------
   /                   show command list (Tab completes commands)
+  /help               same as /
   /models [filter]    list models with AA Intelligence Index, price, context
   /model [n|name]     show or switch model
   /effort [level]     show or set reasoning effort (low|medium|high|xhigh|max|off)
+  /scope [text]       show or set authorized target scope
   /sessions           list saved sessions
   /session <n|id>     load a saved session
   /auto               toggle tool auto-approve (or press 'a' at [y/N/a])
+  /update             upgrade qwm to latest version
   /clear              start a fresh session
   /exit, /q           quit
 

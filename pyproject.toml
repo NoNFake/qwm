@@ -16,7 +16,7 @@ dependencies = [
 qwm = "qwm:main"
 
 [project.urls]
-Repository = "https://github.com/OWNER/qwm"
+Repository = "https://github.com/NoNFake/qwm"
 
 [build-system]
 requires = ["hatchling"]
