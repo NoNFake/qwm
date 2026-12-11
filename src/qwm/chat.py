@@ -298,6 +298,11 @@ async def stream(
                             msg = f"{r.status} {e.get('code') or e.get('type') or ''}: {e.get('message')}"
                         except (ValueError, KeyError):
                             msg = f"{r.status}: {body[:300]}"
+                        low = msg.lower()
+                        if "temperature" in payload and "temperature" in low and ("unsupported" in low or "not supported" in low):
+                            # some models reject the parameter; the same request works without it
+                            payload.pop("temperature")
+                            continue
                         raise RuntimeError(msg)
 
 

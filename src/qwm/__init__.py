@@ -1139,6 +1139,28 @@ def selftest() -> None:
         else:
             raise AssertionError("retried after a chunk")
         assert s.n == 1, s.n
+        # a model that does not support temperature gets the request again without it
+        class _Resp400:
+            status = 400
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            async def text(self):
+                return '{"error": {"code": "unsupported_parameter", "message": "Unsupported parameter: \'temperature\' is not supported with this model."}}'
+        class _Once:
+            def __init__(self): self.n, self.sent = 0, []
+            def post(self, *a, **k):
+                self.n += 1
+                self.sent.append(dict(k.get("json")))  # a copy: the same payload object is reused for the retry
+                return _Resp400() if self.n == 1 else _Resp()
+        old_temp = os.environ.get("QWM_TEMP")
+        os.environ["QWM_TEMP"] = "0"
+        try:
+            s = _Once()
+            r = asyncio.run(stream(s, [{"role": "user", "content": "hi"}], sid="s", emit=lambda *a: None))
+            assert s.n == 2 and r.text == "ok", (s.n, r.text)
+            assert "temperature" in s.sent[0] and "temperature" not in s.sent[1], s.sent
+        finally:
+            os.environ.pop("QWM_TEMP", None) if old_temp is None else os.environ.__setitem__("QWM_TEMP", old_temp)
     finally:
         asyncio.sleep = old_sleep
         if old_key is None:
