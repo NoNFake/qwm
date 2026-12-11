@@ -216,7 +216,8 @@ async def turn(
         )
         stats["cost"] += (reply.usage or {}).get("opencode", {}).get("allowance", 0)
         print(f"\n\033[2m{reply.line(stats['cost'], stats.get('ctx', 0))}\033[0m")
-        if not reply.calls:
+        # on the cap round no tools are offered, so a call that comes back anyway is not run
+        if final or not reply.calls:
             messages.append({"role": "assistant", "content": reply.text})
             return
 
@@ -1099,6 +1100,23 @@ def selftest() -> None:
         qwm.stream, qwm.MAX_ROUNDS = old_stream, old_rounds
     assert seen_tools == [SCHEMAS, None], seen_tools
     assert msgs[-1] == {"role": "assistant", "content": "final"}, msgs[-1]
+    # a tool call returned on the tools-free cap round is not run
+    asked = []
+    async def count(q):
+        asked.append(q)
+        return False
+    async def stubborn_stream(session, messages, tools=None, **kw):
+        return Reply("final", [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": '{"cmd":"echo x"}'}}], None, 0.0, 0.0)
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    old_stream, old_rounds = qwm.stream, qwm.MAX_ROUNDS
+    qwm.stream, qwm.MAX_ROUNDS = stubborn_stream, 1
+    try:
+        asyncio.run(qwm.turn(None, msgs, "s", "m", {"cost": 0.0}, count))
+    finally:
+        qwm.stream, qwm.MAX_ROUNDS = old_stream, old_rounds
+    assert len(asked) == 1, asked  # only the first round's call, none from the cap round
+    assert sum(m["role"] == "tool" for m in msgs) == 1, msgs
+    assert msgs[-1] == {"role": "assistant", "content": "final"}, msgs
     # non-object tool arguments fail one call, not the whole turn
     bad = [Reply("", [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "[]"}}], None, 0.0, 0.0)]
     async def bad_stream(session, messages, tools=None, **kw):
