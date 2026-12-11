@@ -515,6 +515,7 @@ def selftest() -> None:
         @property
         def content(self):
             async def gen():
+                yield b"data: {broken json\n\n"
                 yield b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
                 yield b"data: [DONE]\n\n"
             return gen()

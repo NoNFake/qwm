@@ -5,9 +5,11 @@ import aiohttp
 
 
 
-BASE   = os.getenv("QWM_BASE_URL", "https://opencode.ai/inference/go/openai/v1")
+DEFAULT_BASE = "https://opencode.ai/inference/go/openai/v1"
+BASE   = os.getenv("QWM_BASE_URL", DEFAULT_BASE)
 MODEL  = os.getenv("QWM_MODEL", "deepseek-v4.1-flash")
-EFFORT = os.getenv("QWM_EFFORT", "").strip()
+EFFORT = os.getenv("QWM_EFFORT", "").strip().lower()
+EFFORT = "" if EFFORT in ("none", "default") else EFFORT
 
 
 @dataclass
@@ -64,6 +66,25 @@ def _use_responses() -> bool:
     if v in ("0", "false", "no"):
         return False
     return "opencode.ai" in BASE
+
+
+def _num_env(name: str, default: float) -> float | None:
+    raw = os.getenv(name, str(default)).strip().lower()
+    if raw in ("", "0", "off", "none", "false"):
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _timeout() -> aiohttp.ClientTimeout:
+    # a stream can legitimately run for minutes; sock_read is the stall guard
+    return aiohttp.ClientTimeout(
+        total=_num_env("QWM_STREAM_TIMEOUT", 600),
+        sock_connect=30,
+        sock_read=_num_env("QWM_STREAM_READ_TIMEOUT", 180),
+    )
 
 
 def _to_responses(messages: list[dict], tools: list[dict] | None = None) -> tuple[str, list[dict], list[dict] | None]:
@@ -193,7 +214,9 @@ async def stream(
         temp=None,
         emit=_print
 ) -> Reply:
-    key = os.environ["QWM_API_KEY"]
+    key = os.environ.get("QWM_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("QWM_API_KEY is not set")
     responses = _use_responses()
     eff = effort if effort is not None else EFFORT
     t = os.getenv("QWM_TEMP") if temp is None else temp
@@ -257,6 +280,7 @@ async def stream(
 
     try:
         while True:
+            a0 = time.monotonic()
             ttft = 0.0
             text, think, calls, usage = [], [], {}, None
             try:
@@ -264,7 +288,7 @@ async def stream(
                     endpoint,
                     json=payload,
                     headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=120),
+                    timeout=_timeout(),
                 ) as r:
                     if r.status >= 400:
                         stop_spin()
@@ -285,7 +309,10 @@ async def stream(
                         data = line[5:].strip()
                         if data == "[DONE]":
                             break
-                        chunk = json.loads(data)
+                        try:
+                            chunk = json.loads(data)
+                        except ValueError:
+                            continue
                         typ = chunk.get("type")
                         if typ in ("error", "response.failed"):
                             stop_spin()
@@ -305,7 +332,7 @@ async def stream(
                                 "response.function_call_arguments.delta",
                             )
                         ):
-                            ttft = time.monotonic() - t0
+                            ttft = time.monotonic() - a0
                         feed(chunk, text, think, calls, on_emit)
                 break
             except (aiohttp.ClientError, TimeoutError) as e:
@@ -316,6 +343,11 @@ async def stream(
                 attempts += 1
                 print(f"\033[2mnetwork error: {e}, retry {attempts}/2\033[0m")
                 await asyncio.sleep(2)
+                if spin:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await spin
+                    spin = asyncio.create_task(_spin(t0))
+                    spin_done = False
     finally:
         if spin:
             stop_spin()
@@ -348,8 +380,11 @@ async def _cached_json(session, url: str, cache_name: str, headers: dict | None 
             data = await r.json(content_type=None)
     except (aiohttp.ClientError, TimeoutError, ValueError):
         return None
-    cp.parent.mkdir(parents=True, exist_ok=True)
-    cp.write_text(json.dumps(data), encoding="utf-8")
+    try:
+        cp.parent.mkdir(parents=True, exist_ok=True)
+        cp.write_text(json.dumps(data), encoding="utf-8")
+    except OSError:
+        pass
     return data
 
 
@@ -420,8 +455,11 @@ async def _aa_scores(session, ids: list[str]) -> dict[str, float]:
                 scores[s] = val
 
     if scores:
-        cp.parent.mkdir(parents=True, exist_ok=True)
-        cp.write_text(json.dumps(scores), encoding="utf-8")
+        try:
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            cp.write_text(json.dumps(scores), encoding="utf-8")
+        except OSError:
+            pass
     return scores
 
 
