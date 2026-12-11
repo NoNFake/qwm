@@ -105,16 +105,24 @@ def scan(root: Path) -> list[dict]:
         files[rel] = (src, tree)
         funcs += [(rel, f) for f in _funcs(tree)]
 
+    # one pass over every function: the names it calls, so each candidate's callers are a dict lookup
+    callers_by: dict[str, set[str]] = {}
+    for rel, g in funcs:
+        for c in ast.walk(g):
+            if isinstance(c, ast.Call):
+                callers_by.setdefault(_name(c.func).split(".")[-1], set()).add(f"{rel}:{g.name}")
+    by_file = {rel: _funcs(tree) for rel, (_, tree) in files.items()}
+
     out = []
     for rel, (src, tree) in files.items():
         lines = src.splitlines()
         found = []
         _sinks(tree, None, found)
         cands = [(c.lineno, "sink", rule, fn, c) for c, rule, fn in found]
-        cands += [(f.lineno, "authz", f"authz:{arg}", f, f) for f in _funcs(tree) if (arg := _authz(f))]
+        cands += [(f.lineno, "authz", f"authz:{arg}", f, f) for f in by_file[rel] if (arg := _authz(f))]
         for line, kind, rule, fn, node in sorted(cands, key=lambda c: c[0]):
             name = fn.name if fn else "<module>"
-            local = {f.name: f for f in _funcs(tree) if f is not fn}
+            local = {f.name: f for f in by_file[rel] if f is not fn}
             helpers = []
             if fn:
                 calls = sorted((c for c in ast.walk(fn) if isinstance(c, ast.Call)), key=lambda c: c.lineno)
@@ -129,13 +137,7 @@ def scan(root: Path) -> list[dict]:
                 parts = [ast.get_source_segment(src, node) or ""]
             # shortcut: callers are matched by function name only, so obj.run() counts
             # -> resolve the receiver type before counting it
-            callers = (
-                sorted(
-                    f"{f}:{g.name}" for f, g in funcs
-                    if g is not fn and any(_name(c.func).split(".")[-1] == name for c in ast.walk(g) if isinstance(c, ast.Call))
-                )
-                if fn else []
-            )
+            callers = sorted(callers_by.get(name, set()) - {f"{rel}:{name}"}) if fn else []
             out.append({
                 "id": hashlib.sha1(f"{rel}:{line}:{rule}".encode()).hexdigest()[:8],
                 "kind": kind,
