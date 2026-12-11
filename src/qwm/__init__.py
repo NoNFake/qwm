@@ -496,6 +496,7 @@ def _list_sessions(root: Path = SESSIONS_DIR) -> list[dict]:
 
 async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str = "") -> None:
     scope = (scope or os.getenv("QWM_SCOPE", "")).strip()
+    os.environ["QWM_SCOPE"] = scope
     models_cache: list[dict] = []
     sessions_cache: list[dict] = []
     _setup_readline(lambda: models_cache, lambda: sessions_cache or _list_sessions())
@@ -671,6 +672,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 scope = text[7:].strip()
                 if scope.lower() in ("-", "clear", "off", "none"):
                     scope = ""
+                os.environ["QWM_SCOPE"] = scope
                 base[:] = [{"role": "system", "content": _system(scope)}] if SYSTEM else []
                 messages = list(base) + [m for m in messages if m.get("role") != "system"]
                 print(f"scope: {scope or 'cleared'}")
@@ -795,6 +797,29 @@ def selftest() -> None:
         fp.write_text("x" * 40_000, encoding="utf-8")
         big, cut = _read_text(fp, 1, None)
         assert cut and len(big) == _mf, (cut, len(big))
+    # scope blocks hosts outside QWM_SCOPE before the command runs
+    from .tools import out_of_scope
+    keep = os.environ.get("QWM_SCOPE")
+    os.environ["QWM_SCOPE"] = "https://app.example.com/*, staging only, no DoS"
+    try:
+        assert out_of_scope("ls -la; grep -rn example.org .") == []
+        assert out_of_scope("curl -s https://app.example.com/ | head") == []
+        assert out_of_scope("nmap -sV -oN /tmp/n.txt app.example.com") == []
+        assert out_of_scope("curl -x http://127.0.0.1:8080 http://[::1]:80/ http://localhost/x") == []
+        assert out_of_scope("dig +short @8.8.8.8 app.example.com") == []
+        assert out_of_scope("curl -s https://evil.example.org/") == ["evil.example.org"]
+        assert out_of_scope("nmap -sV evil.example.org") == ["evil.example.org"]
+        assert out_of_scope("subfinder -d example.com") == ["example.com"]
+    finally:
+        os.environ["QWM_SCOPE"] = keep or ""
+        if keep is None:
+            del os.environ["QWM_SCOPE"]
+    os.environ["QWM_SCOPE"] = "*.example.com"
+    assert out_of_scope("nmap a.b.example.com") == []
+    assert out_of_scope("nmap example.com") == ["example.com"]
+    os.environ["QWM_SCOPE"] = ""
+    assert out_of_scope("nmap evil.example.org") == []
+
     from .eval import check_case
     assert check_case({"expect": ["ok"], "forbid": [r"\*\*"]}, "ok", []) == []
     assert check_case({"expect": ["ok"], "forbid": [r"\*\*"]}, "**ok**", []) == ["forbidden:\\*\\*"]

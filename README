@@ -31,6 +31,12 @@ Scope
   /scope                         show the current scope
   /scope <text>                  change it mid-session
 
+A bash command that names a host outside the scope is blocked before it runs and
+audited as blocked. Hosts in URLs are always checked; bare hostnames only when
+the command uses a network tool (nmap, curl, dig, ...). Loopback is always
+allowed, `*.example.com` covers subdomains but not the apex, IPs match exactly.
+Without a scope nothing is blocked.
+
 Config files
 ------------
 Precedence per key: environment > home config > workdir `.env`.

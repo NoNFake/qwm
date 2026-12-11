@@ -1,4 +1,5 @@
-import asyncio, contextlib, json, os, signal, subprocess, time
+import asyncio, contextlib, json, os, re, signal, subprocess, time
+from fnmatch import fnmatch
 from collections import deque
 from pathlib import Path
 
@@ -8,6 +9,39 @@ MAX_TAIL = 2_000
 MAX_PRINT = 20_000
 HEAD_OUT = MAX_OUT - MAX_TAIL
 TIMEOUT  = int(os.getenv("QWM_BASH_TIMEOUT", "300"))
+
+# shortcut: bare hostnames are checked only when the command names a network tool, tokens that
+# end in a file extension are skipped, and targets read from a file (-iL, -l) pass unchecked.
+_NET_TOOL = re.compile(
+    r"\b(nmap|masscan|naabu|rustscan|ffuf|feroxbuster|gobuster|dirb|nuclei|nikto|sqlmap|httpx|"
+    r"httprobe|subfinder|amass|assetfinder|dnsx|katana|gospider|hakrawler|dalfox|jwt_tool|dig|"
+    r"nslookup|host|whois|curl|wget|openssl|ssh|scp|sftp|nc|ncat|netcat|telnet|ping|traceroute|"
+    r"mtr|smbclient|rpcclient|enum4linux|ldapsearch|redis-cli|mysql|psql|mongo)\b"
+)
+_FILE_EXT = {
+    "txt", "xml", "json", "jsonl", "csv", "log", "py", "sh", "js", "ts", "html", "htm", "md", "out",
+    "yaml", "yml", "conf", "cfg", "ini", "list", "lst", "tmp", "db", "sqlite", "zip", "tar", "gz",
+    "pem", "crt", "key", "csr", "nmap", "gnmap", "har", "png", "jpg", "jpeg", "pdf", "toml", "lock",
+}
+
+
+def out_of_scope(cmd: str) -> list[str]:
+    """Hosts in cmd that QWM_SCOPE does not cover; empty when no scope is set."""
+    scope = os.getenv("QWM_SCOPE", "")
+    if not scope.strip():
+        return []
+    pats = re.findall(r"(?:\*\.)?(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+", scope.lower())
+    hosts = {h.strip(".,;'\"").strip("[]") for h in re.findall(r"://(?:[^/\s@]+@)?(\[[0-9a-fA-F:]+\]|\w[^/\s:@]*)", cmd)}
+    if _NET_TOOL.search(cmd):
+        hosts |= {
+            h for h in re.findall(r"(?<![\w.@])(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+\b", cmd)
+            if h.rsplit(".", 1)[-1].lower() not in _FILE_EXT
+        }
+    return sorted(
+        h for h in hosts
+        if h.lower() not in ("localhost", "::1", "0.0.0.0") and not h.startswith("127.")
+        and not any(fnmatch(h.lower(), p) for p in pats)
+    )
 
 
 SCHEMAS = [
@@ -178,6 +212,10 @@ async def run(
             if not isinstance(cmd, str) or not cmd.strip():
                 return "error: missing 'cmd'"
             cmd = cmd.strip()
+            if bad := out_of_scope(cmd):
+                res = f"blocked: {', '.join(bad)} is outside the authorized scope; widen it with /scope"
+                _audit(name, {"cmd": cmd}, res)
+                return res
             if not await confirm(f"run: {cmd}?"):
                 _audit(name, {"cmd": cmd}, "denied")
                 return "denied by user"
