@@ -73,8 +73,14 @@ async def turn(
     stats: dict,
     confirm_fn=confirm,
 ) -> None:
-    for _ in range(MAX_ROUNDS):
-        reply = await stream(session, messages, tools=SCHEMAS, sid=sid, model=model, effort=stats.get("effort"))
+    # one extra tools-free round so the cap still ends with an answer, not a dangling tool result
+    for rnd in range(MAX_ROUNDS + 1):
+        final = rnd == MAX_ROUNDS
+        if final:
+            print(f"\n[stop: {MAX_ROUNDS} tool rounds, asking for summary]")
+        reply = await stream(
+            session, messages, tools=None if final else SCHEMAS, sid=sid, model=model, effort=stats.get("effort")
+        )
         stats["cost"] += (reply.usage or {}).get("opencode", {}).get("allowance", 0)
         print(f"\n\033[2m{reply.line(stats['cost'], stats.get('ctx', 0))}\033[0m")
         if not reply.calls:
@@ -103,7 +109,6 @@ async def turn(
             messages.append(
                 {"role": "tool", "tool_call_id": call["id"], "content": result}
             )
-    print(f"\n[stop: {MAX_ROUNDS} tool rounds]")
 
 
 
@@ -497,6 +502,22 @@ def selftest() -> None:
     finally:
         builtins.input, qwm.stream, qwm._save_session = old_input, old_stream, old_save
     assert seen[2] == ["system", "user"], seen[2]
+    # the round cap still ends with a tools-free answer, not a dangling tool result
+    capped = [Reply("", [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}], None, 0.0, 0.0)]
+    seen_tools: list = []
+    async def cap_stream(session, messages, tools=None, **kw):
+        seen_tools.append(tools)
+        return capped.pop(0) if capped else Reply("final", [], None, 0.0, 0.0)
+    async def no(_): return False
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    old_stream, old_rounds = qwm.stream, qwm.MAX_ROUNDS
+    qwm.stream, qwm.MAX_ROUNDS = cap_stream, 1
+    try:
+        asyncio.run(qwm.turn(None, msgs, "s", "m", {"cost": 0.0}, no))
+    finally:
+        qwm.stream, qwm.MAX_ROUNDS = old_stream, old_rounds
+    assert seen_tools == [SCHEMAS, None], seen_tools
+    assert msgs[-1] == {"role": "assistant", "content": "final"}, msgs[-1]
 
     # responses API message conversion and SSE parsing
     from .chat import _to_responses, _norm_usage
