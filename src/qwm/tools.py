@@ -48,7 +48,7 @@ DELEGATE = {
     "type": "function",
     "function": {
         "name": "delegate",
-        "description": "Hand a self-contained task to a cheaper, faster sub-agent that has the same tools; returns its final answer",
+        "description": "Hand a self-contained task to the sub-agent, which runs all tools (read_file, write_file, bash) and returns the result. You plan and delegate; you do not run tools yourself",
         "parameters": {
             "type": "object",
             "properties": {"task": {"type": "string"}},

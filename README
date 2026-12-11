@@ -98,9 +98,10 @@ Orchestrator mode
   Shift+Tab toggles the orchestrator without losing what you typed.
 
 Normal mode: one model does everything. Orchestrator mode: the main model
-thinks and hands self-contained tasks to a sub-agent through the `delegate`
-tool. The sub-agent is the cheaper, faster model you picked; it works with the
-same tools and confirmations in its own context and returns its answer. Its
+thinks and decides what to do and why; it has no tools of its own and hands
+every task to a sub-agent through the `delegate` tool. The sub-agent is the
+cheaper, faster model you picked; it runs `bash`, `read_file` and `write_file`
+with the same confirmations in its own context and returns its answer. Its
 output is marked with `│`, and its cost is added to the session total.
 
 `/orch` opens the model list twice: first for the main model, then for the
