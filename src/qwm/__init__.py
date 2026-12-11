@@ -762,6 +762,165 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
             return True
         return ans == "y"
 
+    async def command(text: str) -> str | None:
+        """Run a slash command: "" when it was handled, "exit" to quit, None when the text is a message."""
+        nonlocal model, messages, sid, scope, sessions_cache, models_cache
+        if text in ("/", "/help"):
+            for cmd, desc in COMMANDS.items():
+                print(f"  {cmd:<10} {desc}")
+            return ""
+        if text.startswith("/help "):
+            cmd = text[6:].strip()
+            cmd = cmd if cmd.startswith("/") else "/" + cmd
+            print(f"  {USAGE.get(cmd, f'unknown command: {cmd}')}")
+            return ""
+        if text in ("/exit", "/q"):
+            return "exit"
+        if text == "/auto":
+            stats["auto"] = not stats["auto"]
+            print(f"auto: {'on' if stats['auto'] else 'off'}")
+            return ""
+        if text in ("/clear", "/new"):
+            messages = list(base)
+            sid = uuid.uuid4().hex
+            stats["cost"] = 0.0
+            print("new chat" if text == "/new" else "cleared")
+            return ""
+        if text == "/update":
+            slug = _repo_slug()
+            cmd = (
+                ["uv", "tool", "install", "--force", f"git+https://github.com/{slug}"]
+                if slug and not slug.startswith("OWNER/")
+                else ["uv", "tool", "upgrade", "qwm"]
+            )
+            rc = subprocess.call(cmd)
+            print("updated, restart qwm" if rc == 0 else f"update failed (exit {rc})")
+            return ""
+        if text == "/session":
+            sessions_cache = _list_sessions()
+            if not sessions_cache:
+                print("no saved sessions")
+                return ""
+            if not sys.stdin.isatty():
+                for i, s in enumerate(sessions_cache, 1):
+                    print(f"[{i:>2}] {_session_label(s)}")
+                return ""
+            start = next((i for i, s in enumerate(sessions_cache) if s.get("sid") == sid), 0)
+            labels = [f"{i:>2} {_session_label(s)}" for i, s in enumerate(sessions_cache, 1)]
+            picked = _pick(labels, "session", start)
+            if picked is not None:
+                load_session(sessions_cache[picked])
+            return ""
+        if text.startswith("/session "):
+            arg = text[9:].strip()
+            if not sessions_cache:
+                sessions_cache = _list_sessions()
+            picked = (
+                sessions_cache[int(arg) - 1]
+                if arg.isdigit() and 1 <= int(arg) <= len(sessions_cache)
+                else next((s for s in sessions_cache if s.get("sid", "").startswith(arg)), None)
+            )
+            if not picked:
+                print(f"session not found: {arg}")
+                return ""
+            load_session(picked)
+            return ""
+        if text == "/effort":
+            opts = [*EFFORTS, "off"]
+            cur = stats["effort"] or "off"
+            if not sys.stdin.isatty():
+                print(f"effort: {stats['effort'] or 'default'} · options: {', '.join(opts)}")
+                return ""
+            labels = [f"{'*' if o == cur else ' '} {o}" for o in opts]
+            picked = _pick(labels, "effort", opts.index(cur) if cur in opts else 0)
+            if picked is None:
+                print(f"effort: {stats['effort'] or 'default'}")
+                return ""
+            val = "" if opts[picked] == "off" else opts[picked]
+            stats["effort"] = val
+            _save_prefs({**_load_prefs(), "effort": val})
+            print(f"effort: {val or 'default'} · saved")
+            return ""
+        if text.startswith("/effort "):
+            val = _effort(text[8:])
+            if val and val not in EFFORTS:
+                print(f"effort: invalid {text[8:].strip()!r}; use {', '.join(EFFORTS)} or off")
+                return ""
+            stats["effort"] = val
+            _save_prefs({**_load_prefs(), "effort": val})
+            print(f"effort: {stats['effort'] or 'default'} · saved")
+            return ""
+        if text == "/scope":
+            print(f"scope: {scope or 'not set'} · set with /scope <text>, clear with /scope -")
+            return ""
+        if text.startswith("/scope "):
+            scope = text[7:].strip()
+            if scope.lower() in ("-", "clear", "off", "none"):
+                scope = ""
+            os.environ["QWM_SCOPE"] = scope
+            base[:] = [{"role": "system", "content": _system(scope)}] if SYSTEM else []
+            messages = list(base) + [m for m in messages if m.get("role") != "system"]
+            print(f"scope: {scope or 'cleared'}")
+            return ""
+        if text == "/orch":
+            await pick_orch()
+            return ""
+        if text.startswith("/orch "):
+            if text[6:].strip().lower() in ("-", "off"):
+                orch_off()
+            else:
+                print("orchestrator: /orch picks both models · /orch off disables")
+            return ""
+        if stats["sub"] and text.startswith("/model"):
+            print("model: orchestrator mode is on; /orch picks the main and the sub-agent model")
+            return ""
+        if text == "/model":
+            if not models_cache:
+                models_cache = await list_models(session)
+            if not models_cache:
+                print("model: no models available; check QWM_BASE_URL or network")
+                return ""
+            if not sys.stdin.isatty():
+                for i, m in enumerate(models_cache, 1):
+                    print(f"[{i:>3}] {m['id']}")
+                return ""
+            start = next((i for i, m in enumerate(models_cache) if m["id"] == model), 0)
+            labels = [f"{'*' if m['id'] == model else ' '} {_model_label(m)}" for m in models_cache]
+            picked = _pick(labels, "model", start)
+            if picked is None:
+                print(f"model: {model} · effort {stats['effort'] or 'default'}")
+                return ""
+            m = models_cache[picked]
+            model = m["id"]
+            stats["ctx"] = m.get("ctx", 0)
+            print(f"model: {model} · effort {stats['effort'] or 'default'}")
+            return ""
+        if text.startswith("/model "):
+            arg = text[7:].strip()
+            if arg.isdigit():
+                if not models_cache:
+                    print("model: open /model to load the picker first")
+                    return ""
+                n = int(arg)
+                if not 1 <= n <= len(models_cache):
+                    print(f"model: no [{n}]; open /model to see 1..{len(models_cache)}")
+                    return ""
+                m = models_cache[n - 1]
+                model = m["id"]
+                stats["ctx"] = m.get("ctx", 0)
+            else:
+                model = arg
+                m = next((x for x in models_cache if x["id"] == model), None)
+                stats["ctx"] = m.get("ctx", 0) if m else 0
+            print(f"model: {model} · effort {stats['effort'] or 'default'}")
+            return ""
+        if text.startswith("/"):
+            close = difflib.get_close_matches(text.split(" ", 1)[0], COMMANDS, n=1, cutoff=0.4)
+            hint = f" · did you mean {close[0]}?" if close else ""
+            print(f"unknown command: {text}{hint}")
+            return ""
+        return None
+
     async with aiohttp.ClientSession(trust_env=True) as session:
         latest = await _latest_tag(session)
         upd = f" · update {latest} available" if latest else ""
@@ -796,159 +955,9 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
             if not text:
                 continue
 
-            if text in ("/", "/help"):
-                for cmd, desc in COMMANDS.items():
-                    print(f"  {cmd:<10} {desc}")
-                continue
-            if text.startswith("/help "):
-                cmd = text[6:].strip()
-                cmd = cmd if cmd.startswith("/") else "/" + cmd
-                print(f"  {USAGE.get(cmd, f'unknown command: {cmd}')}")
-                continue
-            if text in ("/exit", "/q"):
-                return
-            if text == "/auto":
-                stats["auto"] = not stats["auto"]
-                print(f"auto: {'on' if stats['auto'] else 'off'}")
-                continue
-            if text in ("/clear", "/new"):
-                messages = list(base)
-                sid = uuid.uuid4().hex
-                stats["cost"] = 0.0
-                print("new chat" if text == "/new" else "cleared")
-                continue
-            if text == "/update":
-                slug = _repo_slug()
-                cmd = (
-                    ["uv", "tool", "install", "--force", f"git+https://github.com/{slug}"]
-                    if slug and not slug.startswith("OWNER/")
-                    else ["uv", "tool", "upgrade", "qwm"]
-                )
-                rc = subprocess.call(cmd)
-                print("updated, restart qwm" if rc == 0 else f"update failed (exit {rc})")
-                continue
-            if text == "/session":
-                sessions_cache = _list_sessions()
-                if not sessions_cache:
-                    print("no saved sessions")
-                    continue
-                if not sys.stdin.isatty():
-                    for i, s in enumerate(sessions_cache, 1):
-                        print(f"[{i:>2}] {_session_label(s)}")
-                    continue
-                start = next((i for i, s in enumerate(sessions_cache) if s.get("sid") == sid), 0)
-                labels = [f"{i:>2} {_session_label(s)}" for i, s in enumerate(sessions_cache, 1)]
-                picked = _pick(labels, "session", start)
-                if picked is not None:
-                    load_session(sessions_cache[picked])
-                continue
-            if text.startswith("/session "):
-                arg = text[9:].strip()
-                if not sessions_cache:
-                    sessions_cache = _list_sessions()
-                picked = (
-                    sessions_cache[int(arg) - 1]
-                    if arg.isdigit() and 1 <= int(arg) <= len(sessions_cache)
-                    else next((s for s in sessions_cache if s.get("sid", "").startswith(arg)), None)
-                )
-                if not picked:
-                    print(f"session not found: {arg}")
-                    continue
-                load_session(picked)
-                continue
-            if text == "/effort":
-                opts = [*EFFORTS, "off"]
-                cur = stats["effort"] or "off"
-                if not sys.stdin.isatty():
-                    print(f"effort: {stats['effort'] or 'default'} · options: {', '.join(opts)}")
-                    continue
-                labels = [f"{'*' if o == cur else ' '} {o}" for o in opts]
-                picked = _pick(labels, "effort", opts.index(cur) if cur in opts else 0)
-                if picked is None:
-                    print(f"effort: {stats['effort'] or 'default'}")
-                    continue
-                val = "" if opts[picked] == "off" else opts[picked]
-                stats["effort"] = val
-                _save_prefs({**_load_prefs(), "effort": val})
-                print(f"effort: {val or 'default'} · saved")
-                continue
-            if text.startswith("/effort "):
-                val = _effort(text[8:])
-                if val and val not in EFFORTS:
-                    print(f"effort: invalid {text[8:].strip()!r}; use {', '.join(EFFORTS)} or off")
-                    continue
-                stats["effort"] = val
-                _save_prefs({**_load_prefs(), "effort": val})
-                print(f"effort: {stats['effort'] or 'default'} · saved")
-                continue
-            if text == "/scope":
-                print(f"scope: {scope or 'not set'} · set with /scope <text>, clear with /scope -")
-                continue
-            if text.startswith("/scope "):
-                scope = text[7:].strip()
-                if scope.lower() in ("-", "clear", "off", "none"):
-                    scope = ""
-                os.environ["QWM_SCOPE"] = scope
-                base[:] = [{"role": "system", "content": _system(scope)}] if SYSTEM else []
-                messages = list(base) + [m for m in messages if m.get("role") != "system"]
-                print(f"scope: {scope or 'cleared'}")
-                continue
-            if text == "/orch":
-                await pick_orch()
-                continue
-            if text.startswith("/orch "):
-                if text[6:].strip().lower() in ("-", "off"):
-                    orch_off()
-                else:
-                    print("orchestrator: /orch picks both models · /orch off disables")
-                continue
-            if stats["sub"] and text.startswith("/model"):
-                print("model: orchestrator mode is on; /orch picks the main and the sub-agent model")
-                continue
-            if text == "/model":
-                if not models_cache:
-                    models_cache = await list_models(session)
-                if not models_cache:
-                    print("model: no models available; check QWM_BASE_URL or network")
-                    continue
-                if not sys.stdin.isatty():
-                    for i, m in enumerate(models_cache, 1):
-                        print(f"[{i:>3}] {m['id']}")
-                    continue
-                start = next((i for i, m in enumerate(models_cache) if m["id"] == model), 0)
-                labels = [f"{'*' if m['id'] == model else ' '} {_model_label(m)}" for m in models_cache]
-                picked = _pick(labels, "model", start)
-                if picked is None:
-                    print(f"model: {model} · effort {stats['effort'] or 'default'}")
-                    continue
-                m = models_cache[picked]
-                model = m["id"]
-                stats["ctx"] = m.get("ctx", 0)
-                print(f"model: {model} · effort {stats['effort'] or 'default'}")
-                continue
-            if text.startswith("/model "):
-                arg = text[7:].strip()
-                if arg.isdigit():
-                    if not models_cache:
-                        print("model: open /model to load the picker first")
-                        continue
-                    n = int(arg)
-                    if not 1 <= n <= len(models_cache):
-                        print(f"model: no [{n}]; open /model to see 1..{len(models_cache)}")
-                        continue
-                    m = models_cache[n - 1]
-                    model = m["id"]
-                    stats["ctx"] = m.get("ctx", 0)
-                else:
-                    model = arg
-                    m = next((x for x in models_cache if x["id"] == model), None)
-                    stats["ctx"] = m.get("ctx", 0) if m else 0
-                print(f"model: {model} · effort {stats['effort'] or 'default'}")
-                continue
-            if text.startswith("/"):
-                close = difflib.get_close_matches(text.split(" ", 1)[0], COMMANDS, n=1, cutoff=0.4)
-                hint = f" · did you mean {close[0]}?" if close else ""
-                print(f"unknown command: {text}{hint}")
+            if (done := await command(text)) is not None:
+                if done == "exit":
+                    return
                 continue
 
             mark = len(messages)
@@ -1405,6 +1414,51 @@ def selftest() -> None:
             builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old_input, old_stream, old_save, old_tag
         assert seen_users[3] == ["one", "two", "three", "four"], seen_users  # the call that fails
         assert seen_users[4] == ["three", "four"] and len(seen_users) == 5, seen_users  # retried, oldest half gone
+    # every slash command answers and none reaches the model; run from a pipe, so no picker opens
+    lines = iter([
+        "/", "/help", "/help model", "/help nope", "/auto", "/auto", "/clear", "/new",
+        "/scope", "/scope https://t.example", "/scope -", "/effort", "/effort high", "/effort bogus", "/effort off",
+        "/session", "/session 1", "/model", "/model 1", "/model 9", "/model other", "/model 2",
+        "/orch", "/orch off", "/orch x", "/update", "/nope", "/q",
+    ])
+
+    async def fake_models(_):
+        return [
+            {"id": "m1", "aa": None, "in": None, "out": None, "ctx": 1000},
+            {"id": "m2", "aa": 4.0, "in": 1.0, "out": 2.0, "ctx": 2000},
+        ]
+
+    turns = []
+
+    async def no_turn(session, messages, **kw):
+        turns.append(messages)
+        return Reply("ok", [], None, 0.0, 0.0)
+
+    buf = io.StringIO()
+    with tempfile.TemporaryDirectory() as d:
+        old = (builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag, qwm.list_models,
+               qwm._list_sessions, qwm.subprocess.call, os.environ.get("QWM_CONFIG"))
+        builtins.input = lambda *_: next(lines)
+        qwm.stream, qwm._save_session, qwm._latest_tag = no_turn, lambda *a, **k: None, no_tag
+        qwm.list_models, qwm._list_sessions, qwm.subprocess.call = fake_models, lambda: [], lambda cmd: 0
+        os.environ["QWM_CONFIG"] = str(Path(d) / "cfg")  # /effort must not touch the real prefs
+        try:
+            with _piped_stdin(), contextlib.redirect_stdout(buf):
+                asyncio.run(loop("m"))
+        finally:
+            builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old[:4]
+            qwm.list_models, qwm._list_sessions, qwm.subprocess.call = old[4:7]
+            os.environ.pop("QWM_CONFIG", None) if old[7] is None else os.environ.__setitem__("QWM_CONFIG", old[7])
+    out = buf.getvalue()
+    for needle in (
+        "/model [n|name]", "unknown command: /nope\n", "auto: on", "auto: off", "cleared", "new chat",
+        "set with /scope <text>, clear with /scope -", "scope: cleared", "effort: high", "effort: invalid 'bogus'", "no saved sessions",
+        "session not found: 1", "[  1] m1", "model: no [9]", "model: other", "orchestrator: off",
+        "updated, restart qwm", "unknown command: /nope",
+    ):
+        assert needle in out, (needle, out)
+    assert not turns, turns
+
     # orchestrator mode: the main model gets a delegate tool that runs a turn on the sub-agent model
     seen_models, seen_tools = [], []
     async def orch_stream(session, messages, tools=None, **kw):
