@@ -105,12 +105,12 @@ def scan(root: Path) -> list[dict]:
         files[rel] = (src, tree)
         funcs += [(rel, f) for f in _funcs(tree)]
 
-    # one pass over every function: the names it calls, so each candidate's callers are a dict lookup
+    # one pass over every function: the callees it calls, so each candidate's callers are a dict lookup
     callers_by: dict[str, set[str]] = {}
     for rel, g in funcs:
         for c in ast.walk(g):
-            if isinstance(c, ast.Call):
-                callers_by.setdefault(_name(c.func).split(".")[-1], set()).add(f"{rel}:{g.name}")
+            if isinstance(c, ast.Call) and (callee := _name(c.func)):
+                callers_by.setdefault(callee, set()).add(f"{rel}:{g.name}")
     by_file = {rel: _funcs(tree) for rel, (_, tree) in files.items()}
 
     out = []
@@ -135,9 +135,15 @@ def scan(root: Path) -> list[dict]:
             parts = [_src(lines, f) for f in [fn, *(local[h] for h in helpers[:2])] if f]
             if not fn:
                 parts = [ast.get_source_segment(src, node) or ""]
-            # shortcut: callers are matched by function name only, so obj.run() counts
-            # -> resolve the receiver type before counting it
-            callers = sorted(callers_by.get(name, set()) - {f"{rel}:{name}"}) if fn else []
+            # shortcut: only name(), self.name() and cls.name() count as callers, so obj.name() is missed
+            # -> resolve the receiver type to count it
+            callers = sorted(
+                (
+                    callers_by.get(name, set())
+                    | callers_by.get(f"self.{name}", set())
+                    | callers_by.get(f"cls.{name}", set())
+                ) - {f"{rel}:{name}"}
+            ) if fn else []
             out.append({
                 "id": hashlib.sha1(f"{rel}:{line}:{rule}".encode()).hexdigest()[:8],
                 "kind": kind,
@@ -175,6 +181,14 @@ def safe(data):
     return yaml.safe_load(data), torch.load("m.pt", weights_only=True)
 
 
+class Worker:
+    def handle(self, name):
+        return subprocess.run(build(name), shell=True)
+
+    def go(self, name):
+        return self.handle(name)
+
+
 @router.get("/users/{user_id}")
 def read_user(user_id):
     return {"id": user_id}
@@ -182,6 +196,10 @@ def read_user(user_id):
 
 def caller():
     return run_job("ls")
+
+
+def other():
+    return Worker().handle("x")
 '''
 
 
@@ -213,14 +231,17 @@ def selftest() -> None:
         assert json.loads(out.read_text(encoding="utf-8")) == cands
     assert [(c["kind"], c["rule"], c["func_name"]) for c in cands] == [
         ("sink", "subprocess.run", "run_job"),
+        ("sink", "subprocess.run", "handle"),
         ("authz", "authz:user_id", "read_user"),
     ], cands
-    sink, authz = cands
+    sink, method, authz = cands
     assert sink["file"] == "app.py" and sink["line"] == 12, sink
     assert sink["callers"] == ["app.py:caller"], sink["callers"]
     assert "def build(cmd)" in sink["code_slice"] and "def run_job(name)" in sink["code_slice"]
+    # self.handle() counts as a caller, Worker().handle() does not
+    assert method["callers"] == ["app.py:go"], method["callers"]
     assert "@router.get" in authz["code_slice"] and authz["callers"] == []
-    assert len({c["id"] for c in cands}) == 2
+    assert len({c["id"] for c in cands}) == 3
     print("selftest ok")
 
 
