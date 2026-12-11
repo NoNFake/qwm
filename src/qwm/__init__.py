@@ -189,6 +189,7 @@ COMMANDS = {
     "/session": "pick or load a saved session",
     "/auto": "toggle auto-approve for tools",
     "/update": "upgrade qwm to latest version",
+    "/new": "start a new chat",
     "/clear": "start fresh session",
     "/help": "show this list",
     "/exit": "quit",
@@ -202,6 +203,7 @@ USAGE = {
     "/session": "/session [n|id]    load a saved session; bare /session opens the picker",
     "/auto": "/auto                 toggle tool auto-approve",
     "/update": "/update             upgrade qwm to the latest version",
+    "/new": "/new                   start a new chat; same as /clear",
     "/clear": "/clear               start a fresh session",
     "/help": "/help [command]       show all commands or one command's usage",
     "/exit": "/exit                 quit",
@@ -592,11 +594,11 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 stats["auto"] = not stats["auto"]
                 print(f"auto: {'on' if stats['auto'] else 'off'}")
                 continue
-            if text == "/clear":
+            if text in ("/clear", "/new"):
                 messages = list(base)
                 sid = uuid.uuid4().hex
                 stats["cost"] = 0.0
-                print("cleared")
+                print("new chat" if text == "/new" else "cleared")
                 continue
             if text == "/update":
                 slug = _repo_slug()
@@ -990,6 +992,7 @@ def selftest() -> None:
     assert {"m1", "1"} <= set(_complete_matches("/model ", [{"id": "m1"}], []))
     assert {"1", "abcdef01"} <= set(_complete_matches("/session ", [], [{"sid": "abcdef01"}]))
     assert "/help" in _complete_matches("/he", [], [])
+    assert "/new" in _complete_matches("/ne", [], [])
     assert "/effort" in USAGE and "high" in USAGE["/effort"]
     # model picker navigation clamps and pages
     from qwm import _pick_move

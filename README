@@ -76,6 +76,7 @@ Chat commands
   /session [n|id]     pick or load a session; its history is reprinted
   /auto               toggle tool auto-approve (or press 'a' at [y/N/a])
   /update             upgrade qwm to latest version
+  /new                start a new chat (same as /clear)
   /clear              start a fresh session
   /exit, /q           quit
 
