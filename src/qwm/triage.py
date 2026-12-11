@@ -3,7 +3,7 @@
 Reads .qwm/candidates.json, keeps only CANDIDATE verdicts in .qwm/triage.json.
 Usage: python -m qwm.triage [--model M] [--effort E]
 """
-import argparse, asyncio, json, re, uuid
+import argparse, asyncio, json, re, tempfile, uuid
 from pathlib import Path
 
 import aiohttp
@@ -66,24 +66,38 @@ async def _verdict(session, cand: dict, model: str, effort: str, turn_fn=turn) -
     return {"verdict": "DROP", "reason": "invalid_json"}
 
 
+def _write(path: Path, kept: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(kept, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(path)
+
+
 async def run(cands: list[dict], model: str, effort: str, in_path: Path, out_path: Path | None = None, session=None, turn_fn=turn) -> list[dict]:
     own = session is None
     if own:
         session_cm = aiohttp.ClientSession(trust_env=True)
         session = await session_cm.__aenter__()
-    kept = []
+    kept, failed = [], 0
     try:
         for cand in cands:
-            v = await _verdict(session, cand, model, effort, turn_fn)
+            # written before each candidate so a crash never leaves a stale file or loses finished verdicts
+            if out_path is not None:
+                _write(out_path, kept)
+            try:
+                v = await _verdict(session, cand, model, effort, turn_fn)
+            except Exception as e:  # one failed call must not throw away the whole run
+                failed += 1
+                print(f"error {cand['id']}: {e}")
+                continue
             if v["verdict"] == "CANDIDATE":
                 kept.append({**cand, **v})
     finally:
         if own:
             await session_cm.__aexit__(None, None, None)
     if out_path is not None:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(kept, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"total {len(cands)} / kept {len(kept)} / dropped {len(cands) - len(kept)}")
+        _write(out_path, kept)
+    print(f"total {len(cands)} / kept {len(kept)} / dropped {len(cands) - len(kept)} / errors {failed}")
     return kept
 
 
@@ -125,6 +139,18 @@ def selftest() -> None:
     assert parse_verdict("no json") is None
     assert parse_verdict('{"verdict": "CANDIDATE"}') is None  # missing fields
     assert parse_verdict('{"verdict": "MAYBE"}') is None
+
+    # one failed API call must not end the run, and the file must hold what was decided before it
+    async def flaky_turn(session, msgs, sid, model, stats, confirm_fn):
+        if '"file_line": "app.py:3"' in msgs[1]["content"]:
+            raise RuntimeError("429 rate limit")
+        msgs.append({"role": "assistant", "content": good_cand})
+
+    with tempfile.TemporaryDirectory() as d:
+        out = Path(d) / "triage.json"
+        kept = asyncio.run(run(cands[:2], "fake-model", "", Path("/tmp/x.json"), out, session=object(), turn_fn=flaky_turn))
+        saved = json.loads(out.read_text(encoding="utf-8"))
+    assert [k["id"] for k in kept] == ["b"] and [k["id"] for k in saved] == ["b"], (kept, saved)
     print("selftest ok")
 
 
