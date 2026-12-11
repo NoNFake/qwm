@@ -551,6 +551,14 @@ def _save_prefs(data: dict, path: Path | None = None) -> None:
         pass
 
 
+def _qwm_ignored() -> bool:
+    """False only in a git work tree that does not ignore .qwm/ (sessions and the audit log)."""
+    try:
+        return subprocess.run(["git", "check-ignore", "-q", ".qwm/"]).returncode != 1  # 0 ignored, 1 not, 128 no repo
+    except OSError:  # git not installed
+        return True
+
+
 def _save_session(sid: str, model: str, messages: list, has_sys: bool, root: Path = SESSIONS_DIR) -> None:
     root.mkdir(parents=True, exist_ok=True)
     body = messages[1:] if has_sys else messages
@@ -733,6 +741,8 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
         orch_tag = f" · orchestrator → {stats['sub']}" if stats["sub"] else ""
         if note := _ignored_env_note():
             print(f"\033[2m{note}\033[0m")
+        if not _qwm_ignored():
+            print("\033[2mqwm: .qwm/ (sessions, audit log) is not ignored by git here; do not commit it\033[0m")
         print(f"qwm v{VER} · {model}{eff_tag} · {mode}{orch_tag}{scope_tag}{upd}")
         print("\033[2mtype / for commands · /help <cmd> · Tab completes options · Shift+Tab toggles the orchestrator\033[0m")
         while True:
@@ -1211,6 +1221,15 @@ def selftest() -> None:
     by_sid = {s["sid"]: s for s in got}
     assert by_sid["ok"]["messages"] == [{"role": "user", "content": None}], got
     assert by_sid["s"]["messages"] == [], got
+    # a git work tree that does not ignore .qwm/ is reported at startup
+    from qwm import _qwm_ignored
+    with tempfile.TemporaryDirectory() as d, contextlib.chdir(d):
+        assert _qwm_ignored()  # not a git work tree
+        if shutil.which("git"):
+            subprocess.run(["git", "init", "-q"], check=True)
+            assert not _qwm_ignored()
+            (Path(d) / ".gitignore").write_text(".qwm/\n", encoding="utf-8")
+            assert _qwm_ignored()
     # /effort preference survives restarts
     from qwm import _load_prefs, _save_prefs
     with tempfile.TemporaryDirectory() as d:
