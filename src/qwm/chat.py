@@ -220,7 +220,7 @@ async def stream(
     responses = _use_responses()
     eff = effort if effort is not None else EFFORT
     t = os.getenv("QWM_TEMP") if temp is None else temp
-    max_tok = int(os.getenv("QWM_MAX_TOKENS", "4096"))
+    max_tok = int(_num_env("QWM_MAX_TOKENS", 4096) or 4096)
 
     if responses:
         instr, inp, r_tools = _to_responses(messages, tools)

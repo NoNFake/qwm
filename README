@@ -59,7 +59,7 @@ Config (.env or environment)
   QWM_TEMP            sampling temperature (eval uses 0.0)
   QWM_MAX_TOKENS      max output tokens (default: 4096)
   QWM_MAX_ROUNDS      max tool rounds per turn (default: 16)
-  QWM_BASH_TIMEOUT    bash command timeout in seconds (default: 300)
+  QWM_BASH_TIMEOUT    bash command timeout in seconds (default: 300, 0 = off)
   QWM_STREAM_TIMEOUT  total stream timeout in seconds (default: 600, 0 = off)
   QWM_STREAM_READ_TIMEOUT  max silence between chunks (default: 180, 0 = off)
   QWM_CONTEXT_LIMIT   optional context window size for ctx % display

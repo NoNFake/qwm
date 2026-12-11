@@ -3,12 +3,14 @@ from fnmatch import fnmatch
 from collections import deque
 from pathlib import Path
 
+from .chat import _num_env
+
 MAX_FILE = 15_000
 MAX_OUT  = 8_000
 MAX_TAIL = 2_000
 MAX_PRINT = 20_000
 HEAD_OUT = MAX_OUT - MAX_TAIL
-TIMEOUT  = int(os.getenv("QWM_BASH_TIMEOUT", "300"))
+TIMEOUT  = _num_env("QWM_BASH_TIMEOUT", 300)  # None = no limit
 _SECRET_ENV = {"QWM_API_KEY", "AA_API_KEY"}
 
 # shortcut: bare hostnames are checked only when the command names a network tool, tokens that
@@ -329,7 +331,7 @@ async def run(
                 _kill_group(proc)
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(proc.wait(), timeout=2)
-                res = f"timeout after {TIMEOUT}s\n{body()}"
+                res = f"timeout after {TIMEOUT:g}s\n{body()}"
             else:
                 res = f"exit {proc.returncode}\n{body()}"
             _audit(name, {"cmd": cmd}, res)

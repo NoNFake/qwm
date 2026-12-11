@@ -56,7 +56,7 @@ _load_env_file(
     trusted=os.getenv(_TRUST_FLAG, "").strip().lower() in ("1", "true", "yes", "on"),
 )
 
-from .chat import BASE, EFFORT, MODEL, list_models, stream
+from .chat import BASE, EFFORT, MODEL, _num_env, list_models, stream
 from .tools import DELEGATE, SCHEMAS, run
 
 
@@ -66,7 +66,7 @@ PROMPT_DIR = next(
     (p for p in (Path(__file__).with_name("prompt"), Path(__file__).resolve().parents[2] / "prompt") if p.is_dir()),
     Path(),
 )
-MAX_ROUNDS = int(os.getenv("QWM_MAX_ROUNDS", "16"))
+MAX_ROUNDS = int(_num_env("QWM_MAX_ROUNDS", 16) or 16)
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
@@ -1230,6 +1230,18 @@ def selftest() -> None:
             assert not _qwm_ignored()
             (Path(d) / ".gitignore").write_text(".qwm/\n", encoding="utf-8")
             assert _qwm_ignored()
+    # a typo in a numeric setting falls back to the default, 0 turns a timeout off
+    from .chat import _num_env
+    keep_t = os.environ.get("QWM_BASH_TIMEOUT")
+    try:
+        os.environ["QWM_BASH_TIMEOUT"] = "abc"
+        assert _num_env("QWM_BASH_TIMEOUT", 300) == 300
+        os.environ["QWM_BASH_TIMEOUT"] = "45"
+        assert _num_env("QWM_BASH_TIMEOUT", 300) == 45
+        os.environ["QWM_BASH_TIMEOUT"] = "0"
+        assert _num_env("QWM_BASH_TIMEOUT", 300) is None
+    finally:
+        os.environ.pop("QWM_BASH_TIMEOUT", None) if keep_t is None else os.environ.__setitem__("QWM_BASH_TIMEOUT", keep_t)
     # /effort preference survives restarts
     from qwm import _load_prefs, _save_prefs
     with tempfile.TemporaryDirectory() as d:
