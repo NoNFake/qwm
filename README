@@ -21,7 +21,9 @@ Run
   uv run qwm --eval m1,m2        run evals.json against one or more models
 
 The prompt shows the active model and effort, e.g. `qwen4-max-free [high]>`.
-Use `/model` to pick a model and `/effort` to change the level.
+Use `/model` to pick a model and `/effort` to change the level. `/effort` is
+saved in `~/.config/qwm/prefs.json` and reused on the next start; QWM_EFFORT
+or `--effort` override it for that start.
 
 Scope
 -----

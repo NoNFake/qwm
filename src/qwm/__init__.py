@@ -425,6 +425,28 @@ def _setup_readline(models=lambda: [], sessions=lambda: []) -> None:
         readline.parse_and_bind("tab: complete")
 
 
+def _prefs_path() -> Path:
+    return _home_config().parent / "prefs.json"
+
+
+def _load_prefs(path: Path | None = None) -> dict:
+    p = path or _prefs_path()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_prefs(data: dict, path: Path | None = None) -> None:
+    p = path or _prefs_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def _save_session(sid: str, model: str, messages: list, has_sys: bool, root: Path = SESSIONS_DIR) -> None:
     root.mkdir(parents=True, exist_ok=True)
     body = messages[1:] if has_sys else messages
@@ -612,7 +634,8 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                     print(f"effort: invalid {text[8:].strip()!r}; use {', '.join(EFFORTS)} or off")
                     continue
                 stats["effort"] = val
-                print(f"effort: {stats['effort'] or 'default'}")
+                _save_prefs({**_load_prefs(), "effort": val})
+                print(f"effort: {stats['effort'] or 'default'} · saved")
                 continue
             if text == "/scope":
                 print(f"scope: {scope or 'not set'} · set with /scope <text>, clear with /scope -")
@@ -927,6 +950,14 @@ def selftest() -> None:
     by_sid = {s["sid"]: s for s in got}
     assert by_sid["ok"]["messages"] == [{"role": "user", "content": None}], got
     assert by_sid["s"]["messages"] == [], got
+    # /effort preference survives restarts
+    from qwm import _load_prefs, _save_prefs
+    with tempfile.TemporaryDirectory() as d:
+        pp = Path(d) / "prefs.json"
+        _save_prefs({"effort": "xhigh"}, pp)
+        assert _load_prefs(pp) == {"effort": "xhigh"}
+        pp.write_text("{bad", encoding="utf-8")
+        assert _load_prefs(pp) == {}
     # tab completion offers command arguments; /help has per-command usage
     from qwm import USAGE, _complete_matches
     assert "high" in _complete_matches("/effort ", [], [])
@@ -952,7 +983,7 @@ def selftest() -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(prog="qwm")
     ap.add_argument("--model", default=MODEL)
-    ap.add_argument("--effort", default=EFFORT, help="low|medium|high|xhigh|max|off")
+    ap.add_argument("--effort", default=None, help="low|medium|high|xhigh|max|off")
     ap.add_argument("--scope", default=None, help="authorized target scope for this session")
     ap.add_argument("-y", "--yes", action="store_true", help="auto-approve tools")
     ap.add_argument("--eval", nargs="*", metavar="MODELS")
@@ -965,9 +996,12 @@ def main() -> None:
         return
     if not os.getenv("QWM_API_KEY", "").strip():
         raise SystemExit("qwm: QWM_API_KEY is not set; put it in ~/.config/qwm/.env or export it")
-    effort = _effort(args.effort)
+    saved = _effort(str(_load_prefs().get("effort") or ""))
+    env_effort = os.getenv("QWM_EFFORT", "").strip()
+    raw = args.effort if args.effort is not None else (env_effort or saved)
+    effort = _effort(raw)
     if effort and effort not in EFFORTS:
-        raise SystemExit(f"qwm: invalid effort {args.effort!r}; use {', '.join(EFFORTS)} or off")
+        raise SystemExit(f"qwm: invalid effort {raw!r}; use {', '.join(EFFORTS)} or off")
     if args.eval is not None:
         from .eval import run_eval
         raw = " ".join(args.eval).strip("[]")
