@@ -87,6 +87,59 @@ def _kill_group(proc: asyncio.subprocess.Process) -> None:
             proc.kill()
 
 
+def _iter_lines(f, chunk: int = 65536):
+    """Yield (line, was_cut) without holding a huge single line in memory."""
+    buf: list[str] = []
+    size = 0
+    while True:
+        s = f.readline(chunk)
+        if not s:
+            if buf:
+                yield "".join(buf), False
+            return
+        room = MAX_FILE - size
+        if len(s) > room:
+            buf.append(s[:room])
+            while s and not s.endswith("\n"):
+                s = f.readline(chunk)
+            yield "".join(buf), True
+            buf.clear()
+            size = 0
+        else:
+            buf.append(s)
+            size += len(s)
+            if s.endswith("\n"):
+                yield "".join(buf), False
+                buf.clear()
+                size = 0
+
+
+def _read_text(path: Path, offset: int, limit: int | None) -> tuple[str, bool]:
+    parts: list[str] = []
+    total = 0
+    truncated = False
+    with path.open("r", encoding="utf-8", errors="replace") as f:
+        for n, (line, cut) in enumerate(_iter_lines(f), 1):
+            if n < offset:
+                continue
+            if limit is not None and n >= offset + limit:
+                break
+            room = MAX_FILE - total
+            if room <= 0:
+                truncated = True
+                break
+            if len(line) > room:
+                parts.append(line[:room])
+                truncated = True
+                break
+            parts.append(line)
+            total += len(line)
+            if cut:
+                truncated = True
+                break
+    return "".join(parts), truncated
+
+
 async def run(
     name: str,
     args: dict,
@@ -94,16 +147,11 @@ async def run(
 ) -> str:
     try:
         if name == "read_file":
-            text = safe(args["path"]).read_text(encoding="utf-8")
+            path = safe(args["path"])
             offset = max(1, int(args.get("offset") or 1))
-            limit = args.get("limit")
-            if offset > 1 or limit is not None:
-                lines = text.splitlines(keepends=True)
-                end = offset - 1 + int(limit) if limit is not None else None
-                text = "".join(lines[offset - 1 : end])
-            if len(text) > MAX_FILE:
-                return text[:MAX_FILE] + f"\n[truncated at {MAX_FILE} chars]"
-            return text
+            limit = max(0, int(args["limit"])) if args.get("limit") is not None else None
+            text, truncated = _read_text(path, offset, limit)
+            return text + (f"\n[truncated at {MAX_FILE} chars]" if truncated else "")
 
         if name == "write_file":
             path = safe(args["path"])

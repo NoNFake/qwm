@@ -485,6 +485,16 @@ def selftest() -> None:
     from .tools import run as run_tool
     out = asyncio.run(run_tool("read_file", {"path": "pyproject.toml", "offset": 1, "limit": 2}, confirm))
     assert out.splitlines()[:1] == ["[project]"]
+    # read_file streams and caps; a huge single line must not be read whole
+    from .tools import MAX_FILE as _mf, _read_text
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        fp = Path(d) / "f.txt"
+        fp.write_text("a\nb\nc\n", encoding="utf-8")
+        assert _read_text(fp, 2, 1) == ("b\n", False)
+        fp.write_text("x" * 40_000, encoding="utf-8")
+        big, cut = _read_text(fp, 1, None)
+        assert cut and len(big) == _mf, (cut, len(big))
     from .eval import check_case
     assert check_case({"expect": ["ok"], "forbid": [r"\*\*"]}, "ok", []) == []
     assert check_case({"expect": ["ok"], "forbid": [r"\*\*"]}, "**ok**", []) == ["forbidden:\\*\\*"]
