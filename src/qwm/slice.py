@@ -145,7 +145,7 @@ def scan(root: Path) -> list[dict]:
                 ) - {f"{rel}:{name}"}
             ) if fn else []
             out.append({
-                "id": hashlib.sha1(f"{rel}:{line}:{rule}".encode()).hexdigest()[:8],
+                "id": hashlib.sha1(f"{rel}:{line}:{node.col_offset}:{rule}".encode()).hexdigest()[:8],
                 "kind": kind,
                 "rule": rule,
                 "file": rel,
@@ -242,6 +242,11 @@ def selftest() -> None:
     assert method["callers"] == ["app.py:go"], method["callers"]
     assert "@router.get" in authz["code_slice"] and authz["callers"] == []
     assert len({c["id"] for c in cands}) == 3
+    # two sinks of the same rule on one line get different ids
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "a.py").write_text("import subprocess\ndef f(a, b):\n    subprocess.run(a); subprocess.run(b)\n", encoding="utf-8")
+        two = scan(Path(d))
+    assert len(two) == 2 and len({c["id"] for c in two}) == 2, two
     print("selftest ok")
 
 
