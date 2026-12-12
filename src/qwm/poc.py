@@ -1,13 +1,15 @@
 """Stage 3 PoC gate: run a model-written proof of concept in a temp dir, keep only what prints the canary.
 
 Reads .qwm/triage.json, writes .qwm/verified.json.
-Usage: python -m qwm.poc [--model M] [--effort E] [--repo .] [--python VENV_PYTHON]
+Each script is shown and confirmed before it runs; --yes skips the confirmation.
+Usage: python -m qwm.poc [--model M] [--effort E] [--repo .] [--python VENV_PYTHON] [--yes]
 """
 import argparse, asyncio, contextlib, json, os, re, secrets, sys, tempfile
 from pathlib import Path
 
 import aiohttp
 
+from . import confirm
 from .chat import EFFORT, MODEL, Reply, stream
 from .tools import _SECRET_ENV, _kill_group, _num_env
 from .triage import _write
@@ -84,7 +86,7 @@ async def _run(script: str, repo: Path, python: str | None) -> tuple[str, int]:
     env = {k: v for k, v in os.environ.items() if k not in _SECRET_ENV}
     env["PYTHONPATH"] = str(repo)
     env["PYTHONDONTWRITEBYTECODE"] = "1"  # the repository must stay untouched
-    # shortcut: the script runs with the user's file and network rights, only the API keys are removed
+    # shortcut: the script runs with the user's file and network rights, shown for confirmation first
     # -> run the PoC in a container or a network namespace
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "poc.py").write_text(script, encoding="utf-8")
@@ -121,7 +123,12 @@ async def _run(script: str, repo: Path, python: str | None) -> tuple[str, int]:
     return out.decode(errors="replace"), code
 
 
-async def verify(session, cand: dict, repo: Path, model: str, effort: str, python: str | None = None, stream_fn=stream, stats=None) -> dict | None:
+async def _approve(cand_id: str, script: str) -> bool:
+    print(f"\n--- PoC for {cand_id} ---\n{script}\n---")
+    return await confirm(f"run this PoC for {cand_id}?")
+
+
+async def verify(session, cand: dict, repo: Path, model: str, effort: str, python: str | None = None, stream_fn=stream, stats=None, approve=None) -> dict | None:
     """Proof for one candidate, or None when no try prints the canary."""
     canary = "qwm-" + secrets.token_hex(8)
     payload = {
@@ -147,6 +154,9 @@ async def verify(session, cand: dict, repo: Path, model: str, effort: str, pytho
         if stats is not None:
             stats["cost"] += (reply.usage or {}).get("opencode", {}).get("allowance", 0)
         script = _script(reply.text)
+        if approve is not None and not await approve(cand["id"], script):
+            print(f"declined {cand['id']}: not run")
+            return None
         out, code = await _run(script, repo, python)
         # shortcut: the gate sees the canary in the output, it cannot tell that the sink produced it
         # -> run the PoC against a build of the target where only the sink can reach the canary
@@ -156,7 +166,7 @@ async def verify(session, cand: dict, repo: Path, model: str, effort: str, pytho
     return None
 
 
-async def run(cands: list[dict], repo: Path, model: str, effort: str, out_path: Path | None = None, python: str | None = None, session=None, stream_fn=stream) -> list[dict]:
+async def run(cands: list[dict], repo: Path, model: str, effort: str, out_path: Path | None = None, python: str | None = None, session=None, stream_fn=stream, approve=None) -> list[dict]:
     own = session is None
     if own:
         session_cm = aiohttp.ClientSession(trust_env=True)
@@ -165,7 +175,7 @@ async def run(cands: list[dict], repo: Path, model: str, effort: str, out_path: 
     try:
         for cand in cands:
             try:
-                proof = await verify(session, cand, repo, model, effort, python, stream_fn, stats)
+                proof = await verify(session, cand, repo, model, effort, python, stream_fn, stats, approve)
             except Exception as e:  # one failed call must not throw away the whole run
                 failed += 1
                 print(f"error {cand['id']}: {e}")
@@ -224,6 +234,15 @@ def selftest() -> None:
         assert proof and proof["attempts"] == 3, proof
         # no canary after MAX_TRIES: discarded
         assert asyncio.run(verify(object(), cand, repo, "fake-model", "", stream_fn=stream_of("crash", "wrong", "crash"))) is None
+        # a script the user turns down is never run, and the run stops for that candidate
+        shown = []
+
+        async def decline(cand_id, script):
+            shown.append(script)
+            return False
+
+        assert asyncio.run(verify(object(), cand, repo, "fake-model", "", stream_fn=stream_of("good"), approve=decline)) is None
+        assert shown and "target.run" in shown[0], shown
         # the run writes only the verified ones
         out = Path(d) / "verified.json"
         kept = asyncio.run(run([cand, {**cand, "id": "t2"}], repo, "fake-model", "", out, session=object(),
@@ -241,7 +260,8 @@ async def _amain(args) -> None:
     if not os.getenv("QWM_API_KEY", "").strip():
         raise SystemExit("qwm: QWM_API_KEY is not set; put it in ~/.config/qwm/.env or export it")
     cands = [c for c in json.loads(Path(args.input).read_text(encoding="utf-8")) if c.get("verdict") == "CANDIDATE"]
-    await run(cands, Path(args.repo).resolve(), args.model, _effort(args.effort), Path(args.output), args.python)
+    await run(cands, Path(args.repo).resolve(), args.model, _effort(args.effort), Path(args.output), args.python,
+              approve=None if args.yes else _approve)
 
 
 def _effort(v: str) -> str:
@@ -257,6 +277,7 @@ def main() -> None:
     ap.add_argument("--output", default=".qwm/verified.json")
     ap.add_argument("--repo", default=".", help="repository root the candidates were found in")
     ap.add_argument("--python", default=None, help="interpreter with the target's dependencies; default mocks missing imports")
+    ap.add_argument("--yes", action="store_true", help="run every script without asking; review the scripts yourself")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
     if args.selftest:

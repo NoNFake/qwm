@@ -47,8 +47,10 @@ Four stages, each a module; they read and write files under .qwm/ of the current
   python -m qwm.report --repo .  stage 4: one markdown report per verified finding -> reports/<id>_<vuln_type>.md
 
 Stage 3 runs model-written code in a temp directory with your file and network rights; the API
-keys are removed from its environment. Add --python <venv_python> to run the PoC with the
-target's real dependencies instead of mocks. Each module has --selftest.
+keys are removed from its environment. Every script is printed and asks for y before it runs;
+--yes skips the question in a batch run, so read those scripts yourself. Add --python
+<venv_python> to run the PoC with the target's real dependencies instead of mocks. Each module
+has --selftest.
 
 Config files
 ------------
