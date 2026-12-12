@@ -83,7 +83,8 @@ PROMPT_DIR = next(
     (p for p in (Path(__file__).with_name("prompt"), Path(__file__).resolve().parents[2] / "prompt") if p.is_dir()),
     Path(),
 )
-MAX_ROUNDS = int(_num_env("QWM_MAX_ROUNDS", 16) or 16)
+_raw_rounds = os.getenv("QWM_MAX_ROUNDS", "").strip().lower()
+MAX_ROUNDS = 0 if _raw_rounds in ("0", "off", "none", "false") else int(_num_env("QWM_MAX_ROUNDS", 16) or 16)  # 0 = no limit
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
@@ -273,9 +274,12 @@ async def turn(
     stats: dict,
     confirm_fn=confirm,
 ) -> None:
-    # one extra tools-free round so the cap still ends with an answer, not a dangling tool result
-    for rnd in range(MAX_ROUNDS + 1):
-        final = rnd == MAX_ROUNDS
+    # one extra tools-free round so the cap still ends with an answer, not a dangling tool result;
+    # QWM_MAX_ROUNDS=0 turns the cap off
+    rnd = 0
+    while True:
+        final = MAX_ROUNDS > 0 and rnd == MAX_ROUNDS
+        rnd += 1
         if final:
             print(f"\n[stop: {MAX_ROUNDS} tool rounds, asking for summary]")
         # in orchestrator mode the main model may read; every command and write goes through the sub-agent
@@ -296,7 +300,7 @@ async def turn(
         if final:
             # no tools were offered on this round, so a call written anyway is not run
             if leaked:
-                print("\033[2m[tool call not run: round limit reached; raise QWM_MAX_ROUNDS or continue]\033[0m")
+                print("\033[2m[tool call not run: round limit reached; set QWM_MAX_ROUNDS=0 to disable it, or continue]\033[0m")
             messages.append({"role": "assistant", "content": clean})
             return
         calls = reply.calls or leaked
@@ -1650,12 +1654,16 @@ def selftest() -> None:
 
     # a DSML call on the summary round is not run, and its markup never reaches the screen
     old_rounds, old_stream = qwm.MAX_ROUNDS, qwm.stream
-    qwm.MAX_ROUNDS = 0
+    qwm.MAX_ROUNDS = 1
     dsml = ('<|DSML|tool_calls><|DSML|invoke name="bash">'
             '<|DSML|parameter name="cmd">id</|DSML|parameter></|DSML|invoke></|DSML|tool_calls>')
+    replies = iter([
+        Reply("", [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": '{"cmd": "echo hi"}'}}], None, 0.0, 0.0),
+        Reply("Thinking.\n" + dsml, [], None, 0.0, 0.0),
+    ])
 
     async def dsml_stream(session, messages, **kw):
-        return Reply("Thinking.\n" + dsml, [], None, 0.0, 0.0)
+        return next(replies)
 
     qwm.stream = dsml_stream
     msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
@@ -1667,6 +1675,24 @@ def selftest() -> None:
         qwm.MAX_ROUNDS, qwm.stream = old_rounds, old_stream
     assert "DSML" not in buf.getvalue() and "tool call not run" in buf.getvalue(), buf.getvalue()
     assert "Thinking." in buf.getvalue() and msgs[-1]["content"] == "Thinking.", msgs[-1]
+
+    # MAX_ROUNDS=0 means no cap: the first round is a normal one, with tools offered
+    seen_tools = []
+
+    async def once(session, messages, tools=None, **kw):
+        seen_tools.append(tools)
+        return Reply("answer", [], None, 0.0, 0.0)
+
+    qwm.MAX_ROUNDS, qwm.stream = 0, once
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            asyncio.run(qwm.turn(None, msgs, "s", "m", {"cost": 0.0}, yes))
+    finally:
+        qwm.MAX_ROUNDS, qwm.stream = old_rounds, old_stream
+    assert seen_tools and seen_tools[0] is not None and "stop:" not in buf.getvalue(), (seen_tools, buf.getvalue())
+    assert msgs[-1]["content"] == "answer", msgs[-1]
     print("selftest ok")
 
 
