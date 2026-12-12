@@ -284,7 +284,7 @@ async def turn(
                     raw = str(
                         args.get("cmd") or args.get("command") or args.get("path") or args.get("task") or ""
                     ).strip()
-                    target = raw.splitlines()[0][:120] if raw else ""
+                    target = raw.splitlines()[0] if raw else ""
                     print(f"\033[2m● {LABELS.get(name, name)}  {target}\033[0m", flush=True)
                     if name == "delegate" and stats.get("sub"):
                         task = str(args.get("task") or "").strip()
