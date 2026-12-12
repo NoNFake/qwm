@@ -2,9 +2,10 @@
 
 Reads .qwm/triage.json, writes .qwm/verified.json.
 Each script is shown and confirmed before it runs; --yes skips the confirmation.
+The run is sandboxed with bwrap (no network, repository read-only) when available; QWM_SANDBOX=off disables it.
 Usage: python -m qwm.poc [--model M] [--effort E] [--repo .] [--python VENV_PYTHON] [--yes]
 """
-import argparse, asyncio, contextlib, json, os, re, secrets, sys, tempfile
+import argparse, asyncio, contextlib, json, os, re, secrets, shutil, sys, tempfile
 from pathlib import Path
 
 import aiohttp
@@ -17,6 +18,7 @@ from .triage import _write
 MAX_TRIES = 3
 TIMEOUT = _num_env("QWM_POC_TIMEOUT", 60)  # seconds per run, None = no limit
 MAX_OUT = 8_000
+_warned = False
 
 SYSTEM = """You write one proof-of-concept script for a vulnerability that triage kept as a candidate.
 The script runs alone in an empty temp directory; the repository root is on sys.path.
@@ -26,6 +28,16 @@ Rules:
 - Build the malicious input yourself and pass it through the vulnerable code: import the target and call the function, or load the target file by path. If the input arrives through a framework object (request, session), set it up on the imported module or install your own stub module in sys.modules before importing the target.
 - Missing third-party packages import as MagicMock. A mocked decorator called with one function returns that function; everything else is a plain mock.
 - The canary must come out of the sink: command output, evaluated value, file content, or the argument the sink received. Printing it without going through the sink is not a proof.
+- On success print exactly one final line: CANARY=<canary>. On failure exit with a non-zero status.
+- Reply with the script only. No markdown, no explanation."""
+
+JS_SYSTEM = """You write one proof-of-concept script for a JavaScript vulnerability that triage kept as a candidate.
+The script runs alone with node in an empty temp directory; the repository absolute path is in "repo".
+Prove the vulnerability by making the vulnerable code produce the canary value from the request.
+Rules:
+- One self-contained CommonJS script. No network. Do not start servers or daemons. Do not write outside the current directory. Do not modify the repository.
+- Require the target by absolute path, e.g. require("<repo>/src/file.js"). Build the malicious input yourself and pass it through the vulnerable code; stub framework objects if needed.
+- The canary must come out of the sink. Printing it without going through the sink is not a proof.
 - On success print exactly one final line: CANARY=<canary>. On failure exit with a non-zero status.
 - Reply with the script only. No markdown, no explanation."""
 
@@ -77,24 +89,58 @@ runpy.run_path(script, run_name="__main__")
 
 def _script(text: str) -> str:
     """The script in the reply: inside a code fence when there is one, the whole text otherwise."""
-    m = re.search(r"```(?:python)?\n(.*?)```", text, re.S)
+    m = re.search(r"```(?:python|javascript|js)?\n(.*?)```", text, re.S)
     return (m.group(1) if m else text).strip()
 
 
-async def _run(script: str, repo: Path, python: str | None) -> tuple[str, int]:
+def _sandbox(d: Path, repo: Path) -> list[str] | None:
+    """Wrapper that cuts the network and makes the repository read-only: bwrap, unshare, or none.
+
+    QWM_SANDBOX=off disables it; auto prefers bwrap and falls back to network-only unshare.
+    """
+    mode = os.getenv("QWM_SANDBOX", "auto").strip().lower()
+    if mode in ("off", "0", "no", "false"):
+        return None
+    if mode in ("auto", "bwrap") and (bwrap := shutil.which("bwrap")):
+        args = [bwrap, "--unshare-net", "--unshare-pid", "--die-with-parent",
+                "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                "--bind", str(d), str(d), "--chdir", str(d)]
+        # shortcut: the rest of the filesystem is readable; only the API key files are hidden
+        # -> bind a minimal root (distro libs, repo, interpreter) instead of all of /
+        for env_file in (Path(os.getenv("QWM_CONFIG") or Path.home() / ".config" / "qwm" / ".env"), repo / ".env"):
+            if env_file.is_file():
+                args += ["--ro-bind", "/dev/null", str(env_file)]
+        return [*args, "--"]
+    # shortcut: unshare isolates only the network, the filesystem stays the user's -> bwrap for both
+    if mode in ("auto", "unshare") and (unshare := shutil.which("unshare")):
+        return [unshare, "-Urn", "--"]
+    if mode in ("auto", "bwrap", "unshare"):
+        global _warned
+        if not _warned:
+            print(f"qwm: no sandbox tool found (QWM_SANDBOX={mode}); the PoC runs with your file and network rights")
+            _warned = True
+    return None
+
+
+async def _run(script: str, repo: Path, python: str | None, lang: str = "python") -> tuple[str, int]:
     """Run the script in an empty temp dir; return (output, exit code)."""
     env = {k: v for k, v in os.environ.items() if k not in _SECRET_ENV}
-    env["PYTHONPATH"] = str(repo)
+    env["PYTHONPATH"] = env["NODE_PATH"] = str(repo)
     env["PYTHONDONTWRITEBYTECODE"] = "1"  # the repository must stay untouched
-    # shortcut: the script runs with the user's file and network rights, shown for confirmation first
-    # -> run the PoC in a container or a network namespace
     with tempfile.TemporaryDirectory() as d:
-        (Path(d) / "poc.py").write_text(script, encoding="utf-8")
-        if python:
-            cmd = [python, "poc.py"]
+        if lang == "javascript":
+            (Path(d) / "poc.js").write_text(script, encoding="utf-8")
+            cmd = ["node", "poc.js"]
         else:
-            (Path(d) / "runner.py").write_text(RUNNER, encoding="utf-8")
-            cmd = [sys.executable, "runner.py", str(repo), "poc.py"]
+            (Path(d) / "poc.py").write_text(script, encoding="utf-8")
+            if python:
+                cmd = [python, "poc.py"]
+            else:
+                (Path(d) / "runner.py").write_text(RUNNER, encoding="utf-8")
+                cmd = [sys.executable, "runner.py", str(repo), "poc.py"]
+        if sandbox := _sandbox(Path(d), repo):
+            env["HOME"] = env["TMPDIR"] = d  # nothing may write to the real home or /tmp
+            cmd = [*sandbox, *cmd]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=d,
@@ -130,9 +176,13 @@ async def _approve(cand_id: str, script: str) -> bool:
 
 async def verify(session, cand: dict, repo: Path, model: str, effort: str, python: str | None = None, stream_fn=stream, stats=None, approve=None) -> dict | None:
     """Proof for one candidate, or None when no try prints the canary."""
+    lang = cand.get("lang", "python")
+    if lang == "javascript" and not shutil.which("node"):
+        raise RuntimeError("node is not installed")
     canary = "qwm-" + secrets.token_hex(8)
     payload = {
         "vuln_type": cand["vuln_type"],
+        "language": lang,
         "rule": cand["rule"],
         "file_line": f"{cand['file']}:{cand['line']}",
         "source": cand["source"],
@@ -148,7 +198,8 @@ async def verify(session, cand: dict, repo: Path, model: str, effort: str, pytho
         user = json.dumps({**payload, "previous_attempt": last} if last else payload, ensure_ascii=False)
         reply = await stream_fn(
             session,
-            [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
+            [{"role": "system", "content": JS_SYSTEM if lang == "javascript" else SYSTEM},
+             {"role": "user", "content": user}],
             sid=secrets.token_hex(16), model=model, effort=effort, emit=lambda *_: None,
         )
         if stats is not None:
@@ -157,7 +208,7 @@ async def verify(session, cand: dict, repo: Path, model: str, effort: str, pytho
         if approve is not None and not await approve(cand["id"], script):
             print(f"declined {cand['id']}: not run")
             return None
-        out, code = await _run(script, repo, python)
+        out, code = await _run(script, repo, python, lang)
         # shortcut: the gate sees the canary in the output, it cannot tell that the sink produced it
         # -> run the PoC against a build of the target where only the sink can reach the canary
         if code == 0 and f"CANARY={canary}" in out:
@@ -252,6 +303,36 @@ def selftest() -> None:
         # the keys never reach the script
         res = asyncio.run(_run('import os\nprint(os.environ.get("QWM_API_KEY"), os.environ.get("AA_API_KEY"))', repo, None))
         assert res == ("None None\n", 0), res
+        # a JavaScript candidate is proved with node when it is installed
+        if shutil.which("node"):
+            (repo / "target.js").write_text("function run(v) { return eval(v); }\nmodule.exports = {run};\n", encoding="utf-8")
+
+            async def js_stream(session, messages, **kw):
+                p = json.loads(messages[1]["content"])
+                script = ("const t = require(%s);\n"
+                          "console.log('CANARY=' + t.run(JSON.stringify(%s)));"
+                          % (json.dumps(str(repo / "target.js")), json.dumps(p["canary"])))
+                return Reply("```javascript\n" + script + "\n```", [], None, 0.0, 0.0)
+
+            jscand = {**cand, "id": "j1", "lang": "javascript", "file": "target.js"}
+            proof = asyncio.run(verify(object(), jscand, repo, "fake-model", "", stream_fn=js_stream))
+            assert proof and f"CANARY={proof['canary']}" in proof["output"], proof
+        # sandbox: off means no wrapper; a bwrap run still prints what the script prints
+        os.environ["QWM_SANDBOX"] = "off"
+        assert _sandbox(Path(d), repo) is None
+        if shutil.which("bwrap"):
+            os.environ["QWM_SANDBOX"] = "auto"
+            assert _sandbox(Path(d), repo)[0].endswith("bwrap"), _sandbox(Path(d), repo)
+            res = asyncio.run(_run('print("CANARY=sandboxed")', repo, None))
+            assert res == ("CANARY=sandboxed\n", 0), res
+            # the repository .env never shows its key inside the sandbox
+            (repo / ".env").write_text("QWM_API_KEY=leaked\n", encoding="utf-8")
+            script = ("import pathlib\ntry:\n    print(pathlib.Path(%s).read_text())\nexcept OSError:\n    print('blocked')"
+                      % json.dumps(str(repo / ".env")))
+            res = asyncio.run(_run(script, repo, None))
+            assert "leaked" not in res[0], res
+            (repo / ".env").unlink()
+        os.environ.pop("QWM_SANDBOX", None)
         assert _script("```python\nprint(1)\n```") == "print(1)" and _script("print(2)") == "print(2)"
     print("selftest ok")
 
