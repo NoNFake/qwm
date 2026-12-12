@@ -11,7 +11,9 @@ from pathlib import Path
 import aiohttp
 
 from . import poc
-from .chat import EFFORT, MODEL, Reply, stream
+from .chat import EFFORT, MODEL, Reply, _effort, stream
+from .triage import _cap, _valid_cand
+from .tools import _SECRET_ENV
 
 SEVERITIES = ("Critical", "High", "Medium", "Low")
 LEVEL = {"Critical": "error", "High": "error", "Medium": "warning", "Low": "note"}
@@ -97,9 +99,10 @@ def _patched(repo: Path, patch: str, d: Path) -> Path | None:
 
 def _tests(cmd: str, cwd: Path) -> int:
     """Exit code of the user's test command in the patched copy; 124 timeout, 127 not runnable."""
-    # shortcut: the test command runs without the PoC sandbox -> wrap it like poc._run if the target is untrusted
+    # shortcut: the test command runs without the PoC sandbox (the API keys are still removed)
+    env = {k: v for k, v in os.environ.items() if k not in _SECRET_ENV}
     try:
-        return subprocess.run(shlex.split(cmd), cwd=cwd, capture_output=True, text=True,
+        return subprocess.run(shlex.split(cmd), cwd=cwd, capture_output=True, text=True, env=env,
                               timeout=int(os.getenv("QWM_TEST_TIMEOUT", "300"))).returncode
     except subprocess.TimeoutExpired:
         return 124
@@ -169,7 +172,7 @@ def _markdown(cand: dict, r: dict, applies: bool | None, cvss: tuple[str, float]
 - Severity: {severity}
 - Rule: {cand['rule']}
 {score}
-- Proof: executed, canary `{cand['canary']}` printed (tries: {cand['attempts']})
+- Proof: PoC executed; canary `{cand['canary']}` printed (tries: {cand['attempts']}). The gate checks the canary string, not that the sink produced it.
 
 ## Summary
 
@@ -211,7 +214,7 @@ async def _assess(session, cand: dict, model: str, effort: str, stream_fn=stream
     reply = await stream_fn(
         session,
         [{"role": "system", "content": SYSTEM}, {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
-        sid=secrets.token_hex(16), model=model, effort=effort, emit=lambda *_: None,
+        sid=secrets.token_hex(16), model=model, effort=effort, temp=0.0, emit=lambda *_: None,
     )
     if stats is not None:
         stats["cost"] += (reply.usage or {}).get("opencode", {}).get("allowance", 0)
@@ -229,27 +232,30 @@ async def run(cands: list[dict], repo: Path, model: str, effort: str, out_dir: P
     written, entries, failed, stats = [], [], 0, {"cost": 0.0}
     try:
         for cand in cands:
+            if not _valid_cand(cand):
+                failed += 1
+                print(f"error {cand.get('id', '?') if isinstance(cand, dict) else '?'}: malformed candidate")
+                continue
             try:
                 r = await _assess(session, cand, model, effort, stream_fn, stats)
+                applies = _applies(r["patch"], repo)
+                cvss = _cvss(r.get("cvss"))
+                check = None
+                if verify and applies and cand.get("poc") and cand.get("canary"):
+                    try:
+                        check = await _verify_patch(cand, r["patch"], repo, python, test_cmd)
+                    except Exception as e:  # a failed copy or PoC run must not end the report run
+                        print(f"verify error {cand['id']}: {e}")
+                path = out_dir / f"{cand['id']}_{_slug(cand['vuln_type'])}.md"
+                path.write_text(_markdown(cand, r, applies, cvss, check), encoding="utf-8")
+                written.append(path)
+                entries.append({"rule": cand["rule"], "severity": r["severity"], "summary": r["summary"],
+                                "file": cand["file"], "line": cand["line"], "cvss": cvss[0] if cvss else ""})
+                closed = "" if check is None else " · closed" if check["closed"] else " · still open"
+                print(f"report {path} · {r['severity']} · patch {'applies' if applies else 'not verified'}{closed}")
             except Exception as e:  # one bad reply must not throw away the whole run
                 failed += 1
-                print(f"error {cand['id']}: {e}")
-                continue
-            applies = _applies(r["patch"], repo)
-            cvss = _cvss(r.get("cvss"))
-            check = None
-            if verify and applies and cand.get("poc") and cand.get("canary"):
-                try:
-                    check = await _verify_patch(cand, r["patch"], repo, python, test_cmd)
-                except Exception as e:  # a failed copy or PoC run must not end the report run
-                    print(f"verify error {cand['id']}: {e}")
-            path = out_dir / f"{cand['id']}_{_slug(cand['vuln_type'])}.md"
-            path.write_text(_markdown(cand, r, applies, cvss, check), encoding="utf-8")
-            written.append(path)
-            entries.append({"rule": cand["rule"], "severity": r["severity"], "summary": r["summary"],
-                            "file": cand["file"], "line": cand["line"], "cvss": cvss[0] if cvss else ""})
-            closed = "" if check is None else " · closed" if check["closed"] else " · still open"
-            print(f"report {path} · {r['severity']} · patch {'applies' if applies else 'not verified'}{closed}")
+                print(f"error {cand.get('id', '?')}: {e}")
     finally:
         if own:
             await session_cm.__aexit__(None, None, None)
@@ -323,14 +329,9 @@ def selftest() -> None:
 async def _amain(args) -> None:
     if not os.getenv("QWM_API_KEY", "").strip():
         raise SystemExit("qwm: QWM_API_KEY is not set; put it in ~/.config/qwm/.env or export it")
-    cands = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    cands = _cap(json.loads(Path(args.input).read_text(encoding="utf-8")))
     await run(cands, Path(args.repo).resolve(), args.model, _effort(args.effort), Path(args.out),
               verify=args.verify_patch, test_cmd=args.test_cmd, python=args.python)
-
-
-def _effort(v: str) -> str:
-    v = (v or "").strip().lower()
-    return "" if v in ("", "off", "default", "none") else v
 
 
 def main() -> None:

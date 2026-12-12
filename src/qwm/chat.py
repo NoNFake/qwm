@@ -8,8 +8,15 @@ import aiohttp
 DEFAULT_BASE = "https://opencode.ai/inference/go/openai/v1"
 BASE   = os.getenv("QWM_BASE_URL", DEFAULT_BASE)
 MODEL  = os.getenv("QWM_MODEL", "deepseek-v4.1-flash")
-EFFORT = os.getenv("QWM_EFFORT", "").strip().lower()
-EFFORT = "" if EFFORT in ("none", "default") else EFFORT
+
+
+def _effort(value: str) -> str:
+    """Normalise an effort word; "" means provider default."""
+    v = (value or "").strip().lower()
+    return "" if v in ("", "off", "default", "none") else v
+
+
+EFFORT = _effort(os.getenv("QWM_EFFORT", ""))
 
 
 @dataclass

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import aiohttp
 
-from .chat import EFFORT, MODEL, Reply, stream
+from .chat import EFFORT, MODEL, Reply, _effort, _num_env, stream
 
 SYSTEM = """You are a security triage agent. You see one code slice and decide whether untrusted input reaches a dangerous sink, or an authz/IDOR gap exists.
 Reply with strict JSON only: no markdown, no prose, no code fences.
@@ -17,6 +17,25 @@ Reply with strict JSON only: no markdown, no prose, no code fences.
 When in doubt, DROP. Never invent files, lines, or data flows not in the slice."""
 
 REQUIRED = ("vuln_type", "source", "sink", "taint_path", "exploit_strategy")
+
+
+def _cap(cands: list[dict]) -> list[dict]:
+    """QWM_MAX_CANDIDATES limits the spend of a run; 0 (default) means no limit."""
+    n = int(_num_env("QWM_MAX_CANDIDATES", 0) or 0)
+    if 0 < n < len(cands):
+        print(f"cap: {len(cands)} -> {n} candidates (QWM_MAX_CANDIDATES)")
+        return cands[:n]
+    return cands
+
+
+def _valid_cand(c: dict) -> bool:
+    """A candidate that stages 3-4 can index safely; model output is untrusted."""
+    fields = ("id", "file", "rule", "vuln_type", "source", "sink", "exploit_strategy")
+    if not isinstance(c, dict) or not all(isinstance(c.get(k), str) and c[k] for k in fields):
+        return False
+    if not isinstance(c.get("line"), int):
+        return False
+    return isinstance(c.get("taint_path"), list) and all(isinstance(s, str) for s in c["taint_path"])
 
 
 def parse_verdict(text: str) -> dict | None:
@@ -32,9 +51,14 @@ def parse_verdict(text: str) -> dict | None:
         return None
     if not isinstance(v, dict) or v.get("verdict") not in ("DROP", "CANDIDATE"):
         return None
-    if v["verdict"] == "DROP" and not isinstance(v.get("reason"), str):
+    if v["verdict"] == "DROP":
+        return v if isinstance(v.get("reason"), str) else None
+    if not all(k in v for k in REQUIRED):
         return None
-    if v["verdict"] == "CANDIDATE" and not all(k in v for k in REQUIRED):
+    # model output is untrusted: later stages index these fields directly
+    if not all(isinstance(v.get(k), str) for k in ("vuln_type", "source", "sink", "exploit_strategy")):
+        return None
+    if not isinstance(v.get("taint_path"), list) or not all(isinstance(s, str) for s in v["taint_path"]):
         return None
     return v
 
@@ -55,7 +79,7 @@ async def _verdict(session, cand: dict, model: str, effort: str, stream_fn=strea
         reply = await stream_fn(
             session,
             [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
-            sid=uuid.uuid4().hex, model=model, effort=effort, emit=lambda *_: None,
+            sid=uuid.uuid4().hex, model=model, effort=effort, temp=0.0, emit=lambda *_: None,
         )
         if stats is not None:
             stats["cost"] += (reply.usage or {}).get("opencode", {}).get("allowance", 0)
@@ -140,6 +164,9 @@ def selftest() -> None:
     assert parse_verdict("prose " + good_drop + " tail") is not None
     assert parse_verdict("no json") is None
     assert parse_verdict('{"verdict": "CANDIDATE"}') is None  # missing fields
+    # model output with right keys but wrong types must not reach stages 3-4
+    assert parse_verdict('{"verdict": "CANDIDATE", "vuln_type": "x", "source": "a:1", "sink": "a:2", '
+                         '"taint_path": "x", "exploit_strategy": "y"}') is None
     assert parse_verdict('{"verdict": "MAYBE"}') is None
 
     # one failed API call must not end the run, and the file must hold what was decided before it
@@ -170,14 +197,9 @@ async def _amain(args) -> None:
     if not os.getenv("QWM_API_KEY", "").strip():
         raise SystemExit("qwm: QWM_API_KEY is not set; put it in ~/.config/qwm/.env or export it")
     in_path = Path(args.input)
-    cands = json.loads(in_path.read_text(encoding="utf-8"))
+    cands = _cap(json.loads(in_path.read_text(encoding="utf-8")))
     eff = _effort(args.effort)
     await run(cands, args.model, eff, Path(args.output))
-
-
-def _effort(v: str) -> str:
-    v = (v or "").strip().lower()
-    return "" if v in ("", "off", "default", "none") else v
 
 
 def main() -> None:

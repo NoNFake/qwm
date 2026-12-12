@@ -11,9 +11,9 @@ from pathlib import Path
 import aiohttp
 
 from . import confirm
-from .chat import EFFORT, MODEL, Reply, stream
+from .chat import EFFORT, MODEL, Reply, _effort, stream
 from .tools import _SECRET_ENV, _kill_group, _num_env
-from .triage import _write
+from .triage import _cap, _valid_cand, _write
 
 MAX_TRIES = 3
 TIMEOUT = _num_env("QWM_POC_TIMEOUT", 60)  # seconds per run, None = no limit
@@ -96,24 +96,32 @@ def _script(text: str) -> str:
 def _sandbox(d: Path, repo: Path) -> list[str] | None:
     """Wrapper that cuts the network and makes the repository read-only: bwrap, unshare, or none.
 
-    QWM_SANDBOX=off disables it; auto prefers bwrap and falls back to network-only unshare.
+    QWM_SANDBOX=auto|bwrap|unshare|require|off; require fails closed when no sandbox tool exists.
     """
     mode = os.getenv("QWM_SANDBOX", "auto").strip().lower()
     if mode in ("off", "0", "no", "false"):
         return None
-    if mode in ("auto", "bwrap") and (bwrap := shutil.which("bwrap")):
+    required = mode in ("require", "strict")
+    if mode in ("auto", "bwrap", "require", "strict") and (bwrap := shutil.which("bwrap")):
         args = [bwrap, "--unshare-net", "--unshare-pid", "--die-with-parent",
                 "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
                 "--bind", str(d), str(d), "--chdir", str(d)]
-        # shortcut: the rest of the filesystem is readable; only the API key files are hidden
+        # shortcut: the rest of the filesystem stays readable; hide the usual secret dirs
         # -> bind a minimal root (distro libs, repo, interpreter) instead of all of /
-        for env_file in (Path(os.getenv("QWM_CONFIG") or Path.home() / ".config" / "qwm" / ".env"), repo / ".env"):
-            if env_file.is_file():
+        home = Path.home()
+        hidden = [home / ".ssh", home / ".aws", home / ".gnupg", home / ".config" / "qwm"]
+        for p in hidden:
+            if p.is_dir():
+                args += ["--tmpfs", str(p)]  # an empty dir: no keys, no user config
+        for env_file in (Path(os.getenv("QWM_CONFIG") or home / ".config" / "qwm" / ".env"), repo / ".env"):
+            if env_file.is_file() and not any(env_file.is_relative_to(p) for p in hidden if p.is_dir()):
                 args += ["--ro-bind", "/dev/null", str(env_file)]
         return [*args, "--"]
     # shortcut: unshare isolates only the network, the filesystem stays the user's -> bwrap for both
-    if mode in ("auto", "unshare") and (unshare := shutil.which("unshare")):
+    if mode in ("auto", "unshare", "require", "strict") and (unshare := shutil.which("unshare")):
         return [unshare, "-Urn", "--"]
+    if required:
+        raise RuntimeError(f"QWM_SANDBOX={mode} but neither bwrap nor unshare is installed")
     if mode in ("auto", "bwrap", "unshare"):
         global _warned
         if not _warned:
@@ -200,7 +208,7 @@ async def verify(session, cand: dict, repo: Path, model: str, effort: str, pytho
             session,
             [{"role": "system", "content": JS_SYSTEM if lang == "javascript" else SYSTEM},
              {"role": "user", "content": user}],
-            sid=secrets.token_hex(16), model=model, effort=effort, emit=lambda *_: None,
+            sid=secrets.token_hex(16), model=model, effort=effort, temp=0.0, emit=lambda *_: None,
         )
         if stats is not None:
             stats["cost"] += (reply.usage or {}).get("opencode", {}).get("allowance", 0)
@@ -225,11 +233,15 @@ async def run(cands: list[dict], repo: Path, model: str, effort: str, out_path: 
     kept, failed, stats = [], 0, {"cost": 0.0}
     try:
         for cand in cands:
+            if not _valid_cand(cand):
+                failed += 1
+                print(f"error {cand.get('id', '?') if isinstance(cand, dict) else '?'}: malformed candidate")
+                continue
             try:
                 proof = await verify(session, cand, repo, model, effort, python, stream_fn, stats, approve)
             except Exception as e:  # one failed call must not throw away the whole run
                 failed += 1
-                print(f"error {cand['id']}: {e}")
+                print(f"error {cand.get('id', '?')}: {e}")
                 continue
             if proof is None:
                 print(f"discarded {cand['id']}: no canary after {MAX_TRIES} tries")
@@ -332,7 +344,20 @@ def selftest() -> None:
             res = asyncio.run(_run(script, repo, None))
             assert "leaked" not in res[0], res
             (repo / ".env").unlink()
-        os.environ.pop("QWM_SANDBOX", None)
+        # require fails closed when no sandbox tool is installed
+        real_which = shutil.which
+        shutil.which = lambda _: None
+        os.environ["QWM_SANDBOX"] = "require"
+        try:
+            try:
+                _sandbox(Path(d), repo)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("require ran without a sandbox tool")
+        finally:
+            shutil.which = real_which
+            os.environ.pop("QWM_SANDBOX", None)
         assert _script("```python\nprint(1)\n```") == "print(1)" and _script("print(2)") == "print(2)"
     print("selftest ok")
 
@@ -340,14 +365,9 @@ def selftest() -> None:
 async def _amain(args) -> None:
     if not os.getenv("QWM_API_KEY", "").strip():
         raise SystemExit("qwm: QWM_API_KEY is not set; put it in ~/.config/qwm/.env or export it")
-    cands = [c for c in json.loads(Path(args.input).read_text(encoding="utf-8")) if c.get("verdict") == "CANDIDATE"]
+    cands = _cap([c for c in json.loads(Path(args.input).read_text(encoding="utf-8")) if c.get("verdict") == "CANDIDATE"])
     await run(cands, Path(args.repo).resolve(), args.model, _effort(args.effort), Path(args.output), args.python,
               approve=None if args.yes else _approve)
-
-
-def _effort(v: str) -> str:
-    v = (v or "").strip().lower()
-    return "" if v in ("", "off", "default", "none") else v
 
 
 def main() -> None:

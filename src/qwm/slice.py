@@ -8,6 +8,7 @@ import argparse, ast, hashlib, json, re, tempfile
 from pathlib import Path
 
 SKIP = {".venv", "venv", ".git", "__pycache__", "tests", "node_modules"}
+MAX_SCAN_FILE = 2_000_000  # bytes; a generated file this big is noise, not a hand-written sink
 ROUTES = {"get", "post", "put", "patch", "delete", "route"}
 FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
 
@@ -133,9 +134,11 @@ def scan(root: Path) -> list[dict]:
     files, funcs, js = {}, [], []
     for p in sorted(p for ext in ("py", *[s[1:] for s in JS_SUFFIXES]) for p in root.rglob(f"*.{ext}")):
         rel = p.relative_to(root).as_posix()
-        if SKIP & set(p.relative_to(root).parts):
+        if p.is_symlink() or (SKIP & set(p.relative_to(root).parts)):
             continue
         try:
+            if p.stat().st_size > MAX_SCAN_FILE:
+                continue
             src = p.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
@@ -205,7 +208,9 @@ def scan(root: Path) -> list[dict]:
 
 def write(cands: list[dict], out: Path) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(cands, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp = out.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cands, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(out)  # a kill must not leave a half-written candidates.json
 
 
 FIXTURE = '''\
