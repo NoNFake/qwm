@@ -12,8 +12,22 @@ slicer, triage, PoC gate, reports.
 
 Install (global `qwm` command), Python 3.13+
 --------------------------------------------
-  uv tool install git+https://github.com/NoNFake/qwm
+  uv tool install --python 3.13 git+https://github.com/NoNFake/qwm
   qwm
+
+uv downloads Python 3.13 itself if it is missing. Without uv, use pipx and an already
+installed Python 3.13:
+
+  pipx install --python python3.13 git+https://github.com/NoNFake/qwm
+
+Without either, install into a private venv and link the command:
+
+  python3.13 -m venv ~/.local/share/qwm
+  ~/.local/share/qwm/bin/pip install git+https://github.com/NoNFake/qwm
+  ln -s ~/.local/share/qwm/bin/qwm ~/.local/bin/qwm    # ~/.local/bin must be on PATH
+
+Do not use `pip install --user`: on Arch and Debian the system Python refuses it (PEP 668).
+Upgrade with `uv tool upgrade qwm` or `pipx upgrade qwm`.
 
 Run
 ---
