@@ -1,6 +1,7 @@
 
 - Call a tool when you need real data or must change something. Do not describe the action, perform it.
 - Read before you write. Never guess file contents.
+- Use search to find code and replace for one exact edit; write_file only for new files or full rewrites.
 - One command per call. Keep output small: use head, grep, -n.
 - After a tool result, continue the task. Do not ask "shall I proceed" in text; the harness asks for confirmation.
 - If a tool fails, read the error, try one different approach, then report.

@@ -12,6 +12,9 @@ MAX_PRINT = 20_000
 HEAD_OUT = MAX_OUT - MAX_TAIL
 TIMEOUT  = _num_env("QWM_BASH_TIMEOUT", 300)  # None = no limit
 _SECRET_ENV = {"QWM_API_KEY", "AA_API_KEY"}
+SCAN_SKIP = {".git", ".qwm", ".venv", "venv", "node_modules", "__pycache__"}
+MAX_SEARCH_FILE = 2_000_000
+MAX_SEARCH_FILES = 5_000
 
 # shortcut: bare hostnames are checked only when the command names a network tool, tokens that
 # end in a file extension are skipped, and targets read from a file (-iL, -l) pass unchecked.
@@ -21,7 +24,12 @@ _NET_TOOL = re.compile(
     r"\b(nmap|masscan|naabu|rustscan|ffuf|feroxbuster|gobuster|dirb|nuclei|nikto|sqlmap|httpx|"
     r"httprobe|subfinder|amass|assetfinder|dnsx|katana|gospider|hakrawler|dalfox|jwt_tool|dig|"
     r"nslookup|host|whois|curl|wget|openssl|ssh|scp|sftp|nc|ncat|netcat|telnet|ping|traceroute|"
-    r"mtr|smbclient|rpcclient|enum4linux|ldapsearch|redis-cli|mysql|psql|mongo)\b"
+    r"mtr|smbclient|rpcclient|enum4linux|ldapsearch|redis-cli|mysql|psql|mongo|socat|rsync|sshpass)\b"
+)
+# curl -x http://proxy:3128 / curl --proxy=... : a proxy is a hop, not a target
+_PROXY_ARG = re.compile(
+    r"(?<![\w-])(?:-x|--proxy|--proxy-server|--socks5(?:-hostname)?|--https-proxy)(?:\s+|=)\S+",
+    re.I,
 )
 _FILE_EXT = {
     "txt", "xml", "json", "jsonl", "csv", "log", "py", "sh", "js", "ts", "html", "htm", "md", "out",
@@ -31,15 +39,25 @@ _FILE_EXT = {
 
 
 def out_of_scope(cmd: str) -> list[str]:
-    """Hosts in cmd that QWM_SCOPE does not cover; empty when no scope is set."""
+    """Hosts in cmd that QWM_SCOPE does not cover; empty when no scope is set.
+
+    This is an accident guard, not a boundary: interpreters, scripts and target lists
+    passed by file (-iL, -l) are not inspected. See README "Scope".
+    """
     scope = os.getenv("QWM_SCOPE", "")
     if not scope.strip():
         return []
     pats = re.findall(r"(?:\*\.)?(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+", scope.lower())
+    cmd = _PROXY_ARG.sub(" ", cmd)
     hosts = {h.strip(".,;'\"").strip("[]") for h in re.findall(r"://(?:[^/\s@]+@)?(\[[0-9a-fA-F:]+\]|\w[^/\s:@]*)", cmd)}
     if _NET_TOOL.search(cmd.lower()):
         hosts |= {
             h for h in re.findall(r"(?<![\w.@])(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+\b", cmd)
+            if h.rsplit(".", 1)[-1].lower() not in _FILE_EXT
+        }
+        # ssh/scp/rsync name the host as user@host; the lookbehind above skips it for dig @8.8.8.8
+        hosts |= {
+            h for h in re.findall(r"[\w.-]+@((?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+)", cmd)
             if h.rsplit(".", 1)[-1].lower() not in _FILE_EXT
         }
     return sorted(
@@ -53,7 +71,7 @@ DELEGATE = {
     "type": "function",
     "function": {
         "name": "delegate",
-        "description": "Hand a self-contained task to the sub-agent, which runs bash and write_file and returns the result. You plan, read files with read_file and delegate; you do not run commands or write files yourself",
+        "description": "Hand a self-contained task to the sub-agent, which runs the other tools and returns the result. You plan, read files with read_file and delegate; you do not run commands or write files yourself",
         "parameters": {
             "type": "object",
             "properties": {"task": {"type": "string"}},
@@ -76,6 +94,39 @@ SCHEMAS = [
                     "limit": {"type": "integer"},
                 },
                 "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search",
+            "description": "Search files for a regex; returns file:line: text (read-only, no confirmation)",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "path": {"type": "string"},
+                    "glob": {"type": "string"},
+                    "max_results": {"type": "integer"},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "replace",
+            "description": "Replace one exact and unique string in a file; the diff is shown before confirmation",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "old": {"type": "string"},
+                    "new": {"type": "string"},
+                },
+                "required": ["path", "old", "new"],
             },
         },
     },
@@ -124,6 +175,8 @@ def _audit(tool: str, args: dict, outcome: str) -> None:
         p.parent.mkdir(parents=True, exist_ok=True)
         with p.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        with contextlib.suppress(OSError):
+            p.chmod(0o600)  # the log may name client hosts; keep it owner-only
     except OSError:
         pass
 
@@ -201,11 +254,11 @@ MAX_DIFF = 40
 def _show_diff(old: str, new: str) -> tuple[int, int]:
     """Print a capped unified diff; return the added and removed line counts."""
     diff = list(difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=2))
-    added = sum(1 for l in diff if l.startswith("+") and not l.startswith("+++"))
-    removed = sum(1 for l in diff if l.startswith("-") and not l.startswith("---"))
-    for l in diff[:MAX_DIFF]:
-        color = "\033[32m" if l.startswith("+") else "\033[31m" if l.startswith("-") else "\033[2m"
-        print(f"{color}{l}\033[0m")
+    added = sum(1 for row in diff if row.startswith("+") and not row.startswith("+++"))
+    removed = sum(1 for row in diff if row.startswith("-") and not row.startswith("---"))
+    for row in diff[:MAX_DIFF]:
+        color = "\033[32m" if row.startswith("+") else "\033[31m" if row.startswith("-") else "\033[2m"
+        print(f"{color}{row}\033[0m")
     if len(diff) > MAX_DIFF:
         print(f"\033[2m  ... {len(diff) - MAX_DIFF} more diff lines\033[0m")
     return added, removed
@@ -226,10 +279,76 @@ async def run(
             text, truncated = _read_text(path, offset, limit)
             return text + (f"\n[truncated at {MAX_FILE} chars]" if truncated else "")
 
+        if name == "search":
+            pat = str(args.get("pattern") or "")
+            if not pat:
+                return "error: missing 'pattern'"
+            try:
+                rx = re.compile(pat)
+            except re.error as e:
+                return f"error: bad regex: {e}"
+            base = Path.cwd().resolve()
+            root = safe(args.get("path") or ".")
+            cap = max(1, min(int(args.get("max_results") or 100), 500))
+            hits: list[str] = []
+            seen = 0
+            paths = [root] if root.is_file() else root.rglob(str(args.get("glob") or "*"))
+            for p in paths:
+                if len(hits) >= cap or seen >= MAX_SEARCH_FILES:
+                    break
+                if p.is_dir() or p.is_symlink() or (SCAN_SKIP & set(p.relative_to(base).parts)):
+                    continue
+                try:
+                    if p.stat().st_size > MAX_SEARCH_FILE:
+                        continue
+                    with p.open("r", encoding="utf-8", errors="replace") as f:
+                        seen += 1
+                        for n, line in enumerate(f, 1):
+                            if rx.search(line):
+                                hits.append(f"{p.relative_to(base)}:{n}: {line.rstrip()[:300]}")
+                                if len(hits) >= cap:
+                                    break
+                except OSError:
+                    continue
+            if not hits:
+                return "no matches"
+            return "\n".join(hits) + (f"\n[{cap} matches, stopped]" if len(hits) >= cap else "")
+
+        if name == "replace":
+            path = safe(args["path"])
+            old, new = args.get("old"), args.get("new")
+            if not isinstance(old, str) or not old or not isinstance(new, str):
+                return "error: 'old' must be a non-empty string and 'new' a string"
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError as e:
+                return f"error: {e}"
+            count = text.count(old)
+            if count == 0:
+                return "error: 'old' not found"
+            if count > 1:
+                return f"error: 'old' occurs {count} times; add context to make it unique"
+            changed = text.replace(old, new, 1)
+            added, removed = _show_diff(text, changed)
+            try:
+                shown = path.relative_to(Path.cwd().resolve())
+            except ValueError:
+                shown = path
+            if not await confirm(f"replace 1 occurrence in {shown}?"):
+                _audit(name, {"path": args["path"]}, "denied")
+                return "denied by user"
+            path.write_text(changed, encoding="utf-8")
+            res = f"replaced 1 occurrence ({len(old)}->{len(new)} chars, +{added} -{removed} lines)"
+            _audit(name, {"path": args["path"]}, res)
+            return res
+
         if name == "write_file":
             if not isinstance(args.get("content"), str):
                 return "error: content must be a string"
             path = safe(args["path"])
+            root = Path.cwd().resolve()
+            if any(path.is_relative_to(root / d) for d in (".qwm", ".git")):
+                return "error: .qwm/ and .git/ are qwm/git-owned; use bash if you really must"
             try:
                 shown = path.relative_to(Path.cwd().resolve())
             except ValueError:
