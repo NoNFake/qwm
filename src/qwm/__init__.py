@@ -1,4 +1,4 @@
-import os, sys, uuid, json, asyncio, argparse, contextlib, difflib, select, shutil, subprocess, termios, time, tty
+import os, re, sys, uuid, json, asyncio, argparse, contextlib, difflib, select, shutil, subprocess, termios, time, tty
 from importlib.metadata import PackageNotFoundError, metadata, version as pkg_version
 from pathlib import Path
 
@@ -192,6 +192,33 @@ def _summary(name: str, result: str) -> str:
     return first[:300]
 
 
+_DSML_OPEN = r"<[|｜]DSML[|｜]\s*tool_calls\s*>"
+_DSML_TAIL = r"<[|｜]DSML[|｜]\s*invoke\b.*?(?:</[|｜]DSML[|｜]\s*invoke\s*>|$)"
+_DSML_INVOKE = r"<[|｜]DSML[|｜]\s*invoke\s+name=\"([^\"]+)\"[^>]*>(.*?)</[|｜]DSML[|｜]\s*invoke\s*>"
+_DSML_PARAM = r"<[|｜]DSML[|｜]\s*parameter\s+name=\"([^\"]+)\">(.*?)</[|｜]DSML[|｜]\s*parameter\s*>"
+
+
+def _dsml(text: str) -> tuple[str, list[dict]]:
+    """Split a DeepSeek tool call written as DSML text into prose and OpenAI-style calls."""
+    calls = [
+        {
+            "id": f"dsml-{i}",
+            "type": "function",
+            "function": {
+                "name": m.group(1),
+                "arguments": json.dumps(
+                    {p.group(1): p.group(2).strip() for p in re.finditer(_DSML_PARAM, m.group(2), re.S)},
+                    ensure_ascii=False,
+                ),
+            },
+        }
+        for i, m in enumerate(re.finditer(_DSML_INVOKE, text, re.S))
+    ]
+    clean = re.sub(_DSML_OPEN + r".*?(?:</[|｜]DSML[|｜]\s*tool_calls\s*>|$)", "", text, flags=re.S)
+    clean = re.sub(_DSML_TAIL, "", clean, flags=re.S)
+    return clean.strip(), calls
+
+
 class _Tagged:
     """stdout wrapper that puts a tag at the start of every line, for sub-agent output."""
 
@@ -255,23 +282,35 @@ async def turn(
         tools = None if final else (
             [*[t for t in SCHEMAS if t["function"]["name"] == "read_file"], DELEGATE] if stats.get("sub") else SCHEMAS
         )
+        # on the summary round the model sometimes replies with a DSML tool call instead of prose:
+        # do not stream it (the markup must not reach the screen) and drop it after the parse
         reply = await stream(
-            session, messages, tools=tools, sid=sid, model=model, effort=stats.get("effort")
+            session, messages, tools=tools, sid=sid, model=model, effort=stats.get("effort"),
+            **({"emit": lambda *_, **__: None} if final else {}),
         )
         stats["cost"] += (reply.usage or {}).get("opencode", {}).get("allowance", 0)
+        clean, leaked = _dsml(reply.text)
+        if final and clean:
+            print(clean)
         print(f"\n\033[2m{reply.line(stats['cost'], stats.get('ctx', 0))}\033[0m")
-        # on the cap round no tools are offered, so a call that comes back anyway is not run
-        if final or not reply.calls:
-            messages.append({"role": "assistant", "content": reply.text})
+        if final:
+            # no tools were offered on this round, so a call written anyway is not run
+            if leaked:
+                print("\033[2m[tool call not run: round limit reached; raise QWM_MAX_ROUNDS or continue]\033[0m")
+            messages.append({"role": "assistant", "content": clean})
+            return
+        calls = reply.calls or leaked
+        if not calls:
+            messages.append({"role": "assistant", "content": clean})
             return
 
 
         messages.append(
-            {"role": "assistant", "content": reply.text or None, "tool_calls": reply.calls}
+            {"role": "assistant", "content": clean or None, "tool_calls": calls}
         )
 
 
-        for call in reply.calls:
+        for call in calls:
             name = call["function"]["name"]
             try:
                 args = json.loads(call["function"]["arguments"] or "{}")
@@ -1440,6 +1479,21 @@ def selftest() -> None:
     assert _summary("read_file", "a\nb\nc") == "3 lines"
     assert _summary("write_file", "written 4 chars (+1 -1 lines)") == "written 4 chars (+1 -1 lines)"
     assert _summary("delegate", "some long answer") == "done"
+    # a DSML tool call written as text is split into prose and a normal call
+    from qwm import _dsml
+    prose = ('Checking.\n<|DSML|tool_calls>\n<|DSML|invoke name="bash">\n'
+             '<|DSML|parameter name="cmd">ls -la</|DSML|parameter>\n'
+             '</|DSML|invoke>\n</|DSML|tool_calls>')
+    text, calls = _dsml(prose)
+    assert text == "Checking." and calls[0]["function"]["name"] == "bash", (text, calls)
+    assert json.loads(calls[0]["function"]["arguments"]) == {"cmd": "ls -la"}, calls
+    assert _dsml("plain answer") == ("plain answer", [])
+    # fullwidth bars and the spaces some renderers insert
+    fw = ('<｜DSML｜tool_calls><｜DSML｜ invoke name="bash">'
+          '<｜DSML｜ parameter name="cmd">id</｜DSML｜ parameter>'
+          '</｜DSML｜ invoke></｜DSML｜tool_calls>')
+    text, calls = _dsml(fw)
+    assert text == "" and json.loads(calls[0]["function"]["arguments"]) == {"cmd": "id"}, (text, calls)
     # write_file shows a diff before the confirmation and counts the changed lines
     import io
     async def yes(_): return True
@@ -1593,6 +1647,26 @@ def selftest() -> None:
     assert all(t["function"]["name"] != "delegate" for t in seen_tools[1])
     assert msgs[-2] == {"role": "tool", "tool_call_id": "c1", "content": "sub answer"}, msgs[-2]
     assert msgs[-1]["content"] == "main answer"
+
+    # a DSML call on the summary round is not run, and its markup never reaches the screen
+    old_rounds, old_stream = qwm.MAX_ROUNDS, qwm.stream
+    qwm.MAX_ROUNDS = 0
+    dsml = ('<|DSML|tool_calls><|DSML|invoke name="bash">'
+            '<|DSML|parameter name="cmd">id</|DSML|parameter></|DSML|invoke></|DSML|tool_calls>')
+
+    async def dsml_stream(session, messages, **kw):
+        return Reply("Thinking.\n" + dsml, [], None, 0.0, 0.0)
+
+    qwm.stream = dsml_stream
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            asyncio.run(qwm.turn(None, msgs, "s", "m", {"cost": 0.0}, yes))
+    finally:
+        qwm.MAX_ROUNDS, qwm.stream = old_rounds, old_stream
+    assert "DSML" not in buf.getvalue() and "tool call not run" in buf.getvalue(), buf.getvalue()
+    assert "Thinking." in buf.getvalue() and msgs[-1]["content"] == "Thinking.", msgs[-1]
     print("selftest ok")
 
 
