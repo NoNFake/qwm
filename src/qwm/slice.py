@@ -1,13 +1,27 @@
 """Deterministic recon for white-box audits: list sink and authz candidates. No LLM calls.
 
+Python is parsed with ast; JavaScript (.js/.mjs/.cjs) is matched with regexes, so its slice is a
+code window and its callers are unknown.
 Usage: python -m qwm.slice [path]   writes .qwm/candidates.json
 """
-import argparse, ast, hashlib, json, tempfile
+import argparse, ast, hashlib, json, re, tempfile
 from pathlib import Path
 
-SKIP = {".venv", "venv", ".git", "__pycache__", "tests"}
+SKIP = {".venv", "venv", ".git", "__pycache__", "tests", "node_modules"}
 ROUTES = {"get", "post", "put", "patch", "delete", "route"}
 FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+JS_SUFFIXES = (".js", ".mjs", ".cjs")
+JS_SINKS = (
+    (re.compile(r"\bchild_process\.(?:exec|execSync|spawn|spawnSync|execFile|execFileSync)\s*\("), "child_process"),
+    (re.compile(r"(?<![\w.])eval\s*\("), "eval"),
+    (re.compile(r"\bnew\s+Function\s*\("), "new Function"),
+    (re.compile(r"\b(?:innerHTML|outerHTML)\s*="), "innerHTML"),
+    (re.compile(r"\bdocument\.write(?:ln)?\s*\("), "document.write"),
+    (re.compile(r"\b(?:readFile|readFileSync|writeFile|writeFileSync|createReadStream|createWriteStream)\s*\("), "fs"),
+    (re.compile(r"\brequire\s*\(\s*[^'\"\s)]"), "dynamic require"),
+)
+JS_ROUTE = re.compile(r"\.(?:get|post|put|patch|delete|all|use)\s*\(\s*['\"][^'\"]*:(\w+)")
 
 
 def _name(node) -> str:
@@ -88,19 +102,49 @@ def _sinks(node, fn, out: list) -> None:
         _sinks(child, fn, out)
 
 
+def _js_slice(lines: list[str], line: int) -> str:
+    """A window around the match: enough context for triage, no JS parser available."""
+    return "\n".join(lines[max(0, line - 21):line + 20])
+
+
+def _js(files: list[tuple[str, str]]) -> list[dict]:
+    """Regex candidates in JS files; callers and function names are not resolved."""
+    out = []
+    for rel, src in files:
+        lines = src.splitlines()
+        for n, text in enumerate(lines, 1):
+            hits = [(rule, m.start()) for rx, rule in JS_SINKS if (m := rx.search(text))]
+            if m := JS_ROUTE.search(text):
+                hits.append((f"authz:{m.group(1)}", m.start()))
+            for rule, col in hits:
+                out.append({
+                    "id": hashlib.sha1(f"{rel}:{n}:{col}:{rule}".encode()).hexdigest()[:8],
+                    "kind": "authz" if rule.startswith("authz:") else "sink",
+                    "rule": rule, "file": rel, "line": n, "func_name": "",
+                    "code_slice": _js_slice(lines, n), "callers": [], "lang": "javascript",
+                })
+    return out
+
+
 def scan(root: Path) -> list[dict]:
-    """Candidates in every .py file under root, sorted by file and line."""
+    """Candidates in every Python and JS file under root, sorted by file and line."""
     # shortcut: the skipped directories are a fixed set
     # -> read them from the target's .gitignore or a config
-    files, funcs = {}, []
-    for p in sorted(root.rglob("*.py")):
+    files, funcs, js = {}, [], []
+    for p in sorted(p for ext in ("py", *[s[1:] for s in JS_SUFFIXES]) for p in root.rglob(f"*.{ext}")):
         rel = p.relative_to(root).as_posix()
         if SKIP & set(p.relative_to(root).parts):
             continue
         try:
             src = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if p.suffix != ".py":
+            js.append((rel, src))
+            continue
+        try:
             tree = ast.parse(src)
-        except (OSError, SyntaxError, ValueError):
+        except (SyntaxError, ValueError):
             continue
         files[rel] = (src, tree)
         funcs += [(rel, f) for f in _funcs(tree)]
@@ -153,7 +197,9 @@ def scan(root: Path) -> list[dict]:
                 "func_name": name,
                 "code_slice": "\n\n".join(parts),
                 "callers": callers,
+                "lang": "python",
             })
+    out += _js(js)
     return sorted(out, key=lambda c: (c["file"], c["line"]))
 
 
@@ -223,25 +269,38 @@ def selftest() -> None:
 
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "app.py").write_text(FIXTURE, encoding="utf-8")
+        (Path(d) / "app.mjs").write_text(
+            "import child_process from 'child_process';\n\n"
+            "export function run(cmd) {\n  return child_process.exec(cmd);\n}\n\n"
+            "app.get('/users/:userId', (req, res) => res.json({}));\n"
+            "document.body.innerHTML = req.query.q;\n",
+            encoding="utf-8")
         (Path(d) / "tests").mkdir()
         (Path(d) / "tests" / "test_app.py").write_text("import os\nos.system('x')\n", encoding="utf-8")
         cands = scan(Path(d))
         out = Path(d) / "candidates.json"
         write(cands, out)
         assert json.loads(out.read_text(encoding="utf-8")) == cands
-    assert [(c["kind"], c["rule"], c["func_name"]) for c in cands] == [
+    js = [c for c in cands if c["lang"] == "javascript"]
+    py = [c for c in cands if c["lang"] == "python"]
+    assert [(c["kind"], c["rule"]) for c in js] == [
+        ("sink", "child_process"), ("authz", "authz:userId"), ("sink", "innerHTML"),
+    ], js
+    assert [c["line"] for c in js] == [4, 7, 8] and all(c["callers"] == [] for c in js), js
+    assert "child_process.exec" in js[0]["code_slice"], js
+    assert [(c["kind"], c["rule"], c["func_name"]) for c in py] == [
         ("sink", "subprocess.run", "run_job"),
         ("sink", "subprocess.run", "handle"),
         ("authz", "authz:user_id", "read_user"),
-    ], cands
-    sink, method, authz = cands
+    ], py
+    sink, method, authz = py
     assert sink["file"] == "app.py" and sink["line"] == 12, sink
     assert sink["callers"] == ["app.py:caller"], sink["callers"]
     assert "def build(cmd)" in sink["code_slice"] and "def run_job(name)" in sink["code_slice"]
     # self.handle() counts as a caller, Worker().handle() does not
     assert method["callers"] == ["app.py:go"], method["callers"]
     assert "@router.get" in authz["code_slice"] and authz["callers"] == []
-    assert len({c["id"] for c in cands}) == 3
+    assert len({c["id"] for c in cands}) == 6
     # two sinks of the same rule on one line get different ids
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "a.py").write_text("import subprocess\ndef f(a, b):\n    subprocess.run(a); subprocess.run(b)\n", encoding="utf-8")
