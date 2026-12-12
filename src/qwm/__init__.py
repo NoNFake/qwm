@@ -59,7 +59,7 @@ def _save_env(values: dict[str, str]) -> Path:
     """Set keys in the home .env, keep the other lines, and leave the file owner-only."""
     p = _home_config()
     lines = p.read_text(encoding="utf-8").splitlines() if p.is_file() else []
-    keep = [l for l in lines if l.split("=", 1)[0].removeprefix("export ").strip() not in values]
+    keep = [line for line in lines if line.split("=", 1)[0].removeprefix("export ").strip() not in values]
     p.write_text("\n".join([*keep, *(f"{k}={v}" for k, v in values.items())]).strip("\n") + "\n", encoding="utf-8")
     with contextlib.suppress(OSError):
         p.chmod(0o600)
@@ -73,24 +73,21 @@ _load_env_file(
 )
 
 from . import chat as _chat
-from .chat import BASE, EFFORT, MODEL, _num_env, list_models, stream
+from .chat import EFFORT, MODEL, _effort, _num_env, list_models, stream
 from .tools import DELEGATE, SCHEMAS, run
 
-
 DEFAULT = "You are qwm, a terse terminal security and coding agent. No emoji, no em dashes."
-VER = pkg_version("qwm")
+try:
+    VER = pkg_version("qwm")
+except PackageNotFoundError:  # a plain source checkout has code but no dist metadata
+    VER = "0.0.0"
 PROMPT_DIR = next(
     (p for p in (Path(__file__).with_name("prompt"), Path(__file__).resolve().parents[2] / "prompt") if p.is_dir()),
-    Path(),
+    None,
 )
 _raw_rounds = os.getenv("QWM_MAX_ROUNDS", "").strip().lower()
 MAX_ROUNDS = 0 if _raw_rounds in ("0", "off", "none", "false") else int(_num_env("QWM_MAX_ROUNDS", 16) or 16)  # 0 = no limit
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
-
-
-def _effort(value: str) -> str:
-    v = value.strip().lower()
-    return "" if v in ("", "off", "default", "none") else v
 
 
 def _load_system() -> str:
@@ -99,7 +96,7 @@ def _load_system() -> str:
             (p for p in PROMPT_DIR.iterdir() if p.is_file() and not p.name.startswith(".")),
             key=lambda p: (p.name != "system", p.name),
         )
-        if PROMPT_DIR.is_dir()
+        if PROMPT_DIR is not None
         else []
     )
     parts = [p.read_text(encoding="utf-8").strip() for p in files]
@@ -116,7 +113,7 @@ def _ignored_env_note() -> str:
     for k, v in _SKIPPED_CWD:
         if k == _TRUST_FLAG:
             continue
-        if k == "QWM_BASE_URL" and v == BASE:
+        if k == "QWM_BASE_URL" and v == _chat.BASE:
             continue
         if os.environ.get(k) == v:
             continue
@@ -175,7 +172,7 @@ def _drop_oldest(messages: list[dict]) -> int:
     return cut - len(head)
 
 
-LABELS = {"bash": "Bash", "read_file": "Read", "write_file": "Write", "delegate": "Delegate"}
+LABELS = {"bash": "Bash", "read_file": "Read", "search": "Search", "replace": "Replace", "write_file": "Write", "delegate": "Delegate"}
 
 
 def _summary(name: str, result: str) -> str:
@@ -325,7 +322,8 @@ async def turn(
                     result = "error: tool arguments must be a JSON object"
                 else:
                     raw = str(
-                        args.get("cmd") or args.get("command") or args.get("path") or args.get("task") or ""
+                        args.get("cmd") or args.get("command") or args.get("pattern")
+                        or args.get("path") or args.get("task") or ""
                     ).strip()
                     target = raw.splitlines()[0] if raw else ""
                     print(f"\033[2m● {LABELS.get(name, name)}  {target}\033[0m", flush=True)
@@ -393,9 +391,9 @@ def _repo_slug() -> str:
     return ""
 
 
-# ponytail: numeric dot-versions only (0.1.0, v0.2.0); prerelease suffixes ignored
+# version compare for the update check: numeric parts before a prerelease suffix (1.0.0-rc1 -> 1.0.0)
 def _ver(s: str) -> tuple[int, ...]:
-    return tuple(int(x) for x in s.lstrip("v").split(".") if x.isdigit())
+    return tuple(int(x) for x in re.findall(r"\d+", s.split("-")[0]))
 
 
 async def _latest_tag(session) -> str:
@@ -431,6 +429,53 @@ async def _latest_tag(session) -> str:
     except OSError:
         pass
     return best
+
+
+def _diff_text(data: dict, new: str) -> str:
+    """git-pull style summary of a GitHub compare payload; "" when it has no files."""
+    if not isinstance(data, dict):
+        return ""
+    files = [f for f in (data.get("files") or []) if isinstance(f, dict)]
+    if not files:
+        return ""
+    add = sum(int(f.get("additions") or 0) for f in files)
+    rem = sum(int(f.get("deletions") or 0) for f in files)
+    commits = data.get("total_commits") or len(data.get("commits") or [])
+    color = sys.stdout.isatty()
+
+    def paint(text: str, code: str) -> str:
+        return f"\033[{code}m{text}\033[0m" if color else text
+
+    out = [
+        f"updated -> {new} · {commits} commits · {len(files)} files · "
+        f"{paint('+' + str(add), '32')} {paint('-' + str(rem), '31')}"
+    ]
+    for f in files[:30]:
+        mark = {"added": "+", "removed": "-"}.get(f.get("status"), "~")
+        line = f" {mark} {f.get('filename', '?')} (+{int(f.get('additions') or 0)} -{int(f.get('deletions') or 0)})"
+        out.append(paint(line, "32") if mark == "+" else paint(line, "31") if mark == "-" else line)
+    if len(files) > 30:
+        out.append(f" ... {len(files) - 30} more files")
+    return "\n".join(out)
+
+
+async def _update_diff(session, slug: str, old: str, new: str) -> str:
+    """What the update changes, from the GitHub compare API; "" when it is not available."""
+    if not (slug and old and new and _ver(new) > _ver(old)):
+        return ""
+    for ref in (f"v{old}", old):
+        try:
+            async with session.get(
+                f"https://api.github.com/repos/{slug}/compare/{ref}...{new}",
+                headers={"User-Agent": "qwm", "Accept": "application/vnd.github+json"},
+                timeout=aiohttp.ClientTimeout(total=8),
+            ) as r:
+                if r.status >= 400:
+                    continue
+                return _diff_text(await r.json(content_type=None) or {}, new)
+        except (aiohttp.ClientError, TimeoutError, ValueError, TypeError):
+            continue
+    return ""
 
 
 def _complete_matches(text: str, models: list[dict], sessions: list[dict]) -> list[str]:
@@ -864,10 +909,13 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 if slug and not slug.startswith("OWNER/")
                 else ["uv", "tool", "upgrade", "qwm"]
             )
-            rc = subprocess.call(cmd)
+            rc = await asyncio.to_thread(subprocess.call, cmd)
             if rc == 0:
                 stats["updated"] = True
-            print("updated, restart qwm" if rc == 0 else f"update failed (exit {rc})")
+                diff = await _update_diff(session, slug, VER, latest) if latest else ""
+                print(diff or "updated, restart qwm")
+            else:
+                print(f"update failed (exit {rc})")
             return ""
         if text == "/session":
             sessions_cache = _list_sessions()
@@ -1030,6 +1078,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
         if not _qwm_ignored():
             print("\033[2mqwm: .qwm/ (sessions, audit log) is not ignored by git here; do not commit it\033[0m")
         print(f"qwm v{VER} · {model}{eff_tag} · {mode}{orch_tag}{scope_tag}{upd}")
+        print(f"\033[2mqwm: prompts, file contents and command output go to {_chat.BASE}\033[0m")
         print("\033[2mtype / for commands · /help <cmd> · Tab completes options · Shift+Tab toggles the orchestrator\033[0m")
         while True:
             try:
@@ -1098,8 +1147,9 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
 
 
 
-# MMEMEMEM
 def selftest() -> None:
+    if not __debug__:
+        raise SystemExit("selftest needs assert, which python -O removes; run without -O")
     from .chat import feed, stream
     from .tools import safe
 
@@ -1172,6 +1222,11 @@ def selftest() -> None:
         assert out_of_scope("nmap -sV evil.example.org") == ["evil.example.org"]
         assert out_of_scope("NMAP -sV evil.example.org") == ["evil.example.org"]
         assert out_of_scope("subfinder -d example.com") == ["example.com"]
+        assert out_of_scope("ssh deploy@evil.example.org") == ["evil.example.org"]
+        assert out_of_scope("scp f.txt user@evil.example.org:/tmp") == ["evil.example.org"]
+        assert out_of_scope("rsync -a ./ user@evil.example.org:/data") == ["evil.example.org"]
+        assert out_of_scope("curl -x http://proxy.corp:3128 https://app.example.com/") == []
+        assert out_of_scope("curl --proxy=http://proxy.corp:3128 https://app.example.com/") == []
     finally:
         os.environ["QWM_SCOPE"] = keep or ""
         if keep is None:
@@ -1396,7 +1451,16 @@ def selftest() -> None:
     nu = _norm_usage({"input_tokens": 10, "output_tokens": 5, "input_tokens_details": {"cached_tokens": 4}, "output_tokens_details": {"reasoning_tokens": 2}})
     assert nu["prompt_tokens"] == 10 and nu["completion_tokens"] == 5
     assert nu["prompt_tokens_details"]["cached_tokens"] == 4 and nu["completion_tokens_details"]["reasoning_tokens"] == 2
-    assert PROMPT_DIR.is_dir() and _ver("v0.2.0") > _ver("0.1.0") and _ver("v0.1.0") == _ver("0.1.0")
+    assert PROMPT_DIR is not None and PROMPT_DIR.is_dir()
+    assert _ver("v0.2.0") > _ver("0.1.0") and _ver("v0.1.0") == _ver("0.1.0")
+    assert _ver("1.0.0-rc1") == (1, 0, 0) and _ver("v0.10.0") > _ver("v0.9.9")
+    # a missing prompt dir falls back to DEFAULT, never to files in the current directory
+    real_prompt = globals()["PROMPT_DIR"]
+    globals()["PROMPT_DIR"] = None
+    try:
+        assert _load_system() == DEFAULT
+    finally:
+        globals()["PROMPT_DIR"] = real_prompt
     # a workdir .env may set agent options, never network destinations or proxies
     import tempfile
     from qwm import _SAFE_CWD_KEYS, _parse_env
@@ -1511,6 +1575,18 @@ def selftest() -> None:
         assert "-b" in buf.getvalue() and "+c" in buf.getvalue(), buf.getvalue()
         bad = asyncio.run(run_tool("write_file", {"path": "f.txt", "content": {"a": 1}}, yes))
         assert bad == "error: content must be a string", bad
+        # search is read-only; replace needs a unique match; qwm/git state is not writable by tools
+        (Path(d) / "s.txt").write_text("alpha\nneedle here\nomega\n", encoding="utf-8")
+        found = asyncio.run(run_tool("search", {"pattern": "needle", "path": "."}, yes))
+        assert "s.txt:2:" in found, found
+        assert asyncio.run(run_tool("search", {"pattern": "zzz", "path": "."}, yes)) == "no matches"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rep = asyncio.run(run_tool("replace", {"path": "s.txt", "old": "needle", "new": "pin"}, yes))
+            dup = asyncio.run(run_tool("replace", {"path": "s.txt", "old": "a", "new": "b"}, yes))
+            own = asyncio.run(run_tool("write_file", {"path": ".qwm/audit.jsonl", "content": "x"}, yes))
+        assert "replaced 1 occurrence" in rep and "pin here" in (Path(d) / "s.txt").read_text(), rep
+        assert dup.startswith("error: 'old' occurs"), dup
+        assert own.startswith("error:"), own
         # bash commands run without the API keys in their environment
         old_keys = {k: os.environ.get(k) for k in ("QWM_API_KEY", "AA_API_KEY")}
         os.environ["QWM_API_KEY"], os.environ["AA_API_KEY"] = "secret-one", "secret-two"
@@ -1693,6 +1769,33 @@ def selftest() -> None:
         qwm.MAX_ROUNDS, qwm.stream = old_rounds, old_stream
     assert seen_tools and seen_tools[0] is not None and "stop:" not in buf.getvalue(), (seen_tools, buf.getvalue())
     assert msgs[-1]["content"] == "answer", msgs[-1]
+    # /update prints a git-pull style diff when a newer tag is known
+    from qwm import _diff_text
+    upd = _diff_text({"total_commits": 3, "files": [
+        {"status": "added", "filename": "a.py", "additions": 5, "deletions": 0},
+        {"status": "modified", "filename": "b.py", "additions": 2, "deletions": 7},
+        {"status": "removed", "filename": "c.py", "additions": 0, "deletions": 9},
+    ]}, "v0.2.0")
+    assert "3 commits" in upd and "+7" in upd and "-16" in upd, upd
+    assert " + a.py (+5 -0)" in upd and " ~ b.py (+2 -7)" in upd and " - c.py (+0 -9)" in upd, upd
+    # compare API: a missing v-prefixed tag falls back to the bare version
+    class _Resp:
+        def __init__(self, status): self.status = status
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def json(self, content_type=None):
+            return {"total_commits": 1, "files": [{"status": "modified", "filename": "x.py", "additions": 1, "deletions": 2}]}
+
+    class _Sess:
+        def __init__(self): self.urls = []
+        def get(self, url, **kw):
+            self.urls.append(url)
+            return _Resp(404 if len(self.urls) == 1 else 200)
+
+    sess = _Sess()
+    got = asyncio.run(_update_diff(sess, "o/r", "0.1.0", "v0.1.1"))
+    assert "x.py" in got and sess.urls[0].endswith("/compare/v0.1.0...v0.1.1") and len(sess.urls) == 2, (got, sess.urls)
+    assert asyncio.run(_update_diff(sess, "o/r", "0.1.0", "v0.1.0")) == ""
     print("selftest ok")
 
 
