@@ -1,21 +1,26 @@
-"""Stage 4 reports: one markdown file per verified finding.
+"""Stage 4 reports: one markdown file per verified finding, plus a SARIF file for the whole run.
 
-Reads .qwm/verified.json, writes reports/<id>_<vuln_type>.md.
-Usage: python -m qwm.report [--model M] [--effort E] [--repo .] [--out reports]
+Reads .qwm/verified.json, writes reports/<id>_<vuln_type>.md and reports/report.sarif.
+With --verify-patch the suggested patch is applied to a copy of the repository and the PoC is
+re-run there: a fixed finding must stop printing its canary.
+Usage: python -m qwm.report [--model M] [--effort E] [--repo .] [--out reports] [--verify-patch] [--test-cmd CMD]
 """
-import argparse, asyncio, json, os, re, secrets, shutil, subprocess, tempfile
+import argparse, asyncio, json, math, os, re, secrets, shlex, shutil, subprocess, tempfile
 from pathlib import Path
 
 import aiohttp
 
+from . import poc
 from .chat import EFFORT, MODEL, Reply, stream
 
 SEVERITIES = ("Critical", "High", "Medium", "Low")
+LEVEL = {"Critical": "error", "High": "error", "Medium": "warning", "Low": "note"}
 
 SYSTEM = """You write the report for one verified vulnerability. Its proof of concept was executed and printed its canary, so the finding is real.
 Reply with strict JSON only: no markdown, no prose, no code fences.
-{"severity": "Critical|High|Medium|Low", "summary": "<2-3 short sentences: what an attacker can do, and where>", "patch": "<unified diff against the repository root that removes the vulnerability>"}
-The patch must be a minimal unified diff with "--- a/<file>" and "+++ b/<file>" headers and @@ hunk headers. Change only the lines needed to fix the vulnerability."""
+{"severity": "Critical|High|Medium|Low", "summary": "<2-3 short sentences: what an attacker can do, and where>", "patch": "<unified diff against the repository root that removes the vulnerability>", "cvss": {"AV": "N|A|L|P", "AC": "L|H", "PR": "N|L|H", "UI": "N|R", "S": "U|C", "C": "H|L|N", "I": "H|L|N", "A": "H|L|N"}}
+The patch must be a minimal unified diff with "--- a/<file>" and "+++ b/<file>" headers and @@ hunk headers. Change only the lines needed to fix the vulnerability.
+The cvss object holds CVSS 3.1 base metrics for this finding."""
 
 
 def _json(text: str) -> dict:
@@ -31,6 +36,38 @@ def _slug(vuln_type: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", vuln_type).strip("_") or "finding"
 
 
+CVSS = {
+    "AV": {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2},
+    "AC": {"L": 0.77, "H": 0.44},
+    "UI": {"N": 0.85, "R": 0.62},
+    "C": {"H": 0.56, "L": 0.22, "N": 0.0},
+    "I": {"H": 0.56, "L": 0.22, "N": 0.0},
+    "A": {"H": 0.56, "L": 0.22, "N": 0.0},
+}
+PR = {"U": {"N": 0.85, "L": 0.62, "H": 0.27}, "C": {"N": 0.85, "L": 0.68, "H": 0.5}}
+METRICS = ("AV", "AC", "PR", "UI", "S", "C", "I", "A")
+
+
+def _cvss(v) -> tuple[str, float] | None:
+    """CVSS 3.1 base vector and score from the model's metric choices; None when they are invalid."""
+    m = {k: str((v or {}).get(k, "")).upper() for k in METRICS}
+    try:
+        av, ac, ui = CVSS["AV"][m["AV"]], CVSS["AC"][m["AC"]], CVSS["UI"][m["UI"]]
+        pr, c, i, a = PR[m["S"]][m["PR"]], CVSS["C"][m["C"]], CVSS["I"][m["I"]], CVSS["A"][m["A"]]
+    except KeyError:
+        return None
+    iss = 1 - (1 - c) * (1 - i) * (1 - a)
+    expl = 8.22 * av * ac * pr * ui
+    if iss == 0:
+        score = 0.0
+    elif m["S"] == "U":
+        score = min(6.42 * iss + expl, 10.0)
+    else:
+        score = min(1.08 * (7.52 * (iss - 0.029) - 3.25 * (iss - 0.02) ** 15 + expl), 10.0)
+    score = math.ceil(score * 10) / 10  # the spec rounds up, not to nearest
+    return "CVSS:3.1/" + "/".join(f"{k}:{m[k]}" for k in METRICS), score
+
+
 def _applies(patch: str, repo: Path) -> bool | None:
     """Whether git can apply the patch to the repository; None when git is not installed."""
     if not shutil.which("git"):
@@ -43,19 +80,95 @@ def _applies(patch: str, repo: Path) -> bool | None:
     return r.returncode == 0
 
 
-def _markdown(cand: dict, r: dict, applies: bool | None) -> str:
+def _patched(repo: Path, patch: str, d: Path) -> Path | None:
+    """A copy of the repository with the patch applied, or None when git is missing or the patch fails."""
+    if not shutil.which("git"):
+        return None
+    dst = d / "repo"
+    # shortcut: heavy build dirs are skipped by name -> use the target's .gitignore
+    shutil.copytree(repo, dst, symlinks=True, ignore=shutil.ignore_patterns(
+        ".git", ".venv", "venv", "node_modules", "__pycache__", ".qwm", "reports"))
+    r = subprocess.run(
+        ["git", "apply", "--recount", "-C1", "-"],
+        input=patch.replace("\r\n", "\n").strip() + "\n", cwd=dst, capture_output=True, text=True,
+    )
+    return dst if r.returncode == 0 else None
+
+
+def _tests(cmd: str, cwd: Path) -> int:
+    """Exit code of the user's test command in the patched copy; 124 timeout, 127 not runnable."""
+    # shortcut: the test command runs without the PoC sandbox -> wrap it like poc._run if the target is untrusted
+    try:
+        return subprocess.run(shlex.split(cmd), cwd=cwd, capture_output=True, text=True,
+                              timeout=int(os.getenv("QWM_TEST_TIMEOUT", "300"))).returncode
+    except subprocess.TimeoutExpired:
+        return 124
+    except (OSError, ValueError):
+        return 127
+
+
+async def _verify_patch(cand: dict, patch: str, repo: Path, python: str | None, test_cmd: str | None) -> dict:
+    """Apply the patch to a copy and re-run the PoC there: closed means the canary is gone."""
+    check = {"closed": None, "tests": None}
+    with tempfile.TemporaryDirectory() as d:
+        if (dst := _patched(repo, patch, Path(d))) is None:
+            return check
+        out, _ = await poc._run(cand["poc"], dst, python, cand.get("lang", "python"))
+        # shortcut: "closed" only means the canary is gone; a patch that breaks the target also passes
+        # -> require the test command, or compare the patched output with the original
+        check["closed"] = f"CANARY={cand['canary']}" not in out
+        if test_cmd:
+            check["tests"] = _tests(test_cmd, dst)
+    return check
+
+
+def _sarif(entries: list[dict], path: Path) -> None:
+    """SARIF 2.1.0 for the run; entries carry severity, summary, file, line, rule and CVSS."""
+    results = [{
+        "ruleId": e["rule"],
+        "level": LEVEL.get(e["severity"], "note"),
+        "message": {"text": e["summary"]},
+        "locations": [{"physicalLocation": {
+            "artifactLocation": {"uri": e["file"]},
+            "region": {"startLine": e["line"]},
+        }}],
+        "properties": {"severity": e["severity"], "cvss": e.get("cvss", "")},
+    } for e in entries]
+    path.write_text(json.dumps({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{"tool": {"driver": {"name": "qwm", "informationUri": "https://github.com/NoNFake/qwm"}},
+                  "results": results}],
+    }, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def _markdown(cand: dict, r: dict, applies: bool | None, cvss: tuple[str, float] | None, check: dict | None) -> str:
     severity = r["severity"] if r["severity"] in SEVERITIES else "Unknown"
     status = {
         True: "applies cleanly (git apply --check)",
         False: "does not apply cleanly, review by hand",
         None: "not checked, git is not installed",
     }[applies]
+    score = f"- {cvss[0]} ({cvss[1]:.1f})" if cvss else "- CVSS: not scored"
     steps = "\n".join(f"{i}. {s}" for i, s in enumerate(cand["taint_path"], 1))
+    verify = ""
+    if check is not None:
+        closed = {True: "canary no longer printed (a broken build also passes this)",
+                  False: "canary still printed",
+                  None: "not run, the patch did not apply"}[check["closed"]]
+        tests = "not run" if check["tests"] is None else f"exit {check['tests']}"
+        verify = f"""
+## Patch verification
+
+- PoC on the patched copy: {closed}
+- Tests: {tests}
+"""
     return f"""# {cand['vuln_type']} in {cand['file']}:{cand['line']}
 
 - ID: {cand['id']}
 - Severity: {severity}
 - Rule: {cand['rule']}
+{score}
 - Proof: executed, canary `{cand['canary']}` printed (tries: {cand['attempts']})
 
 ## Summary
@@ -87,7 +200,7 @@ Output:
 ```
 
 Patch status: {status}.
-"""
+{verify}"""
 
 
 async def _assess(session, cand: dict, model: str, effort: str, stream_fn=stream, stats=None) -> dict:
@@ -105,13 +218,15 @@ async def _assess(session, cand: dict, model: str, effort: str, stream_fn=stream
     return _json(reply.text)
 
 
-async def run(cands: list[dict], repo: Path, model: str, effort: str, out_dir: Path, session=None, stream_fn=stream) -> list[Path]:
+async def run(cands: list[dict], repo: Path, model: str, effort: str, out_dir: Path,
+              verify: bool = False, test_cmd: str | None = None, python: str | None = None,
+              session=None, stream_fn=stream) -> list[Path]:
     own = session is None
     if own:
         session_cm = aiohttp.ClientSession(trust_env=True)
         session = await session_cm.__aenter__()
     out_dir.mkdir(parents=True, exist_ok=True)
-    written, failed, stats = [], 0, {"cost": 0.0}
+    written, entries, failed, stats = [], [], 0, {"cost": 0.0}
     try:
         for cand in cands:
             try:
@@ -121,13 +236,24 @@ async def run(cands: list[dict], repo: Path, model: str, effort: str, out_dir: P
                 print(f"error {cand['id']}: {e}")
                 continue
             applies = _applies(r["patch"], repo)
+            cvss = _cvss(r.get("cvss"))
+            check = None
+            if verify and applies and cand.get("poc") and cand.get("canary"):
+                try:
+                    check = await _verify_patch(cand, r["patch"], repo, python, test_cmd)
+                except Exception as e:  # a failed copy or PoC run must not end the report run
+                    print(f"verify error {cand['id']}: {e}")
             path = out_dir / f"{cand['id']}_{_slug(cand['vuln_type'])}.md"
-            path.write_text(_markdown(cand, r, applies), encoding="utf-8")
+            path.write_text(_markdown(cand, r, applies, cvss, check), encoding="utf-8")
             written.append(path)
-            print(f"report {path} · {r['severity']} · patch {'applies' if applies else 'not verified'}")
+            entries.append({"rule": cand["rule"], "severity": r["severity"], "summary": r["summary"],
+                            "file": cand["file"], "line": cand["line"], "cvss": cvss[0] if cvss else ""})
+            closed = "" if check is None else " · closed" if check["closed"] else " · still open"
+            print(f"report {path} · {r['severity']} · patch {'applies' if applies else 'not verified'}{closed}")
     finally:
         if own:
             await session_cm.__aexit__(None, None, None)
+    _sarif(entries, out_dir / "report.sarif")
     print(f"total {len(cands)} / written {len(written)} / errors {failed} · ${stats['cost']:.4f}")
     return written
 
@@ -147,27 +273,43 @@ def selftest() -> None:
             "poc": 'import app\nprint("CANARY=" + app.f(repr("qwm-1")))', "canary": "qwm-1", "attempts": 1,
             "output": "CANARY=qwm-1\n",
         }
+        fixed = "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n def f(x):\n-    return eval(x)\n+    raise ValueError(\"eval disabled\")\n"
+        still = "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,3 @@\n def f(x):\n+    # keep eval for the test\n     return eval(x)\n"
+        cvss = {"AV": "N", "AC": "L", "PR": "N", "UI": "N", "S": "U", "C": "H", "I": "H", "A": "H"}
         replies = [
-            json.dumps({"severity": "Critical", "summary": "Arbitrary code runs.", "patch": good}),
+            json.dumps({"severity": "Critical", "summary": "Arbitrary code runs.", "patch": still, "cvss": cvss}),
             json.dumps({"severity": "High", "summary": "Bad patch.", "patch": bad}),
+            json.dumps({"severity": "High", "summary": "Fixes it.", "patch": fixed}),
             "not json",
         ]
 
         async def fake_stream(session, messages, **kw):
             return Reply(replies.pop(0), [], {"opencode": {"allowance": 0.01}}, 0.0, 0.0)
 
-        cands = [cand, {**cand, "id": "ff00ff00"}, {**cand, "id": "dead0000"}]
-        written = asyncio.run(run(cands, repo, "fake-model", "", Path(d) / "reports", session=object(), stream_fn=fake_stream))
-        assert [p.name for p in written] == ["ab12cd34_Code_Injection_eval.md", "ff00ff00_Code_Injection_eval.md"], written
+        cands = [cand, {**cand, "id": "ff00ff00"}, {**cand, "id": "cc00cc00"}, {**cand, "id": "dead0000"}]
+        written = asyncio.run(run(cands, repo, "fake-model", "", Path(d) / "reports", verify=True,
+                                  session=object(), stream_fn=fake_stream))
+        assert [p.name for p in written] == [
+            "ab12cd34_Code_Injection_eval.md", "ff00ff00_Code_Injection_eval.md", "cc00cc00_Code_Injection_eval.md",
+        ], written
         one = written[0].read_text(encoding="utf-8")
         assert "Severity: Critical" in one and "Arbitrary code runs." in one, one
+        assert "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H (9.8)" in one, one
         assert "1. x comes from the caller" in one and "2. eval(x)" in one, one
-        assert 'print("CANARY=" + app.f' in one and "+    return ast.literal_eval(x)" in one, one
+        assert 'print("CANARY=" + app.f' in one and "+    # keep eval for the test" in one, one
         if shutil.which("git"):
             assert "applies cleanly" in one, one
             assert "does not apply cleanly" in written[1].read_text(encoding="utf-8")
+            # the first patch leaves the exploit working, the third closes it
+            assert "canary still printed" in one, one
+            assert "canary no longer printed" in written[2].read_text(encoding="utf-8")
             # a model often omits the final newline; git calls that a corrupt patch
             assert _applies(good.rstrip("\n"), repo) and _applies(good.replace("\n", "\r\n"), repo)
+        sarif = json.loads((Path(d) / "reports" / "report.sarif").read_text(encoding="utf-8"))
+        assert sarif["version"] == "2.1.0" and len(sarif["runs"][0]["results"]) == 3, sarif
+        res = sarif["runs"][0]["results"][0]
+        assert res["level"] == "error" and res["locations"][0]["physicalLocation"]["region"]["startLine"] == 2, res
+        assert res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "app.py", res
         assert _json('prose {"severity": "Low", "summary": "s", "patch": "p"} tail')["severity"] == "Low"
         try:
             _json('{"severity": "Low"}')
@@ -182,7 +324,8 @@ async def _amain(args) -> None:
     if not os.getenv("QWM_API_KEY", "").strip():
         raise SystemExit("qwm: QWM_API_KEY is not set; put it in ~/.config/qwm/.env or export it")
     cands = json.loads(Path(args.input).read_text(encoding="utf-8"))
-    await run(cands, Path(args.repo).resolve(), args.model, _effort(args.effort), Path(args.out))
+    await run(cands, Path(args.repo).resolve(), args.model, _effort(args.effort), Path(args.out),
+              verify=args.verify_patch, test_cmd=args.test_cmd, python=args.python)
 
 
 def _effort(v: str) -> str:
@@ -197,6 +340,10 @@ def main() -> None:
     ap.add_argument("--input", default=".qwm/verified.json")
     ap.add_argument("--out", default="reports")
     ap.add_argument("--repo", default=".", help="repository root the findings were found in")
+    ap.add_argument("--verify-patch", action="store_true",
+                    help="apply each patch to a copy of the repository and re-run its PoC there")
+    ap.add_argument("--test-cmd", default=None, help="test command to run in the patched copy, e.g. 'pytest -q'")
+    ap.add_argument("--python", default=None, help="interpreter with the target's dependencies for the patched-copy run")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
     if args.selftest:
