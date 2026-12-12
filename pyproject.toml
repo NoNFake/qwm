@@ -1,7 +1,7 @@
 [project]
 name = "qwm"
 version = "0.1.0"
-description = "qwm - code agent"
+description = "Terminal coding and security agent with a white-box scanner"
 readme = { file = "README", content-type = "text/plain" }
 authors = [
     { name = "yurii", email = "uraklimek@gmail.com" }

@@ -4,8 +4,14 @@ Expect rough edges and breaking changes. Not meant for production or wide public
 qwm - terminal cybersecurity and coding agent
 ==========================================
 
-Install (global `qwm` command)
--------------------------------
+A terminal chat agent for code work and authorized security testing. The model runs shell
+commands and reads or writes files in your working tree; every action asks for confirmation
+first. A scope string keeps shell commands on targets you are allowed to touch, and everything
+it runs is written to an audit log. On top of that it carries a four-stage white-box scanner:
+slicer, triage, PoC gate, reports.
+
+Install (global `qwm` command), Python 3.13+
+--------------------------------------------
   uv tool install git+https://github.com/NoNFake/qwm
   qwm
 
@@ -125,11 +131,16 @@ sub-agent. Both are saved in `~/.config/qwm/prefs.json` and reused; Shift+Tab
 opens the list when nothing is saved yet. In orchestrator mode `/model` is not
 used. The mode itself starts off on every start.
 
-Tool output
------------
-Each tool call prints one line with a short result: `● Bash  <command>` then
-`└ exit 0 · N lines`. A file write prints a unified diff before the
-confirmation, capped at 40 lines, and reports `+N -M lines`.
+Tools
+-----
+  bash <command>      run a shell command; QWM_BASH_TIMEOUT caps it; a host outside the scope is blocked
+  read_file <path>    read a file from the working tree
+  write_file <path>   overwrite a file; the unified diff is printed before the confirmation
+
+Each call asks `[y/N/a]`: y runs once, a turns auto-approve on for the session; `qwm -y` or
+`/auto` starts with it on. Each call prints one line with the result: `● Bash  <command>` then
+`└ exit 0 · N lines`. A file write reports `+N -M lines`. Write_file and bash execution are
+appended to .qwm/audit.jsonl.
 
 Prompts & state
 ---------------
