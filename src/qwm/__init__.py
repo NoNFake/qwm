@@ -1,5 +1,5 @@
 import os, sys, uuid, json, asyncio, argparse, contextlib, difflib, select, shutil, subprocess, termios, time, tty
-from importlib.metadata import metadata, version as pkg_version
+from importlib.metadata import PackageNotFoundError, metadata, version as pkg_version
 from pathlib import Path
 
 import aiohttp
@@ -321,7 +321,11 @@ USAGE = {
 def _repo_slug() -> str:
     if env := os.getenv("QWM_REPO", "").strip():
         return env.removeprefix("https://github.com/").strip("/")
-    for u in metadata("qwm").get_all("Project-URL") or []:
+    try:
+        urls = metadata("qwm").get_all("Project-URL") or []
+    except PackageNotFoundError:  # /update replaces the tool env under a running process
+        return ""
+    for u in urls:
         if "github.com/" in u:
             return u.split("github.com/", 1)[1].strip("/ ")
     return ""
@@ -581,7 +585,9 @@ def _save_prefs(data: dict, path: Path | None = None) -> None:
 def _qwm_ignored() -> bool:
     """False only in a git work tree that does not ignore .qwm/ (sessions and the audit log)."""
     try:
-        return subprocess.run(["git", "check-ignore", "-q", ".qwm/"]).returncode != 1  # 0 ignored, 1 not, 128 no repo
+        # 0 ignored, 1 not, 128 no repo; git prints "fatal: not a git repository" to stderr outside a work tree
+        rc = subprocess.run(["git", "check-ignore", "-q", ".qwm/"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        return rc != 1
     except OSError:  # git not installed
         return True
 
@@ -787,6 +793,9 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
             print("new chat" if text == "/new" else "cleared")
             return ""
         if text == "/update":
+            if stats.get("updated"):  # the tool env now holds other code; the running process is stale
+                print("already updated, restart qwm")
+                return ""
             slug = _repo_slug()
             cmd = (
                 ["uv", "tool", "install", "--force", f"git+https://github.com/{slug}"]
@@ -794,6 +803,8 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 else ["uv", "tool", "upgrade", "qwm"]
             )
             rc = subprocess.call(cmd)
+            if rc == 0:
+                stats["updated"] = True
             print("updated, restart qwm" if rc == 0 else f"update failed (exit {rc})")
             return ""
         if text == "/session":
@@ -1331,6 +1342,15 @@ def selftest() -> None:
             assert not _qwm_ignored()
             (Path(d) / ".gitignore").write_text(".qwm/\n", encoding="utf-8")
             assert _qwm_ignored()
+    # /update replaces the tool env under the running process; a vanished distribution must not crash
+    real_metadata, keep_repo = globals()["metadata"], os.environ.pop("QWM_REPO", None)
+    globals()["metadata"] = lambda name: (_ for _ in ()).throw(PackageNotFoundError(name))
+    try:
+        assert _repo_slug() == ""
+    finally:
+        globals()["metadata"] = real_metadata
+        if keep_repo is not None:
+            os.environ["QWM_REPO"] = keep_repo
     # a typo in a numeric setting falls back to the default, 0 turns a timeout off
     from .chat import _num_env
     keep_t = os.environ.get("QWM_BASH_TIMEOUT")
