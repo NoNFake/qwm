@@ -46,8 +46,24 @@ def _load_env_file(path: Path, trusted: bool) -> None:
 
 def _home_config() -> Path:
     if p := os.getenv("QWM_CONFIG", "").strip():
-        return Path(p).expanduser()
-    return Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "qwm" / ".env"
+        path = Path(p).expanduser()
+    else:
+        path = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "qwm" / ".env"
+    # first run: create the config dir so .env and prefs.json have somewhere to live
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _save_env(values: dict[str, str]) -> Path:
+    """Set keys in the home .env, keep the other lines, and leave the file owner-only."""
+    p = _home_config()
+    lines = p.read_text(encoding="utf-8").splitlines() if p.is_file() else []
+    keep = [l for l in lines if l.split("=", 1)[0].removeprefix("export ").strip() not in values]
+    p.write_text("\n".join([*keep, *(f"{k}={v}" for k, v in values.items())]).strip("\n") + "\n", encoding="utf-8")
+    with contextlib.suppress(OSError):
+        p.chmod(0o600)
+    return p
 
 
 _load_env_file(_home_config(), trusted=True)
@@ -56,6 +72,7 @@ _load_env_file(
     trusted=os.getenv(_TRUST_FLAG, "").strip().lower() in ("1", "true", "yes", "on"),
 )
 
+from . import chat as _chat
 from .chat import BASE, EFFORT, MODEL, _num_env, list_models, stream
 from .tools import DELEGATE, SCHEMAS, run
 
@@ -289,6 +306,7 @@ async def turn(
 SESSIONS_DIR = Path.cwd() / ".qwm" / "sessions"
 COMMANDS = {
     "/model": "pick a model or switch to <n|name>",
+    "/provider": "set a custom base URL and API key",
     "/effort": "pick or set reasoning effort",
     "/scope": "show or set authorized scope (<text>)",
     "/orch": "pick the orchestrator and sub-agent models",
@@ -304,6 +322,7 @@ COMMANDS = {
 
 USAGE = {
     "/model": "/model [n|name]      switch model; bare /model opens the picker",
+    "/provider": "/provider [url] [key]  set a custom provider; bare /provider asks for url and key",
     "/effort": "/effort [level]     pick or set low | medium | high | xhigh | max | off",
     "/scope": "/scope <text>        set authorized scope; /scope - clears it",
     "/orch": "/orch                pick the main model, then the sub-agent; /orch off disables",
@@ -872,6 +891,31 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
             base[:] = [{"role": "system", "content": _system(scope)}] if SYSTEM else []
             messages = list(base) + [m for m in messages if m.get("role") != "system"]
             print(f"scope: {scope or 'cleared'}")
+            return ""
+        if text == "/provider" or text.startswith("/provider "):
+            args = text.split()[1:]
+            if not args and not sys.stdin.isatty():
+                key_set = "set" if os.getenv("QWM_API_KEY", "").strip() else "missing"
+                print(f"provider: {_chat.BASE} · key {key_set} · set with /provider <url> <key>")
+                return ""
+            url = args[0] if args else ""
+            key = args[1] if len(args) > 1 else ""
+            if ps is not None:
+                if not url:
+                    url = (await ps.prompt_async(f"base URL [{_chat.BASE}]: ")).strip()
+                if not key:
+                    key = (await ps.prompt_async("API key [keep]: ", is_password=True)).strip()
+            url = url or _chat.BASE
+            key = key or os.getenv("QWM_API_KEY", "").strip()
+            if not url.startswith(("http://", "https://")):
+                print(f"provider: invalid URL {url!r}; use http(s)://host/v1")
+            elif not key:
+                print("provider: no API key; use /provider <url> <key>")
+            else:
+                os.environ["QWM_BASE_URL"], os.environ["QWM_API_KEY"] = url, key
+                _chat.BASE = url  # stream() reads the module global
+                models_cache.clear()
+                print(f"provider: {url} · saved to {_save_env({'QWM_BASE_URL': url, 'QWM_API_KEY': key})}")
             return ""
         if text == "/orch":
             await pick_orch()
@@ -1459,7 +1503,9 @@ def selftest() -> None:
     # every slash command answers and none reaches the model; run from a pipe, so no picker opens
     lines = iter([
         "/", "/help", "/help model", "/help nope", "/auto", "/auto", "/clear", "/new",
-        "/scope", "/scope https://t.example", "/scope -", "/effort", "/effort high", "/effort bogus", "/effort off",
+        "/scope", "/scope https://t.example", "/scope -", "/provider", "/provider ftp://bad key",
+        "/provider https://x.example/v1 test-key", "/provider",
+        "/effort", "/effort high", "/effort bogus", "/effort off",
         "/session", "/session 1", "/model", "/model 1", "/model 9", "/model other", "/model 2",
         "/orch", "/orch off", "/orch x", "/update", "/nope", "/q",
     ])
@@ -1480,6 +1526,8 @@ def selftest() -> None:
     with tempfile.TemporaryDirectory() as d:
         old = (builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag, qwm.list_models,
                qwm._list_sessions, qwm.subprocess.call, os.environ.get("QWM_CONFIG"))
+        old_base = _chat.BASE
+        old_env = {k: os.environ.get(k) for k in ("QWM_BASE_URL", "QWM_API_KEY")}
         builtins.input = lambda *_: next(lines)
         qwm.stream, qwm._save_session, qwm._latest_tag = no_turn, lambda *a, **k: None, no_tag
         qwm.list_models, qwm._list_sessions, qwm.subprocess.call = fake_models, lambda: [], lambda cmd: 0
@@ -1487,19 +1535,43 @@ def selftest() -> None:
         try:
             with _piped_stdin(), contextlib.redirect_stdout(buf):
                 asyncio.run(loop("m"))
+            cfg_text = (Path(d) / "cfg").read_text(encoding="utf-8")
         finally:
             builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old[:4]
             qwm.list_models, qwm._list_sessions, qwm.subprocess.call = old[4:7]
             os.environ.pop("QWM_CONFIG", None) if old[7] is None else os.environ.__setitem__("QWM_CONFIG", old[7])
+            _chat.BASE = old_base
+            for k, v in old_env.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
     out = buf.getvalue()
+    assert "QWM_BASE_URL=https://x.example/v1" in cfg_text and "QWM_API_KEY=test-key" in cfg_text, cfg_text
     for needle in (
         "/model [n|name]", "unknown command: /nope\n", "auto: on", "auto: off", "cleared", "new chat",
         "set with /scope <text>, clear with /scope -", "scope: cleared", "effort: high", "effort: invalid 'bogus'", "no saved sessions",
         "session not found: 1", "[  1] m1", "model: no [9]", "model: other", "orchestrator: off",
         "updated, restart qwm", "unknown command: /nope",
+        "set with /provider <url> <key>", "provider: invalid URL 'ftp://bad'",
+        "provider: https://x.example/v1 · saved to", "provider: https://x.example/v1 · key set",
     ):
         assert needle in out, (needle, out)
     assert not turns, turns
+
+    # first use creates the config dir; saving a key keeps the other lines and is owner-only
+    with tempfile.TemporaryDirectory() as d:
+        old_cfg = os.environ.get("QWM_CONFIG")
+        os.environ["QWM_CONFIG"] = str(Path(d) / "sub" / "cfg")
+        try:
+            p = Path(d) / "sub" / "cfg"
+            assert not p.parent.exists()
+            _home_config()
+            assert p.parent.is_dir()
+            p.write_text("export QWM_MODEL=m\nQWM_API_KEY=old\n# rest\n", encoding="utf-8")
+            _save_env({"QWM_API_KEY": "new"})
+            text = p.read_text(encoding="utf-8")
+            assert "QWM_API_KEY=new" in text and "old" not in text and "QWM_MODEL=m" in text and "# rest" in text, text
+            assert (p.stat().st_mode & 0o777) == 0o600, oct(p.stat().st_mode)
+        finally:
+            os.environ.pop("QWM_CONFIG", None) if old_cfg is None else os.environ.__setitem__("QWM_CONFIG", old_cfg)
 
     # orchestrator mode: the main model gets a delegate tool that runs a turn on the sub-agent model
     seen_models, seen_tools = [], []
@@ -1541,7 +1613,9 @@ def main() -> None:
         selftest()
         return
     if not os.getenv("QWM_API_KEY", "").strip():
-        raise SystemExit("qwm: QWM_API_KEY is not set; put it in ~/.config/qwm/.env or export it")
+        if args.eval is not None or not sys.stdin.isatty():
+            raise SystemExit("qwm: QWM_API_KEY is not set; put it in ~/.config/qwm/.env or export it")
+        print("qwm: no API key yet; set one with /provider <url> <key>")
     saved = _effort(str(_load_prefs().get("effort") or ""))
     env_effort = os.getenv("QWM_EFFORT", "").strip()
     raw = args.effort if args.effort is not None else (env_effort or saved)

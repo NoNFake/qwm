@@ -83,7 +83,7 @@ Config files
 ------------
 Precedence per key: environment > home config > workdir `.env`.
 
-  $QWM_CONFIG or ~/.config/qwm/.env   trusted; may set any key
+  $QWM_CONFIG or ~/.config/qwm/.env   trusted; may set any key; the directory is created on first run
   ./.env                              workdir file; agent keys only
 
 A `./.env` that came from a cloned repo cannot change QWM_BASE_URL,
@@ -94,7 +94,7 @@ yours (e.g. a local Ollama or proxy setup).
 
 Config (.env or environment)
 ----------------------------
-  QWM_API_KEY         API key (required)
+  QWM_API_KEY         API key (required for model calls; /provider saves it)
   QWM_BASE_URL        OpenAI-compatible endpoint (default: https://opencode.ai/inference/go/openai/v1)
   QWM_MODEL           default model (default: deepseek-v4.1-flash)
   QWM_EFFORT          reasoning effort (low|medium|high|xhigh|max|none|off)
@@ -122,6 +122,7 @@ Chat commands
   /                   show command list
   /help [command]     show all commands or detailed usage for one
   /model [n|name]     pick or switch model; bare /model opens the list
+  /provider [url] [key]  set a custom provider; bare /provider asks for url and key
   /effort [level]     pick or set effort; bare /effort opens the list
   /scope [text]       show or set scope; /scope - clears it
   /orch               pick the main model, then the sub-agent; /orch off disables
@@ -137,6 +138,12 @@ you type. Tab completes command names and arguments: /effort levels, /session
 numbers and ids, /help command names. Bare /model, /effort and /session open
 the list picker: Up/Down or j/k move, PgUp/PgDn page, Enter selects, Esc
 cancels.
+
+/provider writes QWM_BASE_URL and QWM_API_KEY to the home config file
+(~/.config/qwm/.env, owner-only) and switches the running session at once;
+/model then lists the models of the new endpoint. Without a key qwm still
+starts in a terminal and asks for one there; scripts and --eval still need
+the key in the environment or in the config file.
 
 Orchestrator mode
 -----------------
