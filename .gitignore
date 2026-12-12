@@ -13,3 +13,4 @@ about
 .env
 .qwm/
 *handoff*.md
+*.md
