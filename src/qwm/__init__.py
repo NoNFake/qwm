@@ -73,7 +73,7 @@ _load_env_file(
 )
 
 from . import chat as _chat
-from .chat import EFFORT, MODEL, _effort, _num_env, list_models, stream
+from .chat import EFFORT, MODEL, _conc, _effort, _num_env, _print, list_models, stream
 from .tools import DELEGATE, SCHEMAS, run
 
 DEFAULT = "You are qwm, a terse terminal security and coding agent. No emoji, no em dashes."
@@ -217,33 +217,55 @@ def _dsml(text: str) -> tuple[str, list[dict]]:
     return clean.strip(), calls
 
 
-class _Tagged:
-    """stdout wrapper that puts a tag at the start of every line, for sub-agent output."""
+_QUIET = False  # a confirmation owns the terminal: other tasks keep their output buffered
+
+
+def _status(text: str) -> None:
+    """A parent-level progress line; dropped while a confirmation prompt is open."""
+    if not _QUIET:
+        print(text)
+
+
+class _Prefixed:
+    """Line output for one parallel task: every complete line carries a tag and is written at once.
+
+    Partial writes (streamed bash output) wait in a buffer until the newline, so two tasks can
+    never interleave inside one line. While a confirmation prompt is open all tasks stay buffered.
+    """
 
     def __init__(self, tag: str):
-        self.tag, self.at_start = tag, True
+        self.tag, self.buf = tag, ""
 
-    def write(self, s: str) -> int:
-        out = []
-        for ch in s:
-            if self.at_start:
-                out.append(self.tag)
-                self.at_start = False
-            out.append(ch)
-            if ch in "\r\n":
-                self.at_start = True
-        sys.__stdout__.write("".join(out))
-        return len(s)
+    def __call__(self, text, dim: bool = False, end: str = "\n", **_) -> None:
+        self.write(("\033[2m" + text + "\033[0m" if dim else text) + end)
+
+    def write(self, text: str) -> None:
+        self.buf += text
+        if not _QUIET:
+            self._lines()
+
+    def _lines(self) -> None:
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            sys.stdout.write(f"\033[2m{self.tag}\033[0m{line}\n")
+        sys.stdout.flush()
+
+    def release(self) -> None:
+        self._lines()
 
     def flush(self) -> None:
-        sys.__stdout__.flush()
+        if _QUIET:  # end the line in the buffer now, so it does not merge with the next one
+            if self.buf and not self.buf.endswith("\n"):
+                self.buf += "\n"
+            return
+        self._lines()
+        if self.buf:  # a task ends mid-line: give the remainder its own tagged line
+            sys.stdout.write(f"\033[2m{self.tag}\033[0m{self.buf}\n")
+            self.buf = ""
+            sys.stdout.flush()
 
-    def fileno(self) -> int:
-        # input() asks for this to decide whether it is interactive
-        return 1
 
-
-async def _delegate(session, task, sid, model, stats, confirm_fn, messages) -> str:
+async def _delegate(session, task, sid, model, stats, confirm_fn, messages, out=None) -> str:
     """Run the task on the sub-agent model in its own context; return its final answer."""
     system = messages[0]["content"] if messages and messages[0].get("role") == "system" else SYSTEM
     msgs = [
@@ -254,13 +276,62 @@ async def _delegate(session, task, sid, model, stats, confirm_fn, messages) -> s
         {"role": "user", "content": task},
     ]
     sub = {"cost": 0.0, "ctx": 0, "effort": stats.get("effort")}
-    with contextlib.redirect_stdout(_Tagged("\033[2m  │ \033[0m")):
-        await turn(session, msgs, sid, model, sub, confirm_fn)
+    say = out or _Prefixed("  │ ")
+    await turn(session, msgs, sid, model, sub, confirm_fn, say)
+    say.flush()
     stats["cost"] += sub["cost"]
     return next(
         (m["content"] for m in reversed(msgs) if m["role"] == "assistant" and m.get("content")),
         "sub-agent returned no answer",
     )
+
+
+async def _delegate_many(session, tasks, sid, model, stats, confirm_fn, messages) -> str:
+    """Run independent tasks on sub-agents at once; each task's output is tagged and line-atomic."""
+    if len(tasks) == 1:
+        return await _delegate(session, tasks[0], sid, model, stats, confirm_fn, messages)
+    total, limit = len(tasks), min(_conc(), len(tasks))
+    running = 0
+    answers: list[str] = [""] * total
+    writers: list[_Prefixed] = []
+    sem = asyncio.Semaphore(limit)
+    lock = asyncio.Lock()
+    _status(f"\n\033[2m● Delegate  {total} tasks · parallel {limit}\033[0m")
+
+    async def one(i: int, task: str) -> None:
+        nonlocal running
+        async with sem:
+            running += 1
+            out = _Prefixed(f"  │{i} ")
+            writers.append(out)
+            out(f"\033[2mstart · {running} running\033[0m")
+
+            async def confirm_one(question: str) -> bool:  # one question at a time, under its own tag
+                global _QUIET
+                async with lock:
+                    out.flush()
+                    _QUIET = True
+                    try:
+                        return await confirm_fn(f"│{i} {question}")
+                    finally:
+                        _QUIET = False
+                        for writer in writers:
+                            writer.release()
+
+            try:
+                answers[i - 1] = await _delegate(session, task, sid, model, stats, confirm_one, messages, out)
+            except Exception as e:  # one failed sub-agent must not cancel the others
+                answers[i - 1] = f"error: {e}"
+                out(f"error: {e}")
+            finally:
+                out.flush()
+                running -= 1
+                out(f"\033[2mdone · {running} running\033[0m")
+
+    async with asyncio.TaskGroup() as tg:
+        for i, task in enumerate(tasks, 1):
+            tg.create_task(one(i, task))
+    return "\n\n".join(f"[{i}] {answer}" for i, answer in enumerate(answers, 1))
 
 
 async def turn(
@@ -270,15 +341,32 @@ async def turn(
     model,
     stats: dict,
     confirm_fn=confirm,
+    out=None,
 ) -> None:
+    # a sub-agent writes through out (tagged, line-atomic); the main turn writes to the terminal
+    say = print if out is None else out
+
+    if out is None:
+        emit = _print  # stream() draws its spinner only for this exact callable
+    else:
+        def emit(text: str, dim: bool = False) -> None:
+            out.write(f"\033[2m{text}\033[0m" if dim else text)
+
+    def fresh() -> None:
+        """A streamed chunk can leave a partial line; the next line must not continue it."""
+        if out is not None:
+            out.flush()
+
     # one extra tools-free round so the cap still ends with an answer, not a dangling tool result;
     # QWM_MAX_ROUNDS=0 turns the cap off
     rnd = 0
     while True:
         final = MAX_ROUNDS > 0 and rnd == MAX_ROUNDS
         rnd += 1
+        gap = "" if out is not None else "\n"
         if final:
-            print(f"\n[stop: {MAX_ROUNDS} tool rounds, asking for summary]")
+            fresh()
+            say(f"{gap}[stop: {MAX_ROUNDS} tool rounds, asking for summary]")
         # in orchestrator mode the main model may read; every command and write goes through the sub-agent
         tools = None if final else (
             [*[t for t in SCHEMAS if t["function"]["name"] == "read_file"], DELEGATE] if stats.get("sub") else SCHEMAS
@@ -287,17 +375,19 @@ async def turn(
         # do not stream it (the markup must not reach the screen) and drop it after the parse
         reply = await stream(
             session, messages, tools=tools, sid=sid, model=model, effort=stats.get("effort"),
-            **({"emit": lambda *_, **__: None} if final else {}),
+            emit=(lambda *_, **__: None) if final else emit,
         )
         stats["cost"] += (reply.usage or {}).get("opencode", {}).get("allowance", 0)
         clean, leaked = _dsml(reply.text)
         if final and clean:
-            print(clean)
-        print(f"\n\033[2m{reply.line(stats['cost'], stats.get('ctx', 0))}\033[0m")
+            fresh()
+            say(clean)
+        fresh()
+        say(f"{gap}\033[2m{reply.line(stats['cost'], stats.get('ctx', 0))}\033[0m")
         if final:
             # no tools were offered on this round, so a call written anyway is not run
             if leaked:
-                print("\033[2m[tool call not run: round limit reached; set QWM_MAX_ROUNDS=0 to disable it, or continue]\033[0m")
+                say("\033[2m[tool call not run: round limit reached; set QWM_MAX_ROUNDS=0 to disable it, or continue]\033[0m")
             messages.append({"role": "assistant", "content": clean})
             return
         calls = reply.calls or leaked
@@ -321,27 +411,38 @@ async def turn(
                 if not isinstance(args, dict):
                     result = "error: tool arguments must be a JSON object"
                 else:
+                    first_task = args["tasks"][0] if isinstance(args.get("tasks"), list) and args["tasks"] else ""
                     raw = str(
                         args.get("cmd") or args.get("command") or args.get("pattern")
-                        or args.get("path") or args.get("task") or ""
+                        or args.get("path") or args.get("task") or first_task or ""
                     ).strip()
                     target = raw.splitlines()[0] if raw else ""
-                    print(f"\033[2m● {LABELS.get(name, name)}  {target}\033[0m", flush=True)
+                    multi = name == "delegate" and isinstance(args.get("tasks"), list) and len(args["tasks"]) > 1
+                    if not multi:  # the parallel delegate prints its own header with the task count
+                        fresh()
+                        say(f"\033[2m● {LABELS.get(name, name)}  {target}\033[0m", flush=True)
                     if name == "delegate" and stats.get("sub"):
-                        task = str(args.get("task") or "").strip()
-                        result = (
-                            await _delegate(session, task, sid, stats["sub"], stats, confirm_fn, messages)
-                            if task
-                            else "error: missing 'task'"
+                        raw_tasks = args.get("tasks")
+                        tasks = (
+                            [str(t).strip() for t in raw_tasks if str(t).strip()]
+                            if isinstance(raw_tasks, list) else []
                         )
+                        if not tasks:
+                            task = str(args.get("task") or "").strip()
+                            tasks = [task] if task else []
+                        if not tasks:
+                            result = "error: missing 'task' or 'tasks'"
+                        elif len(tasks) > 5:
+                            result = "error: at most 5 tasks in one delegate call"
+                        else:
+                            result = await _delegate_many(session, tasks, sid, stats["sub"], stats, confirm_fn, messages)
                     else:
-                        result = await run(name, args, confirm_fn)
-            print(f"\033[2m  └ {_summary(name, result)}\033[0m")
+                        result = await run(name, args, confirm_fn, say)
+            fresh()
+            say(f"\033[2m  └ {_summary(name, result)}\033[0m")
             messages.append(
                 {"role": "tool", "tool_call_id": call["id"], "content": result}
             )
-
-
 
 
 SESSIONS_DIR = Path.cwd() / ".qwm" / "sessions"
@@ -1751,6 +1852,75 @@ def selftest() -> None:
     assert all(t["function"]["name"] != "delegate" for t in seen_tools[1])
     assert msgs[-2] == {"role": "tool", "tool_call_id": "c1", "content": "sub answer"}, msgs[-2]
     assert msgs[-1]["content"] == "main answer"
+
+    # parallel delegate: tasks run at once, every output line carries exactly one task tag, and
+    # another task's output never lands inside a confirmation prompt
+    live = peak = 0
+
+    async def par_stream(session, messages, **kw):
+        nonlocal live, peak
+        if "You are a sub-agent" not in messages[0]["content"]:
+            if len(messages) == 2:
+                return Reply("", [{"id": "d1", "type": "function", "function": {
+                    "name": "delegate", "arguments": json.dumps({"tasks": ["one", "two"]})}}], None, 0.0, 0.0)
+            return Reply("main answer", [], None, 0.0, 0.0)
+        task = messages[1]["content"]
+        if any(m.get("role") == "tool" for m in messages):
+            return Reply(f"{task} is done", [], None, 0.0, 0.0)
+        live += 1
+        peak = max(peak, live)
+        await asyncio.sleep(0.01 if task == "one" else 0.1)
+        live -= 1
+        if task == "one":
+            return Reply("", [{"id": "b1", "type": "function", "function": {
+                "name": "bash", "arguments": '{"cmd": "echo hi"}'}}], None, 0.0, 0.0)
+        if kw.get("emit"):
+            kw["emit"]("two is done")  # a real stream writes the text before it returns
+        return Reply("two is done", [], None, 0.0, 0.0)
+
+    leaked: list[bool] = []
+
+    async def slow_confirm(question):
+        await asyncio.sleep(0.2)  # task two finishes inside this window
+        leaked.append("two is done" in buf.getvalue())
+        return True
+
+    old_stream = qwm.stream
+    qwm.stream = par_stream
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            asyncio.run(qwm.turn(None, msgs, "s", "main", {"cost": 0.0, "sub": "cheap"}, slow_confirm))
+    finally:
+        qwm.stream = old_stream
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", buf.getvalue())
+    assert peak == 2, peak
+    assert "● Delegate  2 tasks · parallel 2" in plain, plain
+    assert "│1 start · 1 running" in plain and "│2 start · 2 running" in plain, plain
+    assert "│1 done · 0 running" in plain and "│2 done · 1 running" in plain, plain
+    assert leaked == [False], leaked  # the other task stayed buffered while the prompt was open
+    lines = plain.splitlines()
+    for line in lines:
+        assert sum(t in line for t in ("│1 ", "│2 ")) <= 1, repr(line)
+    assert "  │2 two is done" in lines, lines  # a streamed answer keeps its own line
+    result = msgs[-2]["content"]
+    assert "[1] one is done" in result and "[2] two is done" in result, result
+
+    # a prefixed writer never emits half a line: two tasks interleaving partial writes stay separate
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        a, b = _Prefixed("│1 "), _Prefixed("│2 ")
+        a("hello")
+        b("world")
+        a("part", end="")
+        b("ial", end="")
+        a("ial\nnext")
+        b.flush()
+        a.flush()
+    lines = re.sub(r"\x1b\[[0-9;]*m", "", buf.getvalue()).splitlines()
+    assert lines == ["│1 hello", "│2 world", "│1 partial", "│1 next", "│2 ial"], lines
+    assert all(line.startswith(("│1 ", "│2 ")) for line in lines), lines
 
     # a DSML call on the summary round is not run, and its markup never reaches the screen
     old_rounds, old_stream = qwm.MAX_ROUNDS, qwm.stream

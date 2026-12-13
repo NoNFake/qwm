@@ -71,11 +71,16 @@ DELEGATE = {
     "type": "function",
     "function": {
         "name": "delegate",
-        "description": "Hand a self-contained task to the sub-agent, which runs the other tools and returns the result. You plan, read files with read_file and delegate; you do not run commands or write files yourself",
+        "description": "Hand one or more independent tasks to the sub-agent, which runs the other tools and returns the results. Tasks listed in 'tasks' run in parallel. You plan, read files with read_file and delegate; you do not run commands or write files yourself",
         "parameters": {
             "type": "object",
-            "properties": {"task": {"type": "string"}},
-            "required": ["task"],
+            "properties": {
+                "task": {"type": "string", "description": "one task, for the simple case"},
+                "tasks": {
+                    "type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 5,
+                    "description": "independent tasks to run in parallel; use 'task' for a single one",
+                },
+            },
         },
     },
 }
@@ -251,23 +256,24 @@ def _read_text(path: Path, offset: int, limit: int | None) -> tuple[str, bool]:
 MAX_DIFF = 40
 
 
-def _show_diff(old: str, new: str) -> tuple[int, int]:
+def _show_diff(old: str, new: str, out=print) -> tuple[int, int]:
     """Print a capped unified diff; return the added and removed line counts."""
     diff = list(difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=2))
     added = sum(1 for row in diff if row.startswith("+") and not row.startswith("+++"))
     removed = sum(1 for row in diff if row.startswith("-") and not row.startswith("---"))
     for row in diff[:MAX_DIFF]:
         color = "\033[32m" if row.startswith("+") else "\033[31m" if row.startswith("-") else "\033[2m"
-        print(f"{color}{row}\033[0m")
+        out(f"{color}{row}\033[0m")
     if len(diff) > MAX_DIFF:
-        print(f"\033[2m  ... {len(diff) - MAX_DIFF} more diff lines\033[0m")
+        out(f"\033[2m  ... {len(diff) - MAX_DIFF} more diff lines\033[0m")
     return added, removed
 
 
 async def run(
     name: str,
     args: dict,
-    confirm
+    confirm,
+    out=print,
 ) -> str:
     if not isinstance(args, dict):
         return "error: tool arguments must be a JSON object"
@@ -329,7 +335,7 @@ async def run(
             if count > 1:
                 return f"error: 'old' occurs {count} times; add context to make it unique"
             changed = text.replace(old, new, 1)
-            added, removed = _show_diff(text, changed)
+            added, removed = _show_diff(text, changed, out)
             try:
                 shown = path.relative_to(Path.cwd().resolve())
             except ValueError:
@@ -359,7 +365,7 @@ async def run(
                 with contextlib.suppress(OSError):
                     old = path.read_text(encoding="utf-8", errors="replace")
                     if old != args["content"]:
-                        added, removed = _show_diff(old, args["content"])
+                        added, removed = _show_diff(old, args["content"], out)
                         res += f" (+{added} -{removed} lines)"
             else:
                 res += " (new file)"
@@ -429,11 +435,11 @@ async def run(
                             tail_len -= excess
                     if not print_stopped:
                         piece = s[: MAX_PRINT - printed]
-                        print(f"\033[2m{piece}\033[0m", end="", flush=True)
+                        out(f"\033[2m{piece}\033[0m", end="", flush=True)
                         printed += len(piece)
                         if printed >= MAX_PRINT:
                             print_stopped = True
-                            print(f"\n\033[2m[... output truncated at {MAX_PRINT} chars ...]\033[0m", flush=True)
+                            out(f"\n\033[2m[... output truncated at {MAX_PRINT} chars ...]\033[0m", flush=True)
 
             timed_out = False
             try:
