@@ -73,7 +73,7 @@ _load_env_file(
 )
 
 from . import chat as _chat
-from .chat import EFFORT, MODEL, _conc, _effort, _num_env, _print, list_models, stream
+from .chat import EFFORT, MODEL, _conc, _effort, _num_env, _pct, _print, _tok, list_models, stream
 from .tools import DELEGATE, SCHEMAS, run
 
 DEFAULT = "You are qwm, a terse terminal security and coding agent. No emoji, no em dashes."
@@ -226,28 +226,10 @@ def _status(text: str) -> None:
         print(text)
 
 
-def _tok(n) -> str:
-    """Compact token count: 999, 1.2k, 43.2k, 327k, 1.0M, 42.99M."""
-    n = max(0, int(n or 0))
-    if n < 1000:
-        return str(n)
-    if n < 1_000_000:
-        return f"{n / 1000:.1f}k".replace(".0k", "k")
-    v = f"{n / 1_000_000:.2f}".rstrip("0").rstrip(".")
-    return (v if "." in v else v + ".0") + "M"
-
-
 def _bar(pct: float, cells: int = 10) -> str:
     """A filled/empty context bar; one cell is lit as soon as anything is used."""
     filled = 0 if pct <= 0 else min(cells, max(1, round(pct * cells / 100)))
     return "▓" * filled + "░" * (cells - filled)
-
-
-def _pct(used: int, lim: int) -> str:
-    if not lim:
-        return "—"
-    p = used * 100 / lim
-    return "<1" if 0 < p < 1 else f"{p:.0f}"
 
 
 def _add_usage(stats: dict, usage: dict | None) -> None:
@@ -1475,7 +1457,7 @@ def selftest() -> None:
     assert _norm_usage({"prompt_tokens": 5}) == {"prompt_tokens": 5} and _norm_usage(None) is None
     line = _Reply("", [], {"prompt_tokens": 100, "completion_tokens": 10, "opencode": {"allowance": 0.01}},
                   2.0, 0.5, "m", "high").line(0.5, 1000)
-    assert "m (high)" in line and "ctx 100/1000" in line and "sum $0.5000" in line, line
+    assert "m (high)" in line and "ctx 100/1k (10%)" in line and "sum $0.5000" in line, line
     # context/token helpers: compact numbers, the fill bar, session totals and the /usage panel
     import tempfile
     assert [_tok(n) for n in (0, 999, 1241, 43_210, 327_018, 1_000_000, 42_991_794)] == [

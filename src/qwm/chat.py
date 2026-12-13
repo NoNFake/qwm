@@ -29,6 +29,24 @@ def _effort(value: str) -> str:
 EFFORT = _effort(os.getenv("QWM_EFFORT", ""))
 
 
+def _tok(n) -> str:
+    """Compact token count: 999, 1.2k, 43.2k, 327k, 1.0M, 42.99M."""
+    n = max(0, int(n or 0))
+    if n < 1000:
+        return str(n)
+    if n < 1_000_000:
+        return f"{n / 1000:.1f}k".replace(".0k", "k")
+    v = f"{n / 1_000_000:.2f}".rstrip("0").rstrip(".")
+    return (v if "." in v else v + ".0") + "M"
+
+
+def _pct(used: int, lim: int) -> str:
+    if not lim:
+        return "—"
+    p = used * 100 / lim
+    return "<1" if 0 < p < 1 else f"{p:.0f}"
+
+
 @dataclass
 class Reply:
     text: str
@@ -52,7 +70,7 @@ class Reply:
         think = u.get("completion_tokens_details", {}).get("reasoning_tokens", 0)
         cache = u.get("prompt_tokens_details", {}).get("cached_tokens", 0)
         lim = ctx_limit or int(os.getenv("QWM_CONTEXT_LIMIT", "0"))
-        ctx = f"ctx {inp}/{lim} ({inp * 100 // lim}%)" if lim > 0 else f"ctx {inp}"
+        ctx = f"ctx {_tok(inp)}/{_tok(lim)} ({_pct(inp, lim)}%)" if lim > 0 else f"ctx {_tok(inp)}"
         cost = o.get("allowance", 0)
         sum_s = f" (sum ${session_cost:.4f})" if session_cost > 0 else ""
         tag = f"{self.model} ({self.effort})" if self.effort else self.model
