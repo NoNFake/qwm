@@ -10,6 +10,16 @@ BASE   = os.getenv("QWM_BASE_URL", DEFAULT_BASE)
 MODEL  = os.getenv("QWM_MODEL", "deepseek-v4.1-flash")
 
 
+def _cache_dir() -> Path:
+    """Metadata cache (models.dev, ratings, update check) is not project state: keep it out of .qwm."""
+    base = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache") / "qwm"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return base
+
+
 def _effort(value: str) -> str:
     """Normalise an effort word; "" means provider default."""
     v = (value or "").strip().lower()
@@ -378,7 +388,7 @@ async def stream(
 
 
 async def _cached_json(session, url: str, cache_name: str, headers: dict | None = None, ttl: int = 86400):
-    cp = Path.cwd() / ".qwm" / cache_name
+    cp = _cache_dir() / cache_name
     if cp.is_file() and time.time() - cp.stat().st_mtime < ttl:
         try:
             return json.loads(cp.read_text(encoding="utf-8"))

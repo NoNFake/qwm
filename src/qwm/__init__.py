@@ -402,7 +402,7 @@ async def _latest_tag(session) -> str:
     slug = _repo_slug()
     if not slug or slug.startswith("OWNER/"):
         return ""
-    cp = Path.cwd() / ".qwm" / "cache_update.json"
+    cp = _chat._cache_dir() / "cache_update.json"
     try:
         if cp.is_file() and time.time() - cp.stat().st_mtime < 3600:
             cached = json.loads(cp.read_text(encoding="utf-8"))
@@ -1185,6 +1185,13 @@ def selftest() -> None:
     assert "".join(text) == "hi"
     assert "".join(think) == "think"
     assert json.loads(calls[0]["function"]["arguments"]) == {"cmd": "ls"}
+    # usage from the Responses API is normalised for the footer, and the footer stays readable
+    from .chat import Reply as _Reply, _norm_usage
+    assert _norm_usage({"input_tokens": 5, "output_tokens": 2})["prompt_tokens"] == 5
+    assert _norm_usage({"prompt_tokens": 5}) == {"prompt_tokens": 5} and _norm_usage(None) is None
+    line = _Reply("", [], {"prompt_tokens": 100, "completion_tokens": 10, "opencode": {"allowance": 0.01}},
+                  2.0, 0.5, "m", "high").line(0.5, 1000)
+    assert "m (high)" in line and "ctx 100/1000" in line and "sum $0.5000" in line, line
     assert safe("README").name == "README"
     try:
         safe("../etc/passwd")
@@ -1194,6 +1201,23 @@ def selftest() -> None:
         raise AssertionError("path escape allowed")
     from .tools import run as run_tool
     import tempfile
+    # metadata caches are not project state: XDG_CACHE_HOME keeps them out of .qwm
+    with tempfile.TemporaryDirectory() as cache:
+        old = os.environ.get("XDG_CACHE_HOME")
+        os.environ["XDG_CACHE_HOME"] = cache
+        try:
+            assert _chat._cache_dir() == Path(cache) / "qwm"
+        finally:
+            os.environ.pop("XDG_CACHE_HOME", None) if old is None else os.environ.__setitem__("XDG_CACHE_HOME", old)
+    # --clean removes generated files and keeps sessions and the audit log
+    with tempfile.TemporaryDirectory() as d, contextlib.chdir(d):
+        q = Path(d) / ".qwm"
+        (q / "sessions").mkdir(parents=True)
+        for name in ("candidates.json", "eval_1.json", "cache_models.json"):
+            (q / name).write_text("x", encoding="utf-8")
+        (q / "audit.jsonl").write_text("x", encoding="utf-8")
+        n, _ = _clean()
+        assert n == 3 and sorted(p.name for p in q.iterdir()) == ["audit.jsonl", "sessions"], list(q.iterdir())
     # read against a temp file, so the selftest does not depend on the current directory
     with tempfile.TemporaryDirectory() as d, contextlib.chdir(d):
         (Path(d) / "pyproject.toml").write_text('[project]\nname = "qwm"\n', encoding="utf-8")
@@ -1801,6 +1825,17 @@ def selftest() -> None:
 
 
 
+def _clean() -> tuple[int, float]:
+    """Remove generated scan and eval files; sessions and the audit log stay. Returns (files, MB)."""
+    root = Path.cwd() / ".qwm"
+    names = ("candidates.json", "triage.json", "verified.json")
+    gone = [p for p in [*root.glob("eval_*.json"), *root.glob("cache_*.json"), *(root / n for n in names)] if p.is_file()]
+    freed = sum(p.stat().st_size for p in gone)
+    for p in gone:
+        p.unlink(missing_ok=True)
+    return len(gone), freed / 1_000_000
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(prog="qwm")
     ap.add_argument("--model", default=MODEL)
@@ -1809,11 +1844,16 @@ def main() -> None:
     ap.add_argument("-y", "--yes", action="store_true", help="auto-approve tools")
     ap.add_argument("--eval", nargs="*", metavar="MODELS")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--clean", action="store_true", help="remove generated .qwm scan and eval files, keep sessions and the audit log")
     ap.add_argument("--version", action="version", version=f"qwm {VER}")
     args = ap.parse_args()
 
     if args.selftest:
         selftest()
+        return
+    if args.clean:
+        n, mb = _clean()
+        print(f"cleaned {n} files, {mb:.1f} MB from {Path.cwd() / '.qwm'}")
         return
     if not os.getenv("QWM_API_KEY", "").strip():
         if args.eval is not None or not sys.stdin.isatty():
