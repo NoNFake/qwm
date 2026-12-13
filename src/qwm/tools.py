@@ -166,12 +166,45 @@ SCHEMAS = [
 
 
 def safe(path: str) -> Path:
-    root =Path.cwd().resolve()
+    root = Path.cwd().resolve()
     p = (root / path).resolve()
 
     if not p.is_relative_to(root):
         raise ValueError(f"outside workspace: {path}")
     return p
+
+
+def _check_writable(path: Path) -> str | None:
+    root = Path.cwd().resolve()
+    if any(path.is_relative_to(root / d) for d in (".qwm", ".git")):
+        return "error: .qwm/ and .git/ are qwm/git-owned; use bash if you really must"
+    return None
+
+
+def _search_files(root: Path, base: Path, rx: re.Pattern, glob_pat: str, cap: int) -> str:
+    hits: list[str] = []
+    seen = 0
+    paths = [root] if root.is_file() else root.rglob(glob_pat)
+    for p in paths:
+        if len(hits) >= cap or seen >= MAX_SEARCH_FILES:
+            break
+        if p.is_dir() or p.is_symlink() or (SCAN_SKIP & set(p.relative_to(base).parts)):
+            continue
+        try:
+            if p.stat().st_size > MAX_SEARCH_FILE:
+                continue
+            with p.open("r", encoding="utf-8", errors="replace") as f:
+                seen += 1
+                for n, line in enumerate(f, 1):
+                    if rx.search(line):
+                        hits.append(f"{p.relative_to(base)}:{n}: {line.rstrip()[:300]}")
+                        if len(hits) >= cap:
+                            break
+        except OSError:
+            continue
+    if not hits:
+        return "no matches"
+    return "\n".join(hits) + (f"\n[{cap} matches, stopped]" if len(hits) >= cap else "")
 
 def _audit(tool: str, args: dict, outcome: str) -> None:
     p = Path.cwd() / ".qwm" / "audit.jsonl"
@@ -296,32 +329,12 @@ async def run(
             base = Path.cwd().resolve()
             root = safe(args.get("path") or ".")
             cap = max(1, min(int(args.get("max_results") or 100), 500))
-            hits: list[str] = []
-            seen = 0
-            paths = [root] if root.is_file() else root.rglob(str(args.get("glob") or "*"))
-            for p in paths:
-                if len(hits) >= cap or seen >= MAX_SEARCH_FILES:
-                    break
-                if p.is_dir() or p.is_symlink() or (SCAN_SKIP & set(p.relative_to(base).parts)):
-                    continue
-                try:
-                    if p.stat().st_size > MAX_SEARCH_FILE:
-                        continue
-                    with p.open("r", encoding="utf-8", errors="replace") as f:
-                        seen += 1
-                        for n, line in enumerate(f, 1):
-                            if rx.search(line):
-                                hits.append(f"{p.relative_to(base)}:{n}: {line.rstrip()[:300]}")
-                                if len(hits) >= cap:
-                                    break
-                except OSError:
-                    continue
-            if not hits:
-                return "no matches"
-            return "\n".join(hits) + (f"\n[{cap} matches, stopped]" if len(hits) >= cap else "")
+            return await asyncio.to_thread(_search_files, root, base, rx, str(args.get("glob") or "*"), cap)
 
         if name == "replace":
             path = safe(args["path"])
+            if err := _check_writable(path):
+                return err
             old, new = args.get("old"), args.get("new")
             if not isinstance(old, str) or not old or not isinstance(new, str):
                 return "error: 'old' must be a non-empty string and 'new' a string"
@@ -352,9 +365,8 @@ async def run(
             if not isinstance(args.get("content"), str):
                 return "error: content must be a string"
             path = safe(args["path"])
-            root = Path.cwd().resolve()
-            if any(path.is_relative_to(root / d) for d in (".qwm", ".git")):
-                return "error: .qwm/ and .git/ are qwm/git-owned; use bash if you really must"
+            if err := _check_writable(path):
+                return err
             try:
                 shown = path.relative_to(Path.cwd().resolve())
             except ValueError:

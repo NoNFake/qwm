@@ -2,7 +2,7 @@ import json, re, time, uuid
 from pathlib import Path
 import aiohttp
 
-from .chat import stream
+from .chat import _usage_cost, stream
 from .tools import SCHEMAS, run
 
 
@@ -36,13 +36,17 @@ async def _eval_case(session, system: str, model: str, case: dict, effort: str =
     async def deny(_: str) -> bool:
         return False
 
-    for _ in range(4):
-        reply = await stream(session, msgs, tools=SCHEMAS, sid=sid, model=model, effort=effort, temp=0.0, emit=lambda *_: None)
+    for rnd in range(5):
+        final = rnd == 4
+        reply = await stream(
+            session, msgs, tools=None if final else SCHEMAS, sid=sid, model=model, effort=effort, temp=0.0,
+            emit=lambda *_: None,
+        )
         u = reply.usage or {}
-        cost += u.get("opencode", {}).get("allowance", 0)
+        cost += _usage_cost(reply.usage, reply.model)[0]
         in_tok += u.get("prompt_tokens", 0)
         out_tok += u.get("completion_tokens", 0)
-        if not reply.calls:
+        if final or not reply.calls:
             text = reply.text
             break
         msgs.append({"role": "assistant", "content": reply.text or None, "tool_calls": reply.calls})

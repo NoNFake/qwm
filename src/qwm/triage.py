@@ -8,7 +8,7 @@ from pathlib import Path
 
 import aiohttp
 
-from .chat import EFFORT, MODEL, Reply, _conc, _effort, _num_env, stream
+from .chat import EFFORT, MODEL, Reply, _conc, _effort, _num_env, _usage_cost, stream
 from .progress import Progress
 
 SYSTEM = """You are a security triage agent. You see one code slice and decide whether untrusted input reaches a dangerous sink, or an authz/IDOR gap exists.
@@ -83,7 +83,7 @@ async def _verdict(session, cand: dict, model: str, effort: str, stream_fn=strea
             sid=uuid.uuid4().hex, model=model, effort=effort, temp=0.0, emit=lambda *_: None,
         )
         if stats is not None:
-            stats["cost"] += (reply.usage or {}).get("opencode", {}).get("allowance", 0)
+            stats["cost"] += _usage_cost(reply.usage, reply.model)[0]
         if (v := parse_verdict(reply.text)) is not None:
             return v
     return {"verdict": "DROP", "reason": "invalid_json"}

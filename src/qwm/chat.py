@@ -4,47 +4,13 @@ from pathlib import Path
 import aiohttp
 
 
+View your email addresses
 
 DEFAULT_BASE = "https://opencode.ai/inference/go/openai/v1"
 BASE   = os.getenv("QWM_BASE_URL", DEFAULT_BASE)
 MODEL  = os.getenv("QWM_MODEL", "deepseek-v4.1-flash")
-
-
-def _cache_dir() -> Path:
-    """Metadata cache (models.dev, ratings, update check) is not project state: keep it out of .qwm."""
-    base = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache") / "qwm"
-    try:
-        base.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        pass
-    return base
-
-
-def _effort(value: str) -> str:
-    """Normalise an effort word; "" means provider default."""
-    v = (value or "").strip().lower()
-    return "" if v in ("", "off", "default", "none") else v
-
-
-EFFORT = _effort(os.getenv("QWM_EFFORT", ""))
-
-
-def _tok(n) -> str:
-    """Compact token count: 999, 1.2k, 43.2k, 327k, 1.0M, 42.99M."""
-    n = max(0, int(n or 0))
-    if n < 1000:
-        return str(n)
-    if n < 1_000_000:
-        return f"{n / 1000:.1f}k".replace(".0k", "k")
-    v = f"{n / 1_000_000:.2f}".rstrip("0").rstrip(".")
-    return (v if "." in v else v + ".0") + "M"
-
-
-def _pct(used: int, lim: int) -> str:
-    if not lim:
-        return "—"
-    p = used * 100 / lim
-    return "<1" if 0 < p < 1 else f"{p:.0f}"
+EFFORT = os.getenv("QWM_EFFORT", "").strip().lower()
+EFFORT = "" if EFFORT in ("none", "default") else EFFORT
 
 
 @dataclass
@@ -70,7 +36,7 @@ class Reply:
         think = u.get("completion_tokens_details", {}).get("reasoning_tokens", 0)
         cache = u.get("prompt_tokens_details", {}).get("cached_tokens", 0)
         lim = ctx_limit or int(os.getenv("QWM_CONTEXT_LIMIT", "0"))
-        ctx = f"ctx {_tok(inp)}/{_tok(lim)} ({_pct(inp, lim)}%)" if lim > 0 else f"ctx {_tok(inp)}"
+        ctx = f"ctx {inp}/{lim} ({inp * 100 // lim}%)" if lim > 0 else f"ctx {inp}"
         cost = o.get("allowance", 0)
         sum_s = f" (sum ${session_cost:.4f})" if session_cost > 0 else ""
         tag = f"{self.model} ({self.effort})" if self.effort else self.model
@@ -111,11 +77,6 @@ def _num_env(name: str, default: float) -> float | None:
         return float(raw)
     except ValueError:
         return default
-
-
-def _conc() -> int:
-    """QWM_CONCURRENCY bounds tasks in flight (scanner candidates, sub-agents); default 4."""
-    return max(1, int(_num_env("QWM_CONCURRENCY", 4) or 4))
 
 
 def _timeout() -> aiohttp.ClientTimeout:
@@ -260,7 +221,7 @@ async def stream(
     responses = _use_responses()
     eff = effort if effort is not None else EFFORT
     t = os.getenv("QWM_TEMP") if temp is None else temp
-    max_tok = int(_num_env("QWM_MAX_TOKENS", 4096) or 4096)
+    max_tok = int(os.getenv("QWM_MAX_TOKENS", "4096"))
 
     if responses:
         instr, inp, r_tools = _to_responses(messages, tools)
@@ -338,11 +299,6 @@ async def stream(
                             msg = f"{r.status} {e.get('code') or e.get('type') or ''}: {e.get('message')}"
                         except (ValueError, KeyError):
                             msg = f"{r.status}: {body[:300]}"
-                        low = msg.lower()
-                        if "temperature" in payload and "temperature" in low and ("unsupported" in low or "not supported" in low):
-                            # some models reject the parameter; the same request works without it
-                            payload.pop("temperature")
-                            continue
                         raise RuntimeError(msg)
 
 
@@ -411,7 +367,7 @@ async def stream(
 
 
 async def _cached_json(session, url: str, cache_name: str, headers: dict | None = None, ttl: int = 86400):
-    cp = _cache_dir() / cache_name
+    cp = Path.cwd() / ".qwm" / cache_name
     if cp.is_file() and time.time() - cp.stat().st_mtime < ttl:
         try:
             return json.loads(cp.read_text(encoding="utf-8"))

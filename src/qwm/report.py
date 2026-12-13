@@ -11,7 +11,7 @@ from pathlib import Path
 import aiohttp
 
 from . import poc
-from .chat import EFFORT, MODEL, Reply, _conc, _effort, stream
+from .chat import EFFORT, MODEL, Reply, _conc, _effort, _usage_cost, stream
 from .progress import Progress
 from .triage import _cap, _valid_cand
 from .tools import _SECRET_ENV
@@ -91,6 +91,8 @@ def _patched(repo: Path, patch: str, d: Path) -> Path | None:
     # shortcut: heavy build dirs are skipped by name -> use the target's .gitignore
     shutil.copytree(repo, dst, symlinks=True, ignore=shutil.ignore_patterns(
         ".git", ".venv", "venv", "node_modules", "__pycache__", ".qwm", "reports"))
+    if (nm := repo / "node_modules").is_dir() and not (dst / "node_modules").exists():
+        (dst / "node_modules").symlink_to(nm)
     r = subprocess.run(
         ["git", "apply", "--recount", "-C1", "-"],
         input=patch.replace("\r\n", "\n").strip() + "\n", cwd=dst, capture_output=True, text=True,
@@ -111,16 +113,23 @@ def _tests(cmd: str, cwd: Path) -> int:
         return 127
 
 
+_BROKEN_RX = re.compile(r"\b(?:SyntaxError|IndentationError|TabError|ModuleNotFoundError|Cannot find module)\b")
+
+
 async def _verify_patch(cand: dict, patch: str, repo: Path, python: str | None, test_cmd: str | None) -> dict:
     """Apply the patch to a copy and re-run the PoC there: closed means the canary is gone."""
-    check = {"closed": None, "tests": None}
+    check: dict[str, object] = {"closed": None, "exit": None, "tests": None}
     with tempfile.TemporaryDirectory() as d:
         if (dst := await asyncio.to_thread(_patched, repo, patch, Path(d))) is None:
             return check
-        out, _ = await poc._run(cand["poc"], dst, python, cand.get("lang", "python"))
-        # shortcut: "closed" only means the canary is gone; a patch that breaks the target also passes
-        # -> require the test command, or compare the patched output with the original
-        check["closed"] = f"CANARY={cand['canary']}" not in out
+        out, code = await poc._run(cand["poc"], dst, python, cand.get("lang", "python"))
+        check["exit"] = code
+        if f"CANARY={cand['canary']}" in out:
+            check["closed"] = False
+        elif code != 0 and _BROKEN_RX.search(out):
+            check["closed"] = "broken"
+        else:
+            check["closed"] = True
         if test_cmd:
             # the test command can run for minutes: keep the event loop free for the other reports
             check["tests"] = await asyncio.to_thread(_tests, test_cmd, dst)
@@ -158,9 +167,13 @@ def _markdown(cand: dict, r: dict, applies: bool | None, cvss: tuple[str, float]
     steps = "\n".join(f"{i}. {s}" for i, s in enumerate(cand["taint_path"], 1))
     verify = ""
     if check is not None:
-        closed = {True: "canary no longer printed (a broken build also passes this)",
-                  False: "canary still printed",
-                  None: "not run, the patch did not apply"}[check["closed"]]
+        ex = "" if check.get("exit") is None else f" (exit {check['exit']})"
+        closed = {
+            True: f"canary no longer printed{ex} (a broken build also passes this)",
+            False: f"canary still printed{ex}",
+            "broken": f"inconclusive: patched target failed to load/parse{ex}",
+            None: "not run, the patch did not apply",
+        }[check["closed"]]
         tests = "not run" if check["tests"] is None else f"exit {check['tests']}"
         verify = f"""
 ## Patch verification
@@ -219,7 +232,7 @@ async def _assess(session, cand: dict, model: str, effort: str, stream_fn=stream
         sid=secrets.token_hex(16), model=model, effort=effort, temp=0.0, emit=lambda *_: None,
     )
     if stats is not None:
-        stats["cost"] += (reply.usage or {}).get("opencode", {}).get("allowance", 0)
+        stats["cost"] += _usage_cost(reply.usage, reply.model)[0]
     return _json(reply.text)
 
 
@@ -259,7 +272,12 @@ async def run(cands: list[dict], repo: Path, model: str, effort: str, out_dir: P
                     path.write_text(_markdown(cand, r, applies, cvss, check), encoding="utf-8")
                     results[i] = (path, {"rule": cand["rule"], "severity": r["severity"], "summary": r["summary"],
                                          "file": cand["file"], "line": cand["line"], "cvss": cvss[0] if cvss else ""})
-                    closed = "" if check is None else " · closed" if check["closed"] else " · still open"
+                    closed = (
+                        "" if check is None
+                        else " · closed" if check["closed"] is True
+                        else " · broken" if check["closed"] == "broken"
+                        else " · still open"
+                    )
                     progress.line(f"report {path} · {r['severity']} · patch {'applies' if applies else 'not verified'}{closed}")
                 except Exception as e:  # one bad reply must not throw away the whole run
                     failed += 1
@@ -331,6 +349,12 @@ def selftest() -> None:
             assert "canary no longer printed" in written[2].read_text(encoding="utf-8")
             # a model often omits the final newline; git calls that a corrupt patch
             assert _applies(good.rstrip("\n"), repo) and _applies(good.replace("\n", "\r\n"), repo)
+            # a patch that breaks syntax/imports must report inconclusive, not closed
+            broken_patch = "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n def f(x):\n-    return eval(x)\n+    return (\n"
+            chk = asyncio.run(_verify_patch(cand, broken_patch, repo, None, None))
+            assert chk["closed"] == "broken" and chk["exit"] != 0, chk
+            md = _markdown(cand, {"severity": "High", "summary": "s", "patch": broken_patch}, True, None, chk)
+            assert "inconclusive" in md, md
         sarif = json.loads((Path(d) / "reports" / "report.sarif").read_text(encoding="utf-8"))
         assert sarif["version"] == "2.1.0" and len(sarif["runs"][0]["results"]) == 3, sarif
         res = sarif["runs"][0]["results"][0]

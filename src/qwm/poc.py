@@ -11,7 +11,7 @@ from pathlib import Path
 import aiohttp
 
 from . import confirm
-from .chat import EFFORT, MODEL, Reply, _conc, _effort, stream
+from .chat import EFFORT, MODEL, Reply, _conc, _effort, _usage_cost, stream
 from .tools import MAX_OUT, _SECRET_ENV, _kill_group, _num_env
 from .progress import Progress, quiet
 from .triage import _cap, _valid_cand, _write
@@ -211,7 +211,7 @@ async def verify(session, cand: dict, repo: Path, model: str, effort: str, pytho
             sid=secrets.token_hex(16), model=model, effort=effort, temp=0.0, emit=lambda *_: None,
         )
         if stats is not None:
-            stats["cost"] += (reply.usage or {}).get("opencode", {}).get("allowance", 0)
+            stats["cost"] += _usage_cost(reply.usage, reply.model)[0]
         script = _script(reply.text)
         if approve is not None and not await approve(cand["id"], script):
             print(f"declined {cand['id']}: not run")

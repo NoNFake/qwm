@@ -49,7 +49,7 @@ Run
   uv run qwm --eval m1,m2        run evals.json against one or more models
   python -m qwm                  same as the qwm command when qwm is installed in the env
 
-The prompt shows the active model and effort, e.g. `qwen4-max-free [high]>`.
+The prompt shows the active model and effort, e.g. `deepseek-v4.1-flash [high]>`.
 Use `/model` to pick a model and `/effort` to change the level. `/effort` is
 saved in `~/.config/qwm/prefs.json` and reused on the next start; QWM_EFFORT
 or `--effort` override it for that start.
@@ -104,8 +104,9 @@ and printed the canary", not "the vulnerability was exploited". A report says so
 
 Stage 4 scores each finding with CVSS 3.1 and writes SARIF 2.1.0 for the whole run. The
 severity and CVSS metrics come from the same model that wrote the PoC. With --verify-patch it
-applies each patch to a copy of the repository and re-runs the PoC there: a finding is closed
-when its canary no longer appears, but a patch that breaks the target also passes that check.
+applies each patch to a copy of the repository (symlinking `node_modules` if present) and re-runs
+the PoC there: syntax/import crashes are marked inconclusive rather than closed, and a finding is
+closed when its canary no longer appears (other non-syntax breaks can still pass that check).
 Add --test-cmd 'pytest -q' to also run the project's tests in the patched copy (unsandboxed;
 the API keys are removed from the environment). Each module has --selftest.
 
@@ -246,11 +247,11 @@ Tools
   write_file <path>   overwrite a file; the unified diff is printed before the confirmation
   bash <command>      run a shell command; QWM_BASH_TIMEOUT caps it; a host outside the scope is blocked
 
-write_file and bash ask `[y/N/a]`: y runs once, a turns auto-approve on for the session;
+write_file, replace and bash ask `[y/N/a]`: y runs once, a turns auto-approve on for the session;
 `qwm -y` or `/auto` starts with it on. Each call prints one line with the result:
 `● Bash  <command>` then `└ exit 0 · N lines`. A file write reports `+N -M lines`.
-write_file refuses .qwm/ and .git/ because they are app/git state; use bash (with a
-confirmation) if you really need to touch them. Write_file and bash execution are appended
+write_file and replace refuse .qwm/ and .git/ because they are app/git state; use bash (with a
+confirmation) if you really need to touch them. Write_file, replace and bash execution are appended
 to .qwm/audit.jsonl (owner-only). The agent can still rewrite that file with bash under -y,
 so treat it as a local record, not a tamper-proof ledger.
 
