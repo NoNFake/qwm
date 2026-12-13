@@ -139,7 +139,7 @@ Config (.env or environment)
   QWM_SANDBOX         PoC sandbox: auto (default), bwrap, unshare, require, off
   QWM_STREAM_TIMEOUT  total stream timeout in seconds (default: 600, 0 = off)
   QWM_STREAM_READ_TIMEOUT  max silence between chunks (default: 180, 0 = off)
-  QWM_CONTEXT_LIMIT   optional context window size for ctx % display
+  QWM_CONTEXT_LIMIT   fallback context window when models.dev does not know the model
   QWM_SCOPE           authorized target scope appended to system prompt
   QWM_REPO            override the repo slug used by /update (trusted config only)
   QWM_TRUST_CWD_ENV   set to 1 to let ./.env set every key (trusted workdir only)
@@ -161,6 +161,7 @@ Chat commands
   /orch               pick the main model, then the sub-agent; /orch off disables
   /session [n|id]     pick or load a session; its history is reprinted
   /auto               toggle tool auto-approve (or press 'a' at [y/N/a])
+  /usage              context window fill, session tokens, cache hit and cost
   /update             upgrade qwm and print what changed: commits and +additions/-deletions
                       per file, git-pull style, when a newer tag is known
   /new                start a new chat (same as /clear)
@@ -178,6 +179,28 @@ cancels.
 /model then lists the models of the new endpoint. Without a key qwm still
 starts in a terminal and asks for one there; scripts and --eval still need
 the key in the environment or in the config file.
+
+Usage and context
+-----------------
+In a terminal the line under the prompt is always visible while you type:
+the context window fill (`ctx 4% ▓░░░░░░░░░ 43.2k/1.0M`), the cache hit rate,
+the tokens processed in this session and the cost. It refreshes after every
+turn and is not drawn for piped input.
+
+`/usage` prints the same picture as a block:
+
+  usage · session 3f2a1c · 214 rounds
+    context   43,210 / 1,000,000   4%   ▓░░░░░░░░░░░░░░░░░░░
+    tokens    42,991,794 total · 42,664,776 in · 327,018 out (11,240 reasoning)
+    cache     99% hit · 42,064,768 cached · 600,008 uncached
+    cost      $0.1842 allowance · $0.4210 list · go-plus
+    model     deepseek-v4.1-flash (max)
+
+Session totals count every model call and every sub-agent call; /clear, /new
+and loading another session reset them. The context limit comes from models.dev
+(cached in ~/.cache/qwm), from QWM_CONTEXT_LIMIT, or from a background fetch on
+the first run; when the model is unknown the toolbar shows tokens without a
+percentage.
 
 Orchestrator mode
 -----------------

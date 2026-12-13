@@ -1,6 +1,19 @@
 Changelog
 =========
 
+0.3.0 - 2026-12-13
+------------------
+added
+  - a status line under the prompt shows context fill, cache hit, session tokens and cost;
+    it is drawn only in a terminal and updates after every turn
+  - /usage prints the session picture: context, input/output/reasoning tokens, cached and
+    uncached input, allowance and list cost, model and effort
+  - session totals count every model call and every sub-agent call; /clear, /new and
+    loading another session reset them
+changed
+  - the model context limit is known from the first turn (models.dev cache, QWM_CONTEXT_LIMIT,
+    or a background fetch), so the footer and the toolbar show ctx % without opening /model
+
 0.2.0 - 2026-12-13
 ------------------
 added

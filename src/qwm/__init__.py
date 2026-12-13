@@ -226,6 +226,149 @@ def _status(text: str) -> None:
         print(text)
 
 
+def _tok(n) -> str:
+    """Compact token count: 999, 1.2k, 43.2k, 327k, 1.0M, 42.99M."""
+    n = max(0, int(n or 0))
+    if n < 1000:
+        return str(n)
+    if n < 1_000_000:
+        return f"{n / 1000:.1f}k".replace(".0k", "k")
+    v = f"{n / 1_000_000:.2f}".rstrip("0").rstrip(".")
+    return (v if "." in v else v + ".0") + "M"
+
+
+def _bar(pct: float, cells: int = 10) -> str:
+    """A filled/empty context bar; one cell is lit as soon as anything is used."""
+    filled = 0 if pct <= 0 else min(cells, max(1, round(pct * cells / 100)))
+    return "▓" * filled + "░" * (cells - filled)
+
+
+def _pct(used: int, lim: int) -> str:
+    if not lim:
+        return "—"
+    p = used * 100 / lim
+    return "<1" if 0 < p < 1 else f"{p:.0f}"
+
+
+def _add_usage(stats: dict, usage: dict | None) -> None:
+    """Add one model call to the session totals; every call counts, even a usage-less one."""
+    u = usage or {}
+    o = u.get("opencode") or {}
+    inp = int(u.get("prompt_tokens") or 0)
+    out = int(u.get("completion_tokens") or 0)
+    cached = int((u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+    think = int((u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+    stats["in"] = stats.get("in", 0) + inp
+    stats["out"] = stats.get("out", 0) + out
+    stats["cached"] = stats.get("cached", 0) + cached
+    stats["think"] = stats.get("think", 0) + think
+    stats["list"] = stats.get("list", 0.0) + float(o.get("list_cost") or 0)
+    stats["cost"] = stats.get("cost", 0.0) + float(o.get("allowance") or 0)
+    stats["rounds"] = stats.get("rounds", 0) + 1
+    stats["last"] = inp or stats.get("last", 0)
+    stats["bill"] = o.get("billing_source") or stats.get("bill", "")
+
+
+def _merge_usage(stats: dict, sub: dict) -> None:
+    """Fold a sub-agent's totals into the session totals."""
+    for k in ("in", "out", "cached", "think", "list", "rounds"):
+        stats[k] = stats.get(k, 0) + sub.get(k, 0)
+    stats["cost"] = stats.get("cost", 0.0) + sub.get("cost", 0.0)
+    stats["bill"] = stats.get("bill") or sub.get("bill", "")
+
+
+def _reset_usage(stats: dict) -> None:
+    stats.update(
+        {"cost": 0.0, "list": 0.0, "in": 0, "out": 0, "cached": 0, "think": 0,
+         "rounds": 0, "last": 0, "bill": ""}
+    )
+
+
+def _toolbar_text(stats: dict) -> str:
+    """The always-visible line under the prompt: context fill, cache hit, session tokens, cost."""
+    used, lim = int(stats.get("last") or 0), int(stats.get("ctx") or 0)
+    pct = used * 100 / lim if lim else 0
+    ctx = (
+        f"ctx {_pct(used, lim)}% {_bar(pct)} {_tok(used)}/{_tok(lim)}"
+        if lim else f"ctx {_tok(used)}"
+    )
+    inp, cached = int(stats.get("in") or 0), int(stats.get("cached") or 0)
+    cache = f"cache {min(100, round(cached * 100 / inp))}%" if inp else "cache —"
+    total = _tok(inp + int(stats.get("out") or 0))
+    return f" {ctx} · {cache} · {total} tok · ${float(stats.get('cost') or 0):.4f} "
+
+
+def _usage_panel(stats: dict, model: str, sid: str, effort: str = "") -> str:
+    """The /usage block: the same picture as the web token panel, for one session."""
+    inp = int(stats.get("in") or 0)
+    out = int(stats.get("out") or 0)
+    cached = int(stats.get("cached") or 0)
+    think = int(stats.get("think") or 0)
+    used, lim = int(stats.get("last") or 0), int(stats.get("ctx") or 0)
+    pct = used * 100 / lim if lim else 0
+    tag = f"{model} ({effort})" if effort else model
+    lines = [f"usage · session {sid[:6]} · {int(stats.get('rounds') or 0)} rounds"]
+    if lim:
+        lines.append(f"  context   {used:,} / {lim:,}   {pct:.0f}%   {_bar(pct, 20)}")
+    else:
+        lines.append(f"  context   {used:,} (model limit unknown; /model loads it)")
+    lines.append(f"  tokens    {inp + out:,} total · {inp:,} in · {out:,} out ({think:,} reasoning)")
+    if inp:
+        uncached = max(0, inp - cached)
+        hit = min(100, round(cached * 100 / inp))
+        lines.append(f"  cache     {hit}% hit · {cached:,} cached · {uncached:,} uncached")
+    else:
+        lines.append("  cache     —")
+    lines.append(
+        f"  cost      ${float(stats.get('cost') or 0):.4f} allowance · "
+        f"${float(stats.get('list') or 0):.4f} list · {stats.get('bill') or '—'}"
+    )
+    lines.append(f"  model     {tag}" + (f" · orchestrator → {stats['sub']}" if stats.get("sub") else ""))
+    return "\n".join(lines)
+
+
+def _ctx_env() -> int:
+    try:
+        return int(os.getenv("QWM_CONTEXT_LIMIT", "0") or 0)
+    except ValueError:
+        return 0
+
+
+def _ctx_from_md(md: dict, mid: str) -> int:
+    """models.dev context limit for a model id; 0 when unknown."""
+    if not isinstance(md, dict):
+        return 0
+    for prov in ("opencode-go", "opencode"):
+        models = (md.get(prov) or {}).get("models") or {}
+        lim = ((models.get(mid) or {}).get("limit") or {}).get("context") or 0
+        if lim:
+            return int(lim)
+    return 0
+
+
+def _cached_ctx(mid: str) -> int:
+    """Context limit from the local models.dev cache, so the first turn knows the window."""
+    try:
+        md = json.loads((_chat._cache_dir() / "cache_models.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    return _ctx_from_md(md, mid)
+
+
+async def _warm_ctx(session, current, stats: dict, prompt=None) -> None:
+    """Best effort: fetch models.dev in the background so the toolbar gets the limit."""
+    try:
+        md = await _chat._cached_json(session, "https://models.dev/api.json", "cache_models.json")
+        lim = _ctx_from_md(md, current()) if isinstance(md, dict) else 0
+    except Exception:
+        return
+    if lim and not stats.get("ctx"):
+        stats["ctx"] = lim
+        if prompt is not None:
+            with contextlib.suppress(Exception):
+                prompt.app.invalidate()  # the bar is already on screen: redraw it with the limit
+
+
 class _Prefixed:
     """Line output for one parallel task: every complete line carries a tag and is written at once.
 
@@ -279,7 +422,7 @@ async def _delegate(session, task, sid, model, stats, confirm_fn, messages, out=
     say = out or _Prefixed("  │ ")
     await turn(session, msgs, sid, model, sub, confirm_fn, say)
     say.flush()
-    stats["cost"] += sub["cost"]
+    _merge_usage(stats, sub)
     return next(
         (m["content"] for m in reversed(msgs) if m["role"] == "assistant" and m.get("content")),
         "sub-agent returned no answer",
@@ -377,7 +520,7 @@ async def turn(
             session, messages, tools=tools, sid=sid, model=model, effort=stats.get("effort"),
             emit=(lambda *_, **__: None) if final else emit,
         )
-        stats["cost"] += (reply.usage or {}).get("opencode", {}).get("allowance", 0)
+        _add_usage(stats, reply.usage)
         clean, leaked = _dsml(reply.text)
         if final and clean:
             fresh()
@@ -454,6 +597,7 @@ COMMANDS = {
     "/orch": "pick the orchestrator and sub-agent models",
     "/session": "pick or load a saved session",
     "/auto": "toggle auto-approve for tools",
+    "/usage": "context window fill, session tokens, cache hit, cost",
     "/update": "upgrade qwm to latest version",
     "/new": "start a new chat",
     "/clear": "start fresh session",
@@ -470,6 +614,7 @@ USAGE = {
     "/orch": "/orch                pick the main model, then the sub-agent; /orch off disables",
     "/session": "/session [n|id]    load a saved session; bare /session opens the picker",
     "/auto": "/auto                 toggle tool auto-approve",
+    "/usage": "/usage                context window fill, session tokens, cache hit, cost",
     "/update": "/update             upgrade qwm to the latest version",
     "/new": "/new                   start a new chat; same as /clear",
     "/clear": "/clear               start a fresh session",
@@ -739,11 +884,13 @@ def _pick(items: list[str], title: str = "select", start: int = 0) -> int | None
             print(f"\x1b[{drawn - 1}A\r", end="", flush=True)
 
 
-def _prompt_session(models=lambda: [], sessions=lambda: []):
+def _prompt_session(models=lambda: [], sessions=lambda: [], bar=None):
     """Session whose menu lists commands with descriptions as soon as / is typed."""
     from prompt_toolkit import PromptSession
     from prompt_toolkit.completion import Completer, Completion
     from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.styles import Style, merge_styles
+    from prompt_toolkit.styles.defaults import default_ui_style
 
     class _C(Completer):
         def get_completions(self, document, complete_event):
@@ -759,12 +906,27 @@ def _prompt_session(models=lambda: [], sessions=lambda: []):
         # None marks Shift+Tab for the caller; what was typed stays in the session buffer
         event.app.exit(result=None)
 
+    toolbar = None
+    if bar is not None:
+        def toolbar() -> str:
+            # the bar is one line: cut it to the terminal width instead of wrapping the prompt
+            return bar()[: max(1, shutil.get_terminal_size().columns - 1)]
+
     # the menu is clipped to the reserved rows minus one, so all commands need room
     return PromptSession(
         completer=_C(),
         complete_while_typing=True,
         reserve_space_for_menu=len(COMMANDS) + 1,
         key_bindings=kb,
+        bottom_toolbar=toolbar,
+        # a dim status line, not the default reverse-video bar
+        style=merge_styles([
+            default_ui_style(),
+            Style.from_dict({
+                "bottom-toolbar": "fg:#808080 noreverse",
+                "bottom-toolbar.text": "fg:#808080",
+            }),
+        ]),
     )
 
 
@@ -838,17 +1000,29 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
     os.environ["QWM_SCOPE"] = scope
     models_cache: list[dict] = []
     sessions_cache: list[dict] = []
-    ps = _prompt_session(lambda: models_cache, lambda: sessions_cache or _list_sessions()) if sys.stdin.isatty() else None
+    stats = {
+        "cost": 0.0,
+        "ctx": _cached_ctx(model) or _ctx_env(),
+        "auto": auto,
+        "effort": effort,
+        "sub": "",
+        "in": 0, "out": 0, "cached": 0, "think": 0,
+        "list": 0.0, "rounds": 0, "last": 0, "bill": "",
+    }
+    ps = _prompt_session(
+        lambda: models_cache,
+        lambda: sessions_cache or _list_sessions(),
+        lambda: _toolbar_text(stats),
+    ) if sys.stdin.isatty() else None
     prefill = ""
     base =[{"role": "system", "content": _system(scope)}] if SYSTEM else []
     messages = list(base)
     sid = uuid.uuid4().hex
-    stats = {"cost": 0.0, "ctx": 0, "auto": auto, "effort": effort, "sub": ""}
     eff_tag = f" · effort {effort or 'default'}"
     plain = model  # the normal-mode model; orchestrator mode has its own main model
 
     def ctx_of(mid: str) -> int:
-        return next((m.get("ctx", 0) for m in models_cache if m["id"] == mid), 0)
+        return next((m.get("ctx", 0) for m in models_cache if m["id"] == mid), 0) or _cached_ctx(mid)
 
     def orch_off() -> None:
         nonlocal model
@@ -905,6 +1079,8 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
         model = s.get("model", model) if isinstance(s.get("model"), str) else model
         saved = [m for m in s.get("messages", []) if isinstance(m, dict)]
         messages = list(base) + saved
+        _reset_usage(stats)
+        stats["ctx"] = _cached_ctx(model) or _ctx_env()
         print(f"loaded {sid[:8]} · {model} · {len(saved)} msgs")
         _print_history(saved)
 
@@ -994,10 +1170,13 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
             stats["auto"] = not stats["auto"]
             print(f"auto: {'on' if stats['auto'] else 'off'}")
             return ""
+        if text == "/usage":
+            print(f"\033[2m{_usage_panel(stats, model, sid, stats['effort'])}\033[0m")
+            return ""
         if text in ("/clear", "/new"):
             messages = list(base)
             sid = uuid.uuid4().hex
-            stats["cost"] = 0.0
+            _reset_usage(stats)
             print("new chat" if text == "/new" else "cleared")
             return ""
         if text == "/update":
@@ -1107,6 +1286,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 os.environ["QWM_BASE_URL"], os.environ["QWM_API_KEY"] = url, key
                 _chat.BASE = url  # stream() reads the module global
                 models_cache.clear()
+                stats["ctx"] = _cached_ctx(model) or _ctx_env()  # the new endpoint's models are unknown yet
                 print(f"provider: {url} · saved to {_save_env({'QWM_BASE_URL': url, 'QWM_API_KEY': key})}")
             return ""
         if text == "/orch":
@@ -1158,7 +1338,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
             else:
                 model = arg
                 m = next((x for x in models_cache if x["id"] == model), None)
-                stats["ctx"] = m.get("ctx", 0) if m else 0
+                stats["ctx"] = (m.get("ctx", 0) if m else 0) or _cached_ctx(model)
             print(f"model: {model} · effort {stats['effort'] or 'default'}")
             return ""
         if text.startswith("/"):
@@ -1169,6 +1349,9 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
         return None
 
     async with aiohttp.ClientSession(trust_env=True) as session:
+        if ps is not None and not stats["ctx"]:
+            # first run: the toolbar needs the context limit, the cache may not have it yet
+            asyncio.create_task(_warm_ctx(session, lambda: model, stats, ps))
         latest = await _latest_tag(session)
         upd = f" · update {latest} available" if latest else ""
         mode = "auto" if stats["auto"] else "ask"
@@ -1293,6 +1476,50 @@ def selftest() -> None:
     line = _Reply("", [], {"prompt_tokens": 100, "completion_tokens": 10, "opencode": {"allowance": 0.01}},
                   2.0, 0.5, "m", "high").line(0.5, 1000)
     assert "m (high)" in line and "ctx 100/1000" in line and "sum $0.5000" in line, line
+    # context/token helpers: compact numbers, the fill bar, session totals and the /usage panel
+    import tempfile
+    assert [_tok(n) for n in (0, 999, 1241, 43_210, 327_018, 1_000_000, 42_991_794)] == [
+        "0", "999", "1.2k", "43.2k", "327k", "1.0M", "42.99M"
+    ]
+    assert _bar(0) == "░" * 10 and len(_bar(4)) == 10 and _bar(4).startswith("▓") and _bar(100) == "▓" * 10
+    assert _pct(0, 0) == "—" and _pct(0, 1000) == "0" and _pct(4, 1000) == "<1" and _pct(250, 1000) == "25"
+    st = {"cost": 0.0, "ctx": 1_000_000, "effort": "max", "sub": ""}
+    _add_usage(st, {"prompt_tokens": 43_210, "completion_tokens": 312,
+                    "prompt_tokens_details": {"cached_tokens": 42_700},
+                    "completion_tokens_details": {"reasoning_tokens": 90},
+                    "opencode": {"allowance": 0.0004, "list_cost": 0.0009, "billing_source": "go-plus"}})
+    _add_usage(st, None)  # a call without usage still counts as a round
+    assert st["in"] == 43_210 and st["out"] == 312 and st["cached"] == 42_700 and st["think"] == 90
+    assert st["rounds"] == 2 and st["last"] == 43_210 and st["bill"] == "go-plus"
+    assert abs(st["cost"] - 0.0004) < 1e-9 and abs(st["list"] - 0.0009) < 1e-9
+    session = {"cost": 0.1842, "list": 0.4210, "bill": "go-plus", "ctx": 1_000_000,
+               "in": 42_664_776, "out": 327_018, "cached": 42_064_768, "think": 11_240,
+               "rounds": 214, "last": 43_210, "effort": "max", "sub": ""}
+    bar = _toolbar_text(session)
+    assert "ctx 4%" in bar and "43.2k/1.0M" in bar and "cache 99%" in bar and "42.99M tok" in bar, bar
+    assert "$0.1842" in bar, bar
+    panel = _usage_panel(session, "deepseek-v4.1-flash", "3f2a1c9e", "max")
+    assert "usage · session 3f2a1c · 214 rounds" in panel
+    assert "43,210 / 1,000,000" in panel and "99% hit" in panel and "$0.1842" in panel, panel
+    assert "42,991,794 total" in panel and "go-plus" in panel and "deepseek-v4.1-flash (max)" in panel, panel
+    # sub-agent usage is folded into the session totals, and /clear resets them
+    sub = {"cost": 0.1, "in": 1000, "out": 10, "cached": 900, "think": 0, "list": 0.2, "rounds": 1, "bill": "go-plus"}
+    _merge_usage(st, sub)
+    assert st["in"] == 44_210 and abs(st["cost"] - 0.1004) < 1e-9 and st["rounds"] == 3
+    _reset_usage(st)
+    assert st["in"] == 0 and st["cost"] == 0.0 and st["rounds"] == 0 and st["ctx"] == 1_000_000
+    # the context limit comes from the local models.dev cache, without a network call
+    with tempfile.TemporaryDirectory() as cache:
+        old_cache = os.environ.get("XDG_CACHE_HOME")
+        os.environ["XDG_CACHE_HOME"] = cache
+        try:
+            p = Path(cache) / "qwm" / "cache_models.json"
+            p.parent.mkdir(parents=True)
+            p.write_text(json.dumps({"opencode-go": {"models": {"m1": {"limit": {"context": 128000}}}}}), encoding="utf-8")
+            assert _cached_ctx("m1") == 128000 and _cached_ctx("nope") == 0
+            assert _ctx_from_md({"opencode": {"models": {"m2": {"limit": {"context": 64000}}}}}, "m2") == 64000
+        finally:
+            os.environ.pop("XDG_CACHE_HOME", None) if old_cache is None else os.environ.__setitem__("XDG_CACHE_HOME", old_cache)
     assert safe("README").name == "README"
     try:
         safe("../etc/passwd")
@@ -1301,7 +1528,6 @@ def selftest() -> None:
     else:
         raise AssertionError("path escape allowed")
     from .tools import run as run_tool
-    import tempfile
     # metadata caches are not project state: XDG_CACHE_HOME keeps them out of .qwm
     with tempfile.TemporaryDirectory() as cache:
         old = os.environ.get("XDG_CACHE_HOME")
@@ -1761,7 +1987,7 @@ def selftest() -> None:
         assert seen_users[4] == ["three", "four"] and len(seen_users) == 5, seen_users  # retried, oldest half gone
     # every slash command answers and none reaches the model; run from a pipe, so no picker opens
     lines = iter([
-        "/", "/help", "/help model", "/help nope", "/auto", "/auto", "/clear", "/new",
+        "/", "/help", "/help model", "/help nope", "/auto", "/auto", "/usage", "/clear", "/new",
         "/scope", "/scope https://t.example", "/scope -", "/provider", "/provider ftp://bad key",
         "/provider https://x.example/v1 test-key", "/provider",
         "/effort", "/effort high", "/effort bogus", "/effort off",
@@ -1809,6 +2035,7 @@ def selftest() -> None:
         "set with /scope <text>, clear with /scope -", "scope: cleared", "effort: high", "effort: invalid 'bogus'", "no saved sessions",
         "session not found: 1", "[  1] m1", "model: no [9]", "model: other", "orchestrator: off",
         "updated, restart qwm", "unknown command: /nope",
+        "usage · session ", "tokens    0 total",
         "set with /provider <url> <key>", "provider: invalid URL 'ftp://bad'",
         "provider: https://x.example/v1 · saved to", "provider: https://x.example/v1 · key set",
     ):
