@@ -1,6 +1,21 @@
 Changelog
 =========
 
+0.2.0 - 2026-12-13
+------------------
+added
+  - scanner stages run candidates concurrently (QWM_CONCURRENCY, default 4) with a live
+    "done/total · running" status line; output files keep the candidate order
+  - orchestrator delegate accepts {"tasks": [...]} and runs up to 5 sub-agents at once
+  - each sub-agent output line is tagged (│1, │2); start/done lines show the running count
+  - confirmations are serialized and own the terminal: other tasks stay buffered while a
+    prompt is open, so the question is never overwritten
+  - a prefixed writer holds partial streamed lines until a newline: no torn lines
+changed
+  - tools.run takes an output sink, so sub-agent bash output and diffs stay inside their tag
+  - report --verify-patch copies and test commands run through asyncio.to_thread
+  - selftests: concurrency peaks, order preservation, prompt isolation, line atomicity
+
 0.1.1 - 2026-12-13
 ------------------
 fixed

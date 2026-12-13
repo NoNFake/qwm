@@ -135,6 +135,7 @@ Config (.env or environment)
   QWM_POC_TIMEOUT     PoC run timeout in seconds (default: 60, 0 = off)
   QWM_TEST_TIMEOUT    patch-verification test command timeout (default: 300)
   QWM_MAX_CANDIDATES  max candidates per scanner stage (default: 0 = no limit)
+  QWM_CONCURRENCY     max tasks in flight: scanner candidates and delegate tasks (default: 4)
   QWM_SANDBOX         PoC sandbox: auto (default), bwrap, unshare, require, off
   QWM_STREAM_TIMEOUT  total stream timeout in seconds (default: 600, 0 = off)
   QWM_STREAM_READ_TIMEOUT  max silence between chunks (default: 180, 0 = off)
@@ -195,6 +196,25 @@ sub-agent. Both are saved in `~/.config/qwm/prefs.json` and reused; Shift+Tab
 opens the list when nothing is saved yet. In orchestrator mode `/model` is not
 used. The mode itself starts off on every start.
 
+Parallelism
+-----------
+QWM_CONCURRENCY bounds how many tasks run at once (default 4). Parallel work is explicit, so
+nothing guesses whether two calls depend on each other.
+
+  scanner      triage, poc and report handle candidates concurrently. The status line shows
+               done/total and how many are running; candidates.json, triage.json and
+               verified.json keep the candidate order whatever order the calls finish in.
+  delegate     the orchestrator can hand several independent tasks to sub-agents in one call:
+               {"tasks": ["...", "..."]} (up to 5). Each task has its own context; its output
+               is prefixed with │1, │2 and complete lines are written atomically, so two tasks
+               never interleave inside a line. Start/done lines show how many tasks are running.
+               Confirmations are asked one at a time; while a prompt is open the other tasks stay
+               buffered, so the question is never overwritten.
+
+Tool calls inside one model reply are still executed in order, and write_file, replace and bash
+are not run in parallel with each other. A rate-limited provider shows up as per-candidate
+errors; lower QWM_CONCURRENCY if that happens.
+
 Tools
 -----
   read_file <path>    read a file from the working tree; no confirmation
@@ -247,3 +267,7 @@ the whole slice -> triage -> poc -> report pipeline with a fake model. CI
 (.github/workflows/ci.yml) runs the five selftests on Linux (3.13, 3.14) and macOS (3.13),
 lints with ruff, then builds the wheel, checks that prompt/ is inside it and runs qwm from the
 installed wheel. Release notes are in CHANGELOG.
+
+Changelog
+---------
+ https://raw.githubusercontent.com/NoNFake/qwm/refs/heads/main/CHANGELOG
