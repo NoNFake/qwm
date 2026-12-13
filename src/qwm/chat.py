@@ -95,6 +95,11 @@ def _num_env(name: str, default: float) -> float | None:
         return default
 
 
+def _conc() -> int:
+    """QWM_CONCURRENCY bounds tasks in flight (scanner candidates, sub-agents); default 4."""
+    return max(1, int(_num_env("QWM_CONCURRENCY", 4) or 4))
+
+
 def _timeout() -> aiohttp.ClientTimeout:
     # a stream can legitimately run for minutes; sock_read is the stall guard
     return aiohttp.ClientTimeout(

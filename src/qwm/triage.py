@@ -3,12 +3,13 @@
 Reads .qwm/candidates.json, keeps only CANDIDATE verdicts in .qwm/triage.json.
 Usage: python -m qwm.triage [--model M] [--effort E]
 """
-import argparse, asyncio, json, os, re, tempfile, uuid
+import argparse, asyncio, contextlib, io, json, os, re, tempfile, uuid
 from pathlib import Path
 
 import aiohttp
 
-from .chat import EFFORT, MODEL, Reply, _effort, _num_env, stream
+from .chat import EFFORT, MODEL, Reply, _conc, _effort, _num_env, stream
+from .progress import Progress
 
 SYSTEM = """You are a security triage agent. You see one code slice and decide whether untrusted input reaches a dangerous sink, or an authz/IDOR gap exists.
 Reply with strict JSON only: no markdown, no prose, no code fences.
@@ -100,26 +101,39 @@ async def run(cands: list[dict], model: str, effort: str, out_path: Path | None 
     if own:
         session_cm = aiohttp.ClientSession(trust_env=True)
         session = await session_cm.__aenter__()
-    kept, failed, stats = [], 0, {"cost": 0.0}
-    try:
-        for cand in cands:
+    failed, stats = 0, {"cost": 0.0}
+    results: list[dict | None] = [None] * len(cands)
+    progress = Progress("triage", len(cands))
+    sem = asyncio.Semaphore(_conc())
+
+    async def one(i: int, cand: dict) -> None:
+        nonlocal failed
+        async with sem:
+            progress.start()
             try:
                 v = await _verdict(session, cand, model, effort, stream_fn, stats)
             except Exception as e:  # one failed call must not throw away the whole run
                 failed += 1
-                print(f"error {cand['id']}: {e}")
-                continue
+                progress.line(f"error {cand.get('id', '?')}: {e}")
+                return
+            finally:
+                progress.finish()
             if v["verdict"] == "CANDIDATE":
-                kept.append({**cand, **v})
+                results[i] = {**cand, **v}
             # written after each decision, so a kill keeps the finished verdicts; a run that decides
             # nothing (wrong key, no network) leaves the previous file alone
             if out_path is not None:
-                _write(out_path, kept)
+                _write(out_path, [r for r in results if r])
+
+    try:
+        await asyncio.gather(*(one(i, c) for i, c in enumerate(cands)))
     finally:
+        progress.close()
         if own:
             await session_cm.__aexit__(None, None, None)
     if out_path is not None and not cands:
-        _write(out_path, kept)  # nothing to triage: an old file must not stay
+        _write(out_path, [])  # nothing to triage: an old file must not stay
+    kept = [r for r in results if r]
     print(f"total {len(cands)} / kept {len(kept)} / dropped {len(cands) - len(kept)} / errors {failed} · ${stats['cost']:.4f}")
     return kept
 
@@ -148,7 +162,11 @@ def selftest() -> None:
     async def go():
         return await run(cands, "fake-model", "", None, session=object(), stream_fn=fake_stream)
 
-    kept = asyncio.run(go())
+    os.environ["QWM_CONCURRENCY"] = "1"  # the queue below is order-sensitive
+    try:
+        kept = asyncio.run(go())
+    finally:
+        os.environ.pop("QWM_CONCURRENCY", None)
     assert [k["id"] for k in kept] == ["b"], kept
     assert kept[0]["vuln_type"] == "path_traversal" and kept[0]["taint_path"]
     assert len(calls) == 6, calls  # DROP, CANDIDATE, bad+retry, bad+retry(invalid_json DROP)
@@ -190,6 +208,43 @@ def selftest() -> None:
         # empty input clears it
         asyncio.run(run([], "fake-model", "", out, session=object(), stream_fn=dead_stream))
         assert json.loads(out.read_text(encoding="utf-8")) == []
+
+        # candidates run concurrently: QWM_CONCURRENCY bounds the calls in flight, results keep input order
+        peak = live = 0
+
+        async def slow_stream(session, messages, **kw):
+            nonlocal peak, live
+            live += 1
+            peak = max(peak, live)
+            await asyncio.sleep(0.05)
+            live -= 1
+            return Reply(good_drop, [], None, 0.0, 0.0)
+
+        os.environ["QWM_CONCURRENCY"] = "2"
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                kept = asyncio.run(run(cands, "fake-model", "", None, session=object(), stream_fn=slow_stream))
+        finally:
+            os.environ.pop("QWM_CONCURRENCY", None)
+        assert peak == 2 and kept == [], (peak, kept)
+        assert "\r" not in buf.getvalue(), repr(buf.getvalue())  # a piped run never draws the live line
+
+        # a later candidate finishing first must not reorder the output file
+        order_cands = [dict(cands[0], id="x", line=3), dict(cands[0], id="y", line=5)]
+
+        async def order_stream(session, messages, **kw):
+            if json.loads(messages[1]["content"])["file_line"].endswith(":3"):
+                await asyncio.sleep(0.05)
+            return Reply(good_cand, [], None, 0.0, 0.0)
+
+        out2 = Path(d) / "order.json"
+        os.environ["QWM_CONCURRENCY"] = "2"
+        try:
+            kept = asyncio.run(run(order_cands, "fake-model", "", out2, session=object(), stream_fn=order_stream))
+        finally:
+            os.environ.pop("QWM_CONCURRENCY", None)
+        assert [k["id"] for k in kept] == ["x", "y"] == [k["id"] for k in json.loads(out2.read_text(encoding="utf-8"))]
     print("selftest ok")
 
 

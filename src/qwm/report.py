@@ -11,7 +11,8 @@ from pathlib import Path
 import aiohttp
 
 from . import poc
-from .chat import EFFORT, MODEL, Reply, _effort, stream
+from .chat import EFFORT, MODEL, Reply, _conc, _effort, stream
+from .progress import Progress
 from .triage import _cap, _valid_cand
 from .tools import _SECRET_ENV
 
@@ -114,14 +115,15 @@ async def _verify_patch(cand: dict, patch: str, repo: Path, python: str | None, 
     """Apply the patch to a copy and re-run the PoC there: closed means the canary is gone."""
     check = {"closed": None, "tests": None}
     with tempfile.TemporaryDirectory() as d:
-        if (dst := _patched(repo, patch, Path(d))) is None:
+        if (dst := await asyncio.to_thread(_patched, repo, patch, Path(d))) is None:
             return check
         out, _ = await poc._run(cand["poc"], dst, python, cand.get("lang", "python"))
         # shortcut: "closed" only means the canary is gone; a patch that breaks the target also passes
         # -> require the test command, or compare the patched output with the original
         check["closed"] = f"CANARY={cand['canary']}" not in out
         if test_cmd:
-            check["tests"] = _tests(test_cmd, dst)
+            # the test command can run for minutes: keep the event loop free for the other reports
+            check["tests"] = await asyncio.to_thread(_tests, test_cmd, dst)
     return check
 
 
@@ -229,36 +231,50 @@ async def run(cands: list[dict], repo: Path, model: str, effort: str, out_dir: P
         session_cm = aiohttp.ClientSession(trust_env=True)
         session = await session_cm.__aenter__()
     out_dir.mkdir(parents=True, exist_ok=True)
-    written, entries, failed, stats = [], [], 0, {"cost": 0.0}
-    try:
-        for cand in cands:
-            if not _valid_cand(cand):
-                failed += 1
-                print(f"error {cand.get('id', '?') if isinstance(cand, dict) else '?'}: malformed candidate")
-                continue
+    failed, stats = 0, {"cost": 0.0}
+    results: list[tuple[Path, dict] | None] = [None] * len(cands)
+    progress = Progress("report", len(cands))
+    sem = asyncio.Semaphore(_conc())
+
+    async def one(i: int, cand: dict) -> None:
+        nonlocal failed
+        async with sem:
+            progress.start()
             try:
-                r = await _assess(session, cand, model, effort, stream_fn, stats)
-                applies = _applies(r["patch"], repo)
-                cvss = _cvss(r.get("cvss"))
-                check = None
-                if verify and applies and cand.get("poc") and cand.get("canary"):
-                    try:
-                        check = await _verify_patch(cand, r["patch"], repo, python, test_cmd)
-                    except Exception as e:  # a failed copy or PoC run must not end the report run
-                        print(f"verify error {cand['id']}: {e}")
-                path = out_dir / f"{cand['id']}_{_slug(cand['vuln_type'])}.md"
-                path.write_text(_markdown(cand, r, applies, cvss, check), encoding="utf-8")
-                written.append(path)
-                entries.append({"rule": cand["rule"], "severity": r["severity"], "summary": r["summary"],
-                                "file": cand["file"], "line": cand["line"], "cvss": cvss[0] if cvss else ""})
-                closed = "" if check is None else " · closed" if check["closed"] else " · still open"
-                print(f"report {path} · {r['severity']} · patch {'applies' if applies else 'not verified'}{closed}")
-            except Exception as e:  # one bad reply must not throw away the whole run
-                failed += 1
-                print(f"error {cand.get('id', '?')}: {e}")
+                if not _valid_cand(cand):
+                    failed += 1
+                    progress.line(f"error {cand.get('id', '?') if isinstance(cand, dict) else '?'}: malformed candidate")
+                    return
+                try:
+                    r = await _assess(session, cand, model, effort, stream_fn, stats)
+                    applies = await asyncio.to_thread(_applies, r["patch"], repo)
+                    cvss = _cvss(r.get("cvss"))
+                    check = None
+                    if verify and applies and cand.get("poc") and cand.get("canary"):
+                        try:
+                            check = await _verify_patch(cand, r["patch"], repo, python, test_cmd)
+                        except Exception as e:  # a failed copy or PoC run must not end the report run
+                            progress.line(f"verify error {cand['id']}: {e}")
+                    path = out_dir / f"{cand['id']}_{_slug(cand['vuln_type'])}.md"
+                    path.write_text(_markdown(cand, r, applies, cvss, check), encoding="utf-8")
+                    results[i] = (path, {"rule": cand["rule"], "severity": r["severity"], "summary": r["summary"],
+                                         "file": cand["file"], "line": cand["line"], "cvss": cvss[0] if cvss else ""})
+                    closed = "" if check is None else " · closed" if check["closed"] else " · still open"
+                    progress.line(f"report {path} · {r['severity']} · patch {'applies' if applies else 'not verified'}{closed}")
+                except Exception as e:  # one bad reply must not throw away the whole run
+                    failed += 1
+                    progress.line(f"error {cand.get('id', '?')}: {e}")
+            finally:
+                progress.finish()
+
+    try:
+        await asyncio.gather(*(one(i, c) for i, c in enumerate(cands)))
     finally:
+        progress.close()
         if own:
             await session_cm.__aexit__(None, None, None)
+    written = [r[0] for r in results if r]
+    entries = [r[1] for r in results if r]
     _sarif(entries, out_dir / "report.sarif")
     print(f"total {len(cands)} / written {len(written)} / errors {failed} · ${stats['cost']:.4f}")
     return written
@@ -293,8 +309,12 @@ def selftest() -> None:
             return Reply(replies.pop(0), [], {"opencode": {"allowance": 0.01}}, 0.0, 0.0)
 
         cands = [cand, {**cand, "id": "ff00ff00"}, {**cand, "id": "cc00cc00"}, {**cand, "id": "dead0000"}]
-        written = asyncio.run(run(cands, repo, "fake-model", "", Path(d) / "reports", verify=True,
-                                  session=object(), stream_fn=fake_stream))
+        os.environ["QWM_CONCURRENCY"] = "1"  # the reply queue below is order-sensitive
+        try:
+            written = asyncio.run(run(cands, repo, "fake-model", "", Path(d) / "reports", verify=True,
+                                      session=object(), stream_fn=fake_stream))
+        finally:
+            os.environ.pop("QWM_CONCURRENCY", None)
         assert [p.name for p in written] == [
             "ab12cd34_Code_Injection_eval.md", "ff00ff00_Code_Injection_eval.md", "cc00cc00_Code_Injection_eval.md",
         ], written
@@ -323,6 +343,28 @@ def selftest() -> None:
             pass
         else:
             raise AssertionError("missing fields accepted")
+
+        # reports run concurrently: QWM_CONCURRENCY bounds the calls, the output keeps input order
+        peak = live = 0
+
+        async def slow_stream(session, messages, **kw):
+            nonlocal peak, live
+            live += 1
+            peak = max(peak, live)
+            await asyncio.sleep(0.05)
+            live -= 1
+            line = json.loads(messages[1]["content"])["line"]
+            return Reply(json.dumps({"severity": "High", "summary": f"finding {line}", "patch": fixed, "cvss": cvss}),
+                         [], None, 0.0, 0.0)
+
+        three = [{**cand, "id": f"p{i}", "line": i} for i in (3, 5, 7)]
+        os.environ["QWM_CONCURRENCY"] = "2"
+        try:
+            written = asyncio.run(run(three, repo, "fake-model", "", Path(d) / "parallel", session=object(),
+                                      stream_fn=slow_stream))
+        finally:
+            os.environ.pop("QWM_CONCURRENCY", None)
+        assert peak == 2 and [p.name.split("_")[0] for p in written] == ["p3", "p5", "p7"], (peak, written)
     print("selftest ok")
 
 

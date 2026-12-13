@@ -5,14 +5,15 @@ Each script is shown and confirmed before it runs; --yes skips the confirmation.
 The run is sandboxed with bwrap (no network, repository read-only) when available; QWM_SANDBOX=off disables it.
 Usage: python -m qwm.poc [--model M] [--effort E] [--repo .] [--python VENV_PYTHON] [--yes]
 """
-import argparse, asyncio, contextlib, json, os, re, secrets, shutil, sys, tempfile
+import argparse, asyncio, contextlib, io, json, os, re, secrets, shutil, sys, tempfile
 from pathlib import Path
 
 import aiohttp
 
 from . import confirm
-from .chat import EFFORT, MODEL, Reply, _effort, stream
+from .chat import EFFORT, MODEL, Reply, _conc, _effort, stream
 from .tools import MAX_OUT, _SECRET_ENV, _kill_group, _num_env
+from .progress import Progress, quiet
 from .triage import _cap, _valid_cand, _write
 
 MAX_TRIES = 3
@@ -229,30 +230,55 @@ async def run(cands: list[dict], repo: Path, model: str, effort: str, out_path: 
     if own:
         session_cm = aiohttp.ClientSession(trust_env=True)
         session = await session_cm.__aenter__()
-    kept, failed, stats = [], 0, {"cost": 0.0}
-    try:
-        for cand in cands:
-            if not _valid_cand(cand):
-                failed += 1
-                print(f"error {cand.get('id', '?') if isinstance(cand, dict) else '?'}: malformed candidate")
-                continue
+    failed, stats = 0, {"cost": 0.0}
+    results: list[dict | None] = [None] * len(cands)
+    progress = Progress("poc", len(cands))
+    sem = asyncio.Semaphore(_conc())
+    lock = asyncio.Lock()
+    approve_fn = None
+    if approve is not None:
+        async def approve_fn(cand_id, script):  # a PoC is shown and confirmed one at a time
+            async with lock:
+                progress.close()
+                quiet(True)
+                try:
+                    return await approve(cand_id, script)
+                finally:
+                    quiet(False)
+
+    async def one(i: int, cand: dict) -> None:
+        nonlocal failed
+        async with sem:
+            progress.start()
             try:
-                proof = await verify(session, cand, repo, model, effort, python, stream_fn, stats, approve)
-            except Exception as e:  # one failed call must not throw away the whole run
-                failed += 1
-                print(f"error {cand.get('id', '?')}: {e}")
-                continue
-            if proof is None:
-                print(f"discarded {cand['id']}: no canary after {MAX_TRIES} tries")
-                continue
-            kept.append({**cand, **proof})
-            if out_path is not None:  # after each proof, so a kill keeps the finished ones
-                _write(out_path, kept)
+                if not _valid_cand(cand):
+                    failed += 1
+                    progress.line(f"error {cand.get('id', '?') if isinstance(cand, dict) else '?'}: malformed candidate")
+                    return
+                try:
+                    proof = await verify(session, cand, repo, model, effort, python, stream_fn, stats, approve_fn)
+                except Exception as e:  # one failed call must not throw away the whole run
+                    failed += 1
+                    progress.line(f"error {cand.get('id', '?')}: {e}")
+                    return
+                if proof is None:
+                    progress.line(f"discarded {cand['id']}: no canary after {MAX_TRIES} tries")
+                    return
+                results[i] = {**cand, **proof}
+                if out_path is not None:  # after each proof, so a kill keeps the finished ones
+                    _write(out_path, [r for r in results if r])
+            finally:
+                progress.finish()
+
+    try:
+        await asyncio.gather(*(one(i, c) for i, c in enumerate(cands)))
     finally:
+        progress.close()
         if own:
             await session_cm.__aexit__(None, None, None)
     if out_path is not None and not cands:
-        _write(out_path, kept)
+        _write(out_path, [])
+    kept = [r for r in results if r]
     print(f"total {len(cands)} / verified {len(kept)} / discarded {len(cands) - len(kept)} / errors {failed} · ${stats['cost']:.4f}")
     return kept
 
@@ -307,8 +333,12 @@ def selftest() -> None:
         assert shown and "target.run" in shown[0], shown
         # the run writes only the verified ones
         out = Path(d) / "verified.json"
-        kept = asyncio.run(run([cand, {**cand, "id": "t2"}], repo, "fake-model", "", out, session=object(),
-                                 stream_fn=stream_of("good", "crash", "wrong", "crash")))
+        os.environ["QWM_CONCURRENCY"] = "1"  # the queue below is order-sensitive
+        try:
+            kept = asyncio.run(run([cand, {**cand, "id": "t2"}], repo, "fake-model", "", out, session=object(),
+                                     stream_fn=stream_of("good", "crash", "wrong", "crash")))
+        finally:
+            os.environ.pop("QWM_CONCURRENCY", None)
         saved = json.loads(out.read_text(encoding="utf-8"))
         assert [k["id"] for k in kept] == ["t1"] and [k["id"] for k in saved] == ["t1"], (kept, saved)
         # the keys never reach the script
@@ -358,6 +388,58 @@ def selftest() -> None:
             shutil.which = real_which
             os.environ.pop("QWM_SANDBOX", None)
         assert _script("```python\nprint(1)\n```") == "print(1)" and _script("print(2)") == "print(2)"
+        # candidates run concurrently: PoCs execute in parallel and keep the input order
+        peak = live = 0
+
+        async def slow_stream(session, messages, **kw):
+            nonlocal peak, live
+            live += 1
+            peak = max(peak, live)
+            await asyncio.sleep(0.05)
+            live -= 1
+            p = json.loads(messages[1]["content"])
+            script = 'import target\nprint("CANARY=" + target.run(repr(%s)))' % json.dumps(p["canary"])
+            return Reply("```python\n" + script + "\n```", [], None, 0.0, 0.0)
+
+        os.environ["QWM_CONCURRENCY"] = "2"
+        try:
+            kept = asyncio.run(run([cand, {**cand, "id": "t3"}, {**cand, "id": "t4"}], repo, "fake-model", "",
+                                   None, session=object(), stream_fn=slow_stream))
+        finally:
+            os.environ.pop("QWM_CONCURRENCY", None)
+        assert peak == 2 and [k["id"] for k in kept] == ["t1", "t3", "t4"], (peak, kept)
+
+        # interactive approvals never overlap: two PoCs are shown one at a time
+        shown, live_approve, peak_approve = [], 0, 0
+
+        async def slow_approve(cand_id, script):
+            nonlocal live_approve, peak_approve
+            live_approve += 1
+            peak_approve = max(peak_approve, live_approve)
+            await asyncio.sleep(0.02)
+            live_approve -= 1
+            shown.append(cand_id)
+            return True
+
+        os.environ["QWM_CONCURRENCY"] = "2"
+        try:
+            kept = asyncio.run(run([cand, {**cand, "id": "t5"}], repo, "fake-model", "", None, session=object(),
+                                   stream_fn=stream_of("good", "good"), approve=slow_approve))
+        finally:
+            os.environ.pop("QWM_CONCURRENCY", None)
+        assert peak_approve == 1 and [k["id"] for k in kept] == ["t1", "t5"], (peak_approve, kept, shown)
+
+        # a confirmation prompt owns the terminal: stage output is held until the answer
+        from .progress import Progress, quiet
+        held = io.StringIO()
+        with contextlib.redirect_stdout(held):
+            progress = Progress("t", 2)
+            quiet(True)
+            progress.line("held line")
+            assert "held line" not in held.getvalue()
+            quiet(False)
+        assert "held line" in held.getvalue()
+
         # end to end: slice -> triage -> poc -> report, one fake model answers all four stages
         from . import slice as sl
         from .report import run as report_run
