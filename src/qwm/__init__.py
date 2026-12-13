@@ -566,6 +566,42 @@ async def turn(
             )
 
 
+_COMPACT_PROMPT = (
+    "Summarize this conversation concisely for continuation in the same session. "
+    "Include: user goal, verified facts/findings, exact file paths read or changed, "
+    "commands run and their outcomes, and open next steps. Plain text only."
+)
+_HANDOFF_PROMPT = (
+    "Write a concise handoff brief for a fresh session continuing this work. "
+    "Include: current state, relevant exact file paths and symbols, verified facts/constraints, "
+    "and concrete next steps. Plain text only."
+)
+
+
+async def _summarize(session, messages: list[dict], sid: str, model: str, stats: dict, instruction: str) -> str:
+    """Summarize messages with tools disabled; trim a local copy on context overflow."""
+    req = [dict(m) for m in messages]
+    while True:
+        try:
+            reply = await stream(
+                session,
+                [*req, {"role": "user", "content": instruction}],
+                tools=None,
+                sid=sid,
+                model=model,
+                effort=stats.get("effort"),
+                emit=lambda *_: None,
+            )
+            break
+        except Exception as e:
+            if _full_context(e) and _drop_oldest(req) > 0:
+                continue
+            raise
+    _add_usage(stats, reply.usage, reply.model)
+    clean, _ = _dsml(reply.text)
+    return clean.strip()
+
+
 SESSIONS_DIR = Path.cwd() / ".qwm" / "sessions"
 COMMANDS = {
     "/model": "pick a model or switch to <n|name>",
@@ -576,6 +612,8 @@ COMMANDS = {
     "/session": "pick or load a saved session",
     "/auto": "toggle auto-approve for tools",
     "/usage": "context window fill, session tokens, cache hit, cost",
+    "/compact": "summarize conversation in place to free context",
+    "/handoff": "summarize into a fresh session for the next task",
     "/update": "upgrade qwm to latest version",
     "/new": "start a new chat",
     "/clear": "start fresh session",
@@ -593,6 +631,8 @@ USAGE = {
     "/session": "/session [n|id]    load a saved session; bare /session opens the picker",
     "/auto": "/auto                 toggle tool auto-approve",
     "/usage": "/usage                context window fill, session tokens, cache hit, cost",
+    "/compact": "/compact [focus]    summarize this session in place; optional focus instruction",
+    "/handoff": "/handoff [goal]     carry a brief into a fresh session; optional next goal",
     "/update": "/update             upgrade qwm to the latest version",
     "/new": "/new                   start a new chat; same as /clear",
     "/clear": "/clear               start a fresh session",
@@ -1150,6 +1190,53 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
             return ""
         if text == "/usage":
             print(f"\033[2m{_usage_panel(stats, model, sid, stats['effort'])}\033[0m")
+            return ""
+        if text in ("/compact", "/handoff") or text.startswith(("/compact ", "/handoff ")):
+            cmd, _, arg = text.partition(" ")
+            arg = arg.strip()
+            is_handoff = cmd == "/handoff"
+            if len(messages) <= len(base):
+                print("handoff: nothing to hand off" if is_handoff else "compact: nothing to compact")
+                return ""
+            prompt = (
+                _HANDOFF_PROMPT + (f"\nGoal for the next session: {arg}" if arg else "")
+                if is_handoff
+                else _COMPACT_PROMPT + (f"\nFocus: {arg}" if arg else "")
+            )
+            try:
+                summary = await _summarize(session, messages, sid, model, stats, prompt)
+            except Exception as e:
+                print(f"* {e}")
+                return ""
+            if not summary:
+                print("handoff: empty brief, session unchanged" if is_handoff else "compact: empty summary, history unchanged")
+                return ""
+            if is_handoff:
+                old_sid = sid
+                sid = uuid.uuid4().hex
+                _reset_usage(stats)
+                brief = f"Handoff from session {old_sid[:8]}:\n\n{summary}" + (f"\n\nGoal: {arg}" if arg else "")
+                messages = [
+                    *base,
+                    {"role": "user", "content": brief},
+                    {"role": "assistant", "content": "Handoff loaded. Ready to continue."},
+                ]
+                note = f"handoff: {old_sid[:8]} -> {sid[:8]} (new session)"
+            else:
+                before = len(messages) - len(base)
+                messages = [
+                    *base,
+                    {"role": "user", "content": "[compacted conversation summary]"},
+                    {"role": "assistant", "content": summary},
+                ]
+                stats["last"] = 0
+                note = f"compacted {before} msgs -> 2"
+            try:
+                _save_session(sid, model, messages, bool(base))
+            except OSError as e:
+                print(f"* session not saved: {e}")
+            print(summary)
+            print(f"\033[2m{note}\033[0m")
             return ""
         if text in ("/clear", "/new"):
             messages = list(base)

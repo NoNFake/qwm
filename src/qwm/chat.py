@@ -4,13 +4,117 @@ from pathlib import Path
 import aiohttp
 
 
-View your email addresses
 
 DEFAULT_BASE = "https://opencode.ai/inference/go/openai/v1"
 BASE   = os.getenv("QWM_BASE_URL", DEFAULT_BASE)
 MODEL  = os.getenv("QWM_MODEL", "deepseek-v4.1-flash")
-EFFORT = os.getenv("QWM_EFFORT", "").strip().lower()
-EFFORT = "" if EFFORT in ("none", "default") else EFFORT
+
+
+def _cache_dir() -> Path:
+    """Metadata cache (models.dev, ratings, update check) is not project state: keep it out of .qwm."""
+    base = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache") / "qwm"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return base
+
+
+def _effort(value: str) -> str:
+    """Normalise an effort word; "" means provider default."""
+    v = (value or "").strip().lower()
+    return "" if v in ("", "off", "default", "none") else v
+
+
+EFFORT = _effort(os.getenv("QWM_EFFORT", ""))
+
+
+def _tok(n) -> str:
+    """Compact token count: 999, 1.2k, 43.2k, 327k, 1.0M, 42.99M."""
+    n = max(0, int(n or 0))
+    if n < 1000:
+        return str(n)
+    if n < 1_000_000:
+        return f"{n / 1000:.1f}k".replace(".0k", "k")
+    v = f"{n / 1_000_000:.2f}".rstrip("0").rstrip(".")
+    return (v if "." in v else v + ".0") + "M"
+
+
+def _pct(used: int, lim: int) -> str:
+    if not lim:
+        return "—"
+    p = used * 100 / lim
+    return "<1" if 0 < p < 1 else f"{p:.0f}"
+
+
+_MD_CACHE: tuple[tuple[str, int, int] | None, dict] = (None, {})
+
+
+def _cached_md() -> dict:
+    """models.dev JSON from the local cache, cached in memory until the file changes."""
+    global _MD_CACHE
+    cp = _cache_dir() / "cache_models.json"
+    try:
+        st = cp.stat()
+    except OSError:
+        return {}
+    sig = (str(cp), st.st_mtime_ns, st.st_size)
+    if _MD_CACHE[0] == sig:
+        return _MD_CACHE[1]
+    try:
+        data = json.loads(cp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    _MD_CACHE = (sig, data)
+    return data
+
+
+def _md_info(md: dict, mid: str) -> dict:
+    """models.dev metadata for mid: opencode providers first, then matching/any other provider."""
+    if not isinstance(md, dict) or not mid:
+        return {}
+    prov_hint, _, short = mid.partition("/")
+    order: list[str] = ["opencode-go", "opencode"]
+    if short and prov_hint not in order:
+        order.append(prov_hint)
+    else:
+        short = mid
+    for prov in order:
+        models = (md.get(prov) or {}).get("models") or {}
+        if isinstance(models, dict) and isinstance(info := models.get(mid) or models.get(short), dict):
+            return info
+    for prov, pdata in md.items():
+        if prov in order or not isinstance(pdata, dict):
+            continue
+        models = pdata.get("models") or {}
+        if isinstance(models, dict) and isinstance(info := models.get(mid) or models.get(short), dict):
+            return info
+    return {}
+
+
+def _usage_cost(usage: dict | None, model: str = "") -> tuple[float, float, str]:
+    """Return (allowance_cost, list_cost, billing_source); estimate from models.dev when opencode is absent."""
+    u = usage or {}
+    if o := u.get("opencode") or {}:
+        return float(o.get("allowance") or 0), float(o.get("list_cost") or 0), str(o.get("billing_source") or "")
+    if not u or not model:
+        return 0.0, 0.0, ""
+    cost = _md_info(_cached_md(), model).get("cost") or {}
+    pin, pout = cost.get("input"), cost.get("output")
+    if pin is None and pout is None:
+        return 0.0, 0.0, ""
+    inp = int(u.get("prompt_tokens") or 0)
+    out = int(u.get("completion_tokens") or 0)
+    cached = int((u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+    pcache = cost.get("cache_read")
+    if pcache is not None and cached > 0:
+        uncached = max(0, inp - cached)
+        est = (uncached * float(pin or 0) + cached * float(pcache) + out * float(pout or 0)) / 1_000_000
+    else:
+        est = (inp * float(pin or 0) + out * float(pout or 0)) / 1_000_000
+    return est, est, "est"
 
 
 @dataclass
@@ -27,7 +131,6 @@ class Reply:
 
     def line(self, session_cost: float = 0.0, ctx_limit: int = 0) -> str:
         u = self.usage or {}
-        o = u.get("opencode", {})
         inp = u.get("prompt_tokens", 0)
         out = u.get("completion_tokens", 0)
         gen = self.elapsed - self.ttft
@@ -36,8 +139,8 @@ class Reply:
         think = u.get("completion_tokens_details", {}).get("reasoning_tokens", 0)
         cache = u.get("prompt_tokens_details", {}).get("cached_tokens", 0)
         lim = ctx_limit or int(os.getenv("QWM_CONTEXT_LIMIT", "0"))
-        ctx = f"ctx {inp}/{lim} ({inp * 100 // lim}%)" if lim > 0 else f"ctx {inp}"
-        cost = o.get("allowance", 0)
+        ctx = f"ctx {_tok(inp)}/{_tok(lim)} ({_pct(inp, lim)}%)" if lim > 0 else f"ctx {_tok(inp)}"
+        cost, list_cost, bill = _usage_cost(self.usage, self.model)
         sum_s = f" (sum ${session_cost:.4f})" if session_cost > 0 else ""
         tag = f"{self.model} ({self.effort})" if self.effort else self.model
 
@@ -45,8 +148,8 @@ class Reply:
             f"{tag} · {self.elapsed:.1f}s · {out} out ({think} reasoning)"
             f" · {ctx} · cache {cache}"
             f" · {speed:.0f} tok/s · ttft {self.ttft:.1f}s"
-            f" · ${cost:.6f} (${o.get('list_cost', 0):.6f}){sum_s}"
-            f" · {o.get('billing_source', '?')}"
+            f" · ${cost:.6f} (${list_cost:.6f}){sum_s}"
+            f" · {bill or '?'}"
         )
 
 
@@ -77,6 +180,11 @@ def _num_env(name: str, default: float) -> float | None:
         return float(raw)
     except ValueError:
         return default
+
+
+def _conc() -> int:
+    """QWM_CONCURRENCY bounds tasks in flight (scanner candidates, sub-agents); default 4."""
+    return max(1, int(_num_env("QWM_CONCURRENCY", 4) or 4))
 
 
 def _timeout() -> aiohttp.ClientTimeout:
@@ -204,6 +312,13 @@ def feed(chunk: dict, text: list, think: list, calls: dict, emit=_print) -> None
             if fn.get("arguments"):
                 slot["function"]["arguments"] += fn["arguments"]
 
+def _headers(key: str, sid: str) -> dict[str, str]:
+    hdrs = {"Authorization": f"Bearer {key}", "User-Agent": "qwm"}
+    if "opencode.ai" in BASE:
+        hdrs["x-opencode-session"] = sid
+    return hdrs
+
+
 async def stream(
         session,
         messages,
@@ -221,7 +336,7 @@ async def stream(
     responses = _use_responses()
     eff = effort if effort is not None else EFFORT
     t = os.getenv("QWM_TEMP") if temp is None else temp
-    max_tok = int(os.getenv("QWM_MAX_TOKENS", "4096"))
+    max_tok = int(_num_env("QWM_MAX_TOKENS", 4096) or 4096)
 
     if responses:
         instr, inp, r_tools = _to_responses(messages, tools)
@@ -256,11 +371,7 @@ async def stream(
             payload["tools"] = tools
         endpoint = f"{BASE}/chat/completions"
 
-    headers = {
-        "Authorization": f"Bearer {key}",
-        "User-Agent": "qwm",
-        "x-opencode-session": sid,
-    }
+    headers = _headers(key, sid)
 
 
     t0 = time.monotonic()
@@ -299,6 +410,11 @@ async def stream(
                             msg = f"{r.status} {e.get('code') or e.get('type') or ''}: {e.get('message')}"
                         except (ValueError, KeyError):
                             msg = f"{r.status}: {body[:300]}"
+                        low = msg.lower()
+                        if "temperature" in payload and "temperature" in low and ("unsupported" in low or "not supported" in low):
+                            # some models reject the parameter; the same request works without it
+                            payload.pop("temperature")
+                            continue
                         raise RuntimeError(msg)
 
 
@@ -367,7 +483,7 @@ async def stream(
 
 
 async def _cached_json(session, url: str, cache_name: str, headers: dict | None = None, ttl: int = 86400):
-    cp = Path.cwd() / ".qwm" / cache_name
+    cp = _cache_dir() / cache_name
     if cp.is_file() and time.time() - cp.stat().st_mtime < ttl:
         try:
             return json.loads(cp.read_text(encoding="utf-8"))
@@ -430,7 +546,7 @@ async def _aa_scores(session, ids: list[str]) -> dict[str, float]:
                 if x.get("slug") and (x.get("evaluations") or {}).get("artificial_analysis_intelligence_index") is not None
             }
 
-    cp = Path.cwd() / ".qwm" / "cache_aa_web.json"
+    cp = _cache_dir() / "cache_aa_web.json"
     if cp.is_file() and time.time() - cp.stat().st_mtime < 86400:
         try:
             return json.loads(cp.read_text(encoding="utf-8"))
@@ -500,7 +616,7 @@ async def list_models(session) -> list[dict]:
 
     out: list[dict] = []
     for mid in ids:
-        info = meta.get(mid, {})
+        info = _md_info(md, mid)
         cost = info.get("cost") or {}
         lim = info.get("limit") or {}
         out.append({

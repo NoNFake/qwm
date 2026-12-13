@@ -163,6 +163,8 @@ Chat commands
   /session [n|id]     pick or load a session; its history is reprinted
   /auto               toggle tool auto-approve (or press 'a' at [y/N/a])
   /usage              context window fill, session tokens, cache hit and cost
+  /compact [focus]    summarize conversation in place to free context; optional focus
+  /handoff [goal]     summarize into a fresh session with optional next goal
   /update             upgrade qwm and print what changed: commits and +additions/-deletions
                       per file, git-pull style, when a newer tag is known
   /new                start a new chat (same as /clear)

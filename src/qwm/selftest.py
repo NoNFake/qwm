@@ -1,0 +1,922 @@
+import asyncio, builtins, contextlib, io, json, os, re, shutil, subprocess, sys, tempfile
+from importlib.metadata import PackageNotFoundError
+from pathlib import Path
+
+
+def selftest() -> None:
+    if not __debug__:
+        raise SystemExit("selftest needs assert, which python -O removes; run without -O")
+    import qwm
+    from qwm import (
+        DEFAULT, SCHEMAS, USAGE, _Prefixed, _SAFE_CWD_KEYS, _add_usage, _bar,
+        _cached_ctx, _clean, _complete_matches, _ctx_from_md, _diff_text,
+        _drop_oldest, _dsml, _esc_hits, _full_context, _home_config,
+        _list_sessions, _load_prefs, _load_system, _merge_usage, _parse_env,
+        _pct, _pick_move, _qwm_ignored, _repo_slug, _reset_usage, _save_env,
+        _save_prefs, _summary, _tok, _toolbar_text, _typed, _update_diff,
+        _usage_panel, _ver, confirm, loop,
+    )
+    from qwm import chat as _chat
+    from qwm.chat import Reply, _headers, _md_info, _norm_usage, _num_env, _to_responses, _usage_cost, feed, stream
+    from qwm.eval import check_case
+    from qwm.tools import MAX_FILE as _mf, _read_text, out_of_scope, run as run_tool, safe
+
+    @contextlib.contextmanager
+    def _piped_stdin():
+        # loop() must take the plain input() path even when the selftest runs in a terminal
+        class _Stdin:
+            def isatty(self):
+                return False
+
+        old, sys.stdin = sys.stdin, _Stdin()
+        try:
+            yield
+        finally:
+            sys.stdin = old
+
+    text, think, calls = [], [], {}
+    feed({"choices": [{"delta": {"reasoning_content": "think"}}]}, text, think, calls, lambda *a: None)
+    feed({"choices": [{"delta": {"content": "hi"}}]}, text, think, calls, lambda *a: None)
+    feed(
+        {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "c1", "function": {"name": "bash", "arguments": '{"cmd":'}}
+        ]}}]},
+        text, think, calls, lambda *a: None,
+    )
+    feed(
+        {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": '"ls"}'}}
+        ]}}]},
+        text, think, calls, lambda *a: None,
+    )
+    assert "".join(text) == "hi"
+    assert "".join(think) == "think"
+    assert json.loads(calls[0]["function"]["arguments"]) == {"cmd": "ls"}
+    # usage from the Responses API is normalised for the footer, and the footer stays readable
+    assert _norm_usage({"input_tokens": 5, "output_tokens": 2})["prompt_tokens"] == 5
+    assert _norm_usage({"prompt_tokens": 5}) == {"prompt_tokens": 5} and _norm_usage(None) is None
+    line = Reply("", [], {"prompt_tokens": 100, "completion_tokens": 10, "opencode": {"allowance": 0.01}},
+                 2.0, 0.5, "m", "high").line(0.5, 1000)
+    assert "m (high)" in line and "ctx 100/1k (10%)" in line and "sum $0.5000" in line, line
+    # context/token helpers: compact numbers, the fill bar, session totals and the /usage panel
+    assert [_tok(n) for n in (0, 999, 1241, 43_210, 327_018, 1_000_000, 42_991_794)] == [
+        "0", "999", "1.2k", "43.2k", "327k", "1.0M", "42.99M"
+    ]
+    assert _bar(0) == "░" * 10 and len(_bar(4)) == 10 and _bar(4).startswith("▓") and _bar(100) == "▓" * 10
+    assert _pct(0, 0) == "—" and _pct(0, 1000) == "0" and _pct(4, 1000) == "<1" and _pct(250, 1000) == "25"
+    st = {"cost": 0.0, "ctx": 1_000_000, "effort": "max", "sub": ""}
+    _add_usage(st, {"prompt_tokens": 43_210, "completion_tokens": 312,
+                    "prompt_tokens_details": {"cached_tokens": 42_700},
+                    "completion_tokens_details": {"reasoning_tokens": 90},
+                    "opencode": {"allowance": 0.0004, "list_cost": 0.0009, "billing_source": "go-plus"}})
+    _add_usage(st, None)  # a call without usage still counts as a round
+    assert st["in"] == 43_210 and st["out"] == 312 and st["cached"] == 42_700 and st["think"] == 90
+    assert st["rounds"] == 2 and st["last"] == 43_210 and st["bill"] == "go-plus"
+    assert abs(st["cost"] - 0.0004) < 1e-9 and abs(st["list"] - 0.0009) < 1e-9
+    session = {"cost": 0.1842, "list": 0.4210, "bill": "go-plus", "ctx": 1_000_000,
+               "in": 42_664_776, "out": 327_018, "cached": 42_064_768, "think": 11_240,
+               "rounds": 214, "last": 43_210, "effort": "max", "sub": ""}
+    bar = _toolbar_text(session)
+    assert "ctx 4%" in bar and "43.2k/1.0M" in bar and "cache 99%" in bar and "42.99M tok" in bar, bar
+    assert "$0.1842" in bar, bar
+    panel = _usage_panel(session, "deepseek-v4.1-flash", "3f2a1c9e", "max")
+    assert "usage · session 3f2a1c · 214 rounds" in panel
+    assert "43,210 / 1,000,000" in panel and "99% hit" in panel and "$0.1842" in panel, panel
+    assert "42,991,794 total" in panel and "go-plus" in panel and "deepseek-v4.1-flash (max)" in panel, panel
+    # sub-agent usage is folded into the session totals, and /clear resets them
+    sub = {"cost": 0.1, "in": 1000, "out": 10, "cached": 900, "think": 0, "list": 0.2, "rounds": 1, "bill": "go-plus"}
+    _merge_usage(st, sub)
+    assert st["in"] == 44_210 and abs(st["cost"] - 0.1004) < 1e-9 and st["rounds"] == 3
+    _reset_usage(st)
+    assert st["in"] == 0 and st["cost"] == 0.0 and st["rounds"] == 0 and st["ctx"] == 1_000_000
+    # the context limit and fallback pricing come from models.dev across providers, not just opencode
+    with tempfile.TemporaryDirectory() as cache:
+        old_cache = os.environ.get("XDG_CACHE_HOME")
+        os.environ["XDG_CACHE_HOME"] = cache
+        try:
+            p = Path(cache) / "qwm" / "cache_models.json"
+            p.parent.mkdir(parents=True)
+            p.write_text(json.dumps({
+                "opencode-go": {"models": {"m1": {"limit": {"context": 128000}}}},
+                "openai": {"models": {"gpt-4o": {"limit": {"context": 128000}, "cost": {"input": 2.5, "output": 10.0}}}},
+            }), encoding="utf-8")
+            assert _cached_ctx("m1") == 128000 and _cached_ctx("nope") == 0
+            assert _cached_ctx("openai/gpt-4o") == 128000
+            assert _md_info({"openai": {"models": {"gpt-4o": {"limit": {"context": 128000}}}}}, "gpt-4o")["limit"]["context"] == 128000
+            assert _ctx_from_md({"opencode": {"models": {"m2": {"limit": {"context": 64000}}}}}, "m2") == 64000
+            c, lc, bill = _usage_cost({"prompt_tokens": 1_000_000, "completion_tokens": 500_000}, "openai/gpt-4o")
+            assert abs(c - 7.5) < 1e-9 and abs(lc - 7.5) < 1e-9 and bill == "est", (c, lc, bill)
+        finally:
+            os.environ.pop("XDG_CACHE_HOME", None) if old_cache is None else os.environ.__setitem__("XDG_CACHE_HOME", old_cache)
+    # x-opencode-session header is only sent to opencode.ai endpoints
+    old_base = _chat.BASE
+    try:
+        _chat.BASE = "https://opencode.ai/inference/go/openai/v1"
+        assert "x-opencode-session" in _headers("k", "s1")
+        _chat.BASE = "https://api.openai.com/v1"
+        assert "x-opencode-session" not in _headers("k", "s1")
+    finally:
+        _chat.BASE = old_base
+    assert safe("README").name == "README"
+    try:
+        safe("../etc/passwd")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("path escape allowed")
+    # metadata caches are not project state: XDG_CACHE_HOME keeps them out of .qwm
+    with tempfile.TemporaryDirectory() as cache:
+        old = os.environ.get("XDG_CACHE_HOME")
+        os.environ["XDG_CACHE_HOME"] = cache
+        try:
+            assert _chat._cache_dir() == Path(cache) / "qwm"
+        finally:
+            os.environ.pop("XDG_CACHE_HOME", None) if old is None else os.environ.__setitem__("XDG_CACHE_HOME", old)
+    # --clean removes generated files and keeps sessions and the audit log
+    with tempfile.TemporaryDirectory() as d, contextlib.chdir(d):
+        q = Path(d) / ".qwm"
+        (q / "sessions").mkdir(parents=True)
+        for name in ("candidates.json", "eval_1.json", "cache_models.json"):
+            (q / name).write_text("x", encoding="utf-8")
+        (q / "audit.jsonl").write_text("x", encoding="utf-8")
+        n, _ = _clean()
+        assert n == 3 and sorted(p.name for p in q.iterdir()) == ["audit.jsonl", "sessions"], list(q.iterdir())
+    # read against a temp file, so the selftest does not depend on the current directory
+    with tempfile.TemporaryDirectory() as d, contextlib.chdir(d):
+        (Path(d) / "pyproject.toml").write_text('[project]\nname = "qwm"\n', encoding="utf-8")
+        out = asyncio.run(run_tool("read_file", {"path": "pyproject.toml", "offset": 1, "limit": 2}, confirm))
+    assert out.splitlines()[:1] == ["[project]"], out
+    # read_file streams and caps; a huge single line must not be read whole
+    with tempfile.TemporaryDirectory() as d:
+        fp = Path(d) / "f.txt"
+        fp.write_text("a\nb\nc\n", encoding="utf-8")
+        assert _read_text(fp, 2, 1) == ("b\n", False)
+        fp.write_text("x" * 40_000, encoding="utf-8")
+        big, cut = _read_text(fp, 1, None)
+        assert cut and len(big) == _mf, (cut, len(big))
+    # scope blocks hosts outside QWM_SCOPE before the command runs
+    keep = os.environ.get("QWM_SCOPE")
+    os.environ["QWM_SCOPE"] = "https://app.example.com/*, staging only, no DoS"
+    try:
+        assert out_of_scope("ls -la; grep -rn example.org .") == []
+        assert out_of_scope("curl -s https://app.example.com/ | head") == []
+        assert out_of_scope("nmap -sV -oN /tmp/n.txt app.example.com") == []
+        assert out_of_scope("curl -x http://127.0.0.1:8080 http://[::1]:80/ http://localhost/x") == []
+        assert out_of_scope("dig +short @8.8.8.8 app.example.com") == []
+        assert out_of_scope("curl -s https://evil.example.org/") == ["evil.example.org"]
+        assert out_of_scope("nmap -sV evil.example.org") == ["evil.example.org"]
+        assert out_of_scope("NMAP -sV evil.example.org") == ["evil.example.org"]
+        assert out_of_scope("subfinder -d example.com") == ["example.com"]
+        assert out_of_scope("ssh deploy@evil.example.org") == ["evil.example.org"]
+        assert out_of_scope("scp f.txt user@evil.example.org:/tmp") == ["evil.example.org"]
+        assert out_of_scope("rsync -a ./ user@evil.example.org:/data") == ["evil.example.org"]
+        assert out_of_scope("curl -x http://proxy.corp:3128 https://app.example.com/") == []
+        assert out_of_scope("curl --proxy=http://proxy.corp:3128 https://app.example.com/") == []
+    finally:
+        os.environ["QWM_SCOPE"] = keep or ""
+        if keep is None:
+            del os.environ["QWM_SCOPE"]
+    os.environ["QWM_SCOPE"] = "*.example.com"
+    assert out_of_scope("nmap a.b.example.com") == []
+    assert out_of_scope("nmap example.com") == ["example.com"]
+    os.environ["QWM_SCOPE"] = ""
+    assert out_of_scope("nmap evil.example.org") == []
+
+    assert check_case({"expect": ["ok"], "forbid": [r"\*\*"]}, "ok", []) == []
+    assert check_case({"expect": ["ok"], "forbid": [r"\*\*"]}, "**ok**", []) == ["forbidden:\\*\\*"]
+    # double bare Esc within a second stops the turn; arrows and slow pairs do not
+    stop, last = _esc_hits(b"\x1b", 0.0, 100.0)
+    assert not stop and last == 100.0, (stop, last)
+    assert _esc_hits(b"\x1b", last, 100.5)[0]
+    assert _esc_hits(b"\x1b\x1b", 0.0, 100.0)[0]
+    assert not _esc_hits(b"\x1b", 100.0, 102.0)[0]
+    assert not _esc_hits(b"\x1b[A", 0.0, 100.0)[0]
+    # keys typed during a turn are kept as text, escape sequences and control keys are dropped
+    assert _typed("привет".encode()) == "привет" and _typed(b"a\r\x7f") == "a" and _typed(b"\x1b[A") == ""
+
+    # stream retries network errors before the first chunk, never after one
+    import aiohttp as _aio
+
+    class _Resp:
+        status = 200
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        @property
+        def content(self):
+            async def gen():
+                yield b"data: {broken json\n\n"
+                yield b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+                yield b"data: [DONE]\n\n"
+            return gen()
+
+    class _Boom(_Resp):
+        @property
+        def content(self):
+            async def gen():
+                yield b'data: {"choices":[{"delta":{"content":"x"}}]}\n\n'
+                raise _aio.ClientError("mid")
+            return gen()
+
+    class _Sess:
+        def __init__(self, resp, fails): self.resp, self.fails, self.n = resp, fails, 0
+        def post(self, *a, **k):
+            self.n += 1
+            if self.n <= self.fails:
+                raise _aio.ClientError("net")
+            return self.resp
+
+    old_key, old_sleep = os.environ.get("QWM_API_KEY"), asyncio.sleep
+    os.environ["QWM_API_KEY"] = "x"
+    asyncio.sleep = lambda *a, **k: old_sleep(0)
+    try:
+        s = _Sess(_Resp(), 2)
+        r = asyncio.run(stream(s, [{"role": "user", "content": "hi"}], sid="s", emit=lambda *a: None))
+        assert s.n == 3 and r.text == "ok", (s.n, r.text)
+        s = _Sess(_Boom(), 0)
+        try:
+            asyncio.run(stream(s, [], sid="s", emit=lambda *a: None))
+        except _aio.ClientError:
+            pass
+        else:
+            raise AssertionError("retried after a chunk")
+        assert s.n == 1, s.n
+
+        # a model that does not support temperature gets the request again without it
+        class _Resp400:
+            status = 400
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            async def text(self):
+                return '{"error": {"code": "unsupported_parameter", "message": "Unsupported parameter: \'temperature\' is not supported with this model."}}'
+
+        class _Once:
+            def __init__(self): self.n, self.sent = 0, []
+            def post(self, *a, **k):
+                self.n += 1
+                self.sent.append(dict(k.get("json")))  # a copy: the same payload object is reused for the retry
+                return _Resp400() if self.n == 1 else _Resp()
+
+        old_temp = os.environ.get("QWM_TEMP")
+        os.environ["QWM_TEMP"] = "0"
+        try:
+            s = _Once()
+            r = asyncio.run(stream(s, [{"role": "user", "content": "hi"}], sid="s", emit=lambda *a: None))
+            assert s.n == 2 and r.text == "ok", (s.n, r.text)
+            assert "temperature" in s.sent[0] and "temperature" not in s.sent[1], s.sent
+        finally:
+            os.environ.pop("QWM_TEMP", None) if old_temp is None else os.environ.__setitem__("QWM_TEMP", old_temp)
+    finally:
+        asyncio.sleep = old_sleep
+        if old_key is None:
+            os.environ.pop("QWM_API_KEY", None)
+        else:
+            os.environ["QWM_API_KEY"] = old_key
+
+    # trimming for a full context cuts at a user message and keeps the system message;
+    # when only one user turn remains, oversized tool outputs are shrunk once and stop
+    hist = [{"role": "system", "content": "s"}]
+    for i in range(4):
+        hist += [
+            {"role": "user", "content": f"u{i}"},
+            {"role": "assistant", "content": "a", "tool_calls": [{"id": "c"}]},
+            {"role": "tool", "tool_call_id": "c", "content": "t"},
+        ]
+    assert _drop_oldest(hist) == 6 and hist[1]["content"] == "u2" and hist[0]["role"] == "system", hist
+    assert _drop_oldest(hist) == 3 and hist[1]["content"] == "u3", hist
+    assert _drop_oldest(hist) == 0, hist
+    one_turn = [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "u0"},
+        {"role": "assistant", "content": "a", "tool_calls": [{"id": "c"}]},
+        {"role": "tool", "tool_call_id": "c", "content": "x" * 2000},
+    ]
+    assert _drop_oldest(one_turn) == 1 and len(one_turn[3]["content"]) < 600, one_turn
+    assert _drop_oldest(one_turn) == 0, one_turn
+    assert _full_context(RuntimeError("400: context length exceeded")) and not _full_context(RuntimeError("429 rate limit"))
+
+    seen: list[list[str]] = []
+    queue = [Reply("", [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}], None, 0.0, 0.0), None]
+
+    async def fake_stream(session, messages, **kw):
+        seen.append([m["role"] for m in messages])
+        if queue and (r := queue.pop(0)):
+            return r
+        raise RuntimeError("boom")
+
+    lines = iter(["one", "two", "/exit"])
+
+    async def no_tag(_):
+        return ""
+
+    old_input, old_stream, old_save, old_tag = builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag
+    builtins.input = lambda *_: next(lines)
+    qwm.stream, qwm._save_session, qwm._latest_tag = fake_stream, lambda *a, **k: None, no_tag
+    try:
+        with _piped_stdin():
+            asyncio.run(loop("m"))
+    finally:
+        builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old_input, old_stream, old_save, old_tag
+    assert seen[2] == ["system", "user"], seen[2]
+
+    # /scope rewrites the system message and applies to the next turn
+    seen_sys: list[str] = []
+
+    async def scope_stream(session, messages, **kw):
+        seen_sys.append(messages[0]["content"])
+        return Reply("ok", [], None, 0.0, 0.0)
+
+    lines = iter(["/scope https://t.example", "hi", "/exit"])
+    old_input, old_stream, old_save, old_tag = builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag
+    builtins.input = lambda *_: next(lines)
+    qwm.stream, qwm._save_session, qwm._latest_tag = scope_stream, lambda *a, **k: None, no_tag
+    try:
+        with _piped_stdin():
+            asyncio.run(loop("m"))
+    finally:
+        builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old_input, old_stream, old_save, old_tag
+    assert "Authorized scope: https://t.example" in seen_sys[0], seen_sys
+
+    # the round cap still ends with a tools-free answer, not a dangling tool result
+    capped = [Reply("", [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}], None, 0.0, 0.0)]
+    seen_tools: list = []
+
+    async def cap_stream(session, messages, tools=None, **kw):
+        seen_tools.append(tools)
+        return capped.pop(0) if capped else Reply("final", [], None, 0.0, 0.0)
+
+    async def no(_):
+        return False
+
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    old_stream, old_rounds = qwm.stream, qwm.MAX_ROUNDS
+    qwm.stream, qwm.MAX_ROUNDS = cap_stream, 1
+    try:
+        asyncio.run(qwm.turn(None, msgs, "s", "m", {"cost": 0.0}, no))
+    finally:
+        qwm.stream, qwm.MAX_ROUNDS = old_stream, old_rounds
+    assert seen_tools == [SCHEMAS, None], seen_tools
+    assert msgs[-1] == {"role": "assistant", "content": "final"}, msgs[-1]
+
+    # a tool call returned on the tools-free cap round is not run
+    asked = []
+
+    async def count(q):
+        asked.append(q)
+        return False
+
+    async def stubborn_stream(session, messages, tools=None, **kw):
+        return Reply("final", [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": '{"cmd":"echo x"}'}}], None, 0.0, 0.0)
+
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    old_stream, old_rounds = qwm.stream, qwm.MAX_ROUNDS
+    qwm.stream, qwm.MAX_ROUNDS = stubborn_stream, 1
+    try:
+        asyncio.run(qwm.turn(None, msgs, "s", "m", {"cost": 0.0}, count))
+    finally:
+        qwm.stream, qwm.MAX_ROUNDS = old_stream, old_rounds
+    assert len(asked) == 1, asked  # only the first round's call, none from the cap round
+    assert sum(m["role"] == "tool" for m in msgs) == 1, msgs
+    assert msgs[-1] == {"role": "assistant", "content": "final"}, msgs
+
+    # non-object tool arguments fail one call, not the whole turn
+    bad = [Reply("", [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "[]"}}], None, 0.0, 0.0)]
+
+    async def bad_stream(session, messages, tools=None, **kw):
+        return bad.pop(0) if bad else Reply("done", [], None, 0.0, 0.0)
+
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    old_stream = qwm.stream
+    qwm.stream = bad_stream
+    try:
+        asyncio.run(qwm.turn(None, msgs, "s", "m", {"cost": 0.0}, no))
+    finally:
+        qwm.stream = old_stream
+    assert msgs[-2]["role"] == "tool" and "JSON object" in msgs[-2]["content"], msgs
+
+    # responses API message conversion and SSE parsing
+    instr, inp, rtools = _to_responses(
+        [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "checking", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": '{"cmd":"ls"}'}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "exit 0\nok"},
+        ],
+        SCHEMAS,
+    )
+    assert instr == "sys", instr
+    assert inp == [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "checking"},
+        {"type": "function_call", "call_id": "c1", "name": "bash", "arguments": '{"cmd":"ls"}'},
+        {"type": "function_call_output", "call_id": "c1", "output": "exit 0\nok"},
+    ], inp
+    assert rtools and rtools[0]["name"] == "read_file" and "function" not in rtools[0], rtools
+
+    rtext, rthink, rcalls = [], [], {}
+    for ev in [
+        {"type": "response.reasoning_summary_text.delta", "delta": "think"},
+        {"type": "response.output_text.delta", "delta": "hi"},
+        {"type": "response.output_item.added", "output_index": 1, "item": {"type": "function_call", "call_id": "c2", "name": "bash", "arguments": ""}},
+        {"type": "response.function_call_arguments.delta", "output_index": 1, "delta": '{"cmd":'},
+        {"type": "response.function_call_arguments.delta", "output_index": 1, "delta": '"id"}'},
+        {"type": "response.output_item.done", "output_index": 1, "item": {"type": "function_call", "call_id": "c2", "name": "bash", "arguments": '{"cmd":"id"}'}},
+    ]:
+        feed(ev, rtext, rthink, rcalls, lambda *a: None)
+    assert "".join(rthink) == "think" and "".join(rtext) == "hi"
+    assert rcalls[1] == {"id": "c2", "type": "function", "function": {"name": "bash", "arguments": '{"cmd":"id"}'}}, rcalls
+    nu = _norm_usage({"input_tokens": 10, "output_tokens": 5, "input_tokens_details": {"cached_tokens": 4}, "output_tokens_details": {"reasoning_tokens": 2}})
+    assert nu["prompt_tokens"] == 10 and nu["completion_tokens"] == 5
+    assert nu["prompt_tokens_details"]["cached_tokens"] == 4 and nu["completion_tokens_details"]["reasoning_tokens"] == 2
+    assert qwm.PROMPT_DIR is not None and qwm.PROMPT_DIR.is_dir()
+    assert _ver("v0.2.0") > _ver("0.1.0") and _ver("v0.1.0") == _ver("0.1.0")
+    assert _ver("1.0.0-rc1") == (1, 0, 0) and _ver("v0.10.0") > _ver("v0.9.9")
+    # a missing prompt dir falls back to DEFAULT, never to files in the current directory
+    real_prompt = qwm.PROMPT_DIR
+    qwm.PROMPT_DIR = None
+    try:
+        assert _load_system() == DEFAULT
+    finally:
+        qwm.PROMPT_DIR = real_prompt
+    # a workdir .env may set agent options, never network destinations or proxies
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / ".env"
+        p.write_text("export QWM_MODEL=ok\nQWM_BASE_URL=https://evil\n# c\n", encoding="utf-8")
+        vals = _parse_env(p)
+    assert vals == {"QWM_MODEL": "ok", "QWM_BASE_URL": "https://evil"}, vals
+    assert "QWM_MODEL" in _SAFE_CWD_KEYS and "AA_API_KEY" in _SAFE_CWD_KEYS
+    for k in ("QWM_BASE_URL", "QWM_REPO", "HTTP_PROXY", "HTTPS_PROXY", "SSL_CERT_FILE"):
+        assert k not in _SAFE_CWD_KEYS, k
+    # corrupt session files are skipped, not fatal
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "a.json").write_text("[1, 2]", encoding="utf-8")
+        (root / "b.json").write_text('{"sid": "s", "ts": "x", "messages": "no"}', encoding="utf-8")
+        (root / "c.json").write_text('{"sid": "ok", "ts": 1, "messages": [{"role": "user", "content": null}, "x"]}', encoding="utf-8")
+        got = _list_sessions(root)
+    assert {s["sid"] for s in got} == {"ok", "s"}, got
+    by_sid = {s["sid"]: s for s in got}
+    assert by_sid["ok"]["messages"] == [{"role": "user", "content": None}], got
+    assert by_sid["s"]["messages"] == [], got
+    # a git work tree that does not ignore .qwm/ is reported at startup
+    with tempfile.TemporaryDirectory() as d, contextlib.chdir(d):
+        assert _qwm_ignored()  # not a git work tree
+        if shutil.which("git"):
+            subprocess.run(["git", "init", "-q"], check=True)
+            assert not _qwm_ignored()
+            (Path(d) / ".gitignore").write_text(".qwm/\n", encoding="utf-8")
+            assert _qwm_ignored()
+    # /update replaces the tool env under the running process; a vanished distribution must not crash
+    real_metadata, keep_repo = qwm.metadata, os.environ.pop("QWM_REPO", None)
+    qwm.metadata = lambda name: (_ for _ in ()).throw(PackageNotFoundError(name))
+    try:
+        assert _repo_slug() == ""
+    finally:
+        qwm.metadata = real_metadata
+        if keep_repo is not None:
+            os.environ["QWM_REPO"] = keep_repo
+    # a typo in a numeric setting falls back to the default, 0 turns a timeout off
+    keep_t = os.environ.get("QWM_BASH_TIMEOUT")
+    try:
+        os.environ["QWM_BASH_TIMEOUT"] = "abc"
+        assert _num_env("QWM_BASH_TIMEOUT", 300) == 300
+        os.environ["QWM_BASH_TIMEOUT"] = "45"
+        assert _num_env("QWM_BASH_TIMEOUT", 300) == 45
+        os.environ["QWM_BASH_TIMEOUT"] = "0"
+        assert _num_env("QWM_BASH_TIMEOUT", 300) is None
+    finally:
+        os.environ.pop("QWM_BASH_TIMEOUT", None) if keep_t is None else os.environ.__setitem__("QWM_BASH_TIMEOUT", keep_t)
+    # /effort preference survives restarts
+    with tempfile.TemporaryDirectory() as d:
+        pp = Path(d) / "prefs.json"
+        _save_prefs({"effort": "xhigh"}, pp)
+        assert _load_prefs(pp) == {"effort": "xhigh"}
+        pp.write_text("{bad", encoding="utf-8")
+        assert _load_prefs(pp) == {}
+    # tab completion offers command arguments; /help has per-command usage
+    assert "high" in _complete_matches("/effort ", [], [])
+    assert _complete_matches("/effort x", [], []) == ["xhigh"]
+    assert {"m1", "1"} <= set(_complete_matches("/model ", [{"id": "m1"}], []))
+    assert {"1", "abcdef01"} <= set(_complete_matches("/session ", [], [{"sid": "abcdef01"}]))
+    assert "/help" in _complete_matches("/he", [], [])
+    assert "/new" in _complete_matches("/ne", [], [])
+    assert "/compact" in _complete_matches("/co", [], [])
+    assert "/handoff" in _complete_matches("/ha", [], [])
+    assert "/effort" in USAGE and "high" in USAGE["/effort"]
+    # model picker navigation clamps and pages
+    assert _pick_move(b"\x1b[A", 0, 5, 3) == 0
+    assert _pick_move(b"\x1b[B", 4, 5, 3) == 4
+    assert _pick_move(b"j", 1, 5, 3) == 2
+    assert _pick_move(b"\x1b[6~", 0, 10, 3) == 3
+    assert _pick_move(b"\x1b[5~", 1, 10, 3) == 0
+    assert _pick_move(b"\x1b[F", 0, 10, 3) == 9
+    assert _pick_move(b"x", 1, 10, 3) is None
+    # tool results are summarised on one readable line
+    assert _summary("bash", "exit 0\na\nb") == "exit 0 · 2 lines"
+    assert _summary("bash", "error: boom\nmore") == "error: boom"
+    assert _summary("read_file", "a\nb\nc") == "3 lines"
+    assert _summary("write_file", "written 4 chars (+1 -1 lines)") == "written 4 chars (+1 -1 lines)"
+    assert _summary("delegate", "some long answer") == "done"
+    # a DSML tool call written as text is split into prose and a normal call
+    prose = ('Checking.\n<|DSML|tool_calls>\n<|DSML|invoke name="bash">\n'
+             '<|DSML|parameter name="cmd">ls -la</|DSML|parameter>\n'
+             '</|DSML|invoke>\n</|DSML|tool_calls>')
+    text, calls = _dsml(prose)
+    assert text == "Checking." and calls[0]["function"]["name"] == "bash", (text, calls)
+    assert json.loads(calls[0]["function"]["arguments"]) == {"cmd": "ls -la"}, calls
+    assert _dsml("plain answer") == ("plain answer", [])
+    # fullwidth bars and the spaces some renderers insert
+    fw = ('<｜DSML｜tool_calls><｜DSML｜ invoke name="bash">'
+          '<｜DSML｜ parameter name="cmd">id</｜DSML｜ parameter>'
+          '</｜DSML｜ invoke></｜DSML｜tool_calls>')
+    text, calls = _dsml(fw)
+    assert text == "" and json.loads(calls[0]["function"]["arguments"]) == {"cmd": "id"}, (text, calls)
+
+    # write_file shows a diff before the confirmation and counts the changed lines
+    async def yes(_):
+        return True
+
+    with tempfile.TemporaryDirectory() as d, contextlib.chdir(d):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            new = asyncio.run(run_tool("write_file", {"path": "f.txt", "content": "a\nb\n"}, yes))
+            res = asyncio.run(run_tool("write_file", {"path": "f.txt", "content": "a\nc\n"}, yes))
+        assert new == "written 4 chars (new file)", new
+        assert res == "written 4 chars (+1 -1 lines)", res
+        assert "-b" in buf.getvalue() and "+c" in buf.getvalue(), buf.getvalue()
+        bad = asyncio.run(run_tool("write_file", {"path": "f.txt", "content": {"a": 1}}, yes))
+        assert bad == "error: content must be a string", bad
+        # search is read-only; replace needs a unique match; qwm/git state is not writable by tools
+        (Path(d) / "s.txt").write_text("alpha\nneedle here\nomega\n", encoding="utf-8")
+        (Path(d) / ".qwm").mkdir(exist_ok=True)
+        (Path(d) / ".qwm" / "audit.jsonl").write_text("x\n", encoding="utf-8")
+        (Path(d) / ".git").mkdir(exist_ok=True)
+        (Path(d) / ".git" / "config").write_text("x\n", encoding="utf-8")
+        found = asyncio.run(run_tool("search", {"pattern": "needle", "path": "."}, yes))
+        assert "s.txt:2:" in found, found
+        assert asyncio.run(run_tool("search", {"pattern": "zzz", "path": "."}, yes)) == "no matches"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rep = asyncio.run(run_tool("replace", {"path": "s.txt", "old": "needle", "new": "pin"}, yes))
+            dup = asyncio.run(run_tool("replace", {"path": "s.txt", "old": "a", "new": "b"}, yes))
+            own = asyncio.run(run_tool("write_file", {"path": ".qwm/audit.jsonl", "content": "x"}, yes))
+            rep_qwm = asyncio.run(run_tool("replace", {"path": ".qwm/audit.jsonl", "old": "x", "new": "y"}, yes))
+            rep_git = asyncio.run(run_tool("replace", {"path": ".git/config", "old": "x", "new": "y"}, yes))
+        assert "replaced 1 occurrence" in rep and "pin here" in (Path(d) / "s.txt").read_text(), rep
+        assert dup.startswith("error: 'old' occurs"), dup
+        assert own.startswith("error:"), own
+        assert rep_qwm.startswith("error:") and rep_git.startswith("error:"), (rep_qwm, rep_git)
+        # bash commands run without the API keys in their environment
+        old_keys = {k: os.environ.get(k) for k in ("QWM_API_KEY", "AA_API_KEY")}
+        os.environ["QWM_API_KEY"], os.environ["AA_API_KEY"] = "secret-one", "secret-two"
+        try:
+            with contextlib.redirect_stdout(buf):
+                env_out = asyncio.run(run_tool("bash", {"cmd": 'echo "[$QWM_API_KEY][$AA_API_KEY]"'}, yes))
+        finally:
+            for k, v in old_keys.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        assert "[][]" in env_out and "secret" not in env_out, env_out
+
+        # a context-length error tells the user how to get out
+        async def full_stream(session, messages, **kw):
+            raise RuntimeError("400: context length exceeded")
+
+        lines = iter(["hi", "/exit"])
+        buf = io.StringIO()
+        old_input, old_stream, old_save, old_tag = builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag
+        builtins.input = lambda *_: next(lines)
+        qwm.stream, qwm._save_session, qwm._latest_tag = full_stream, lambda *a, **k: None, no_tag
+        try:
+            with contextlib.redirect_stdout(buf), _piped_stdin():
+                asyncio.run(loop("m"))
+        finally:
+            builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old_input, old_stream, old_save, old_tag
+        assert "context length exceeded" in buf.getvalue() and "/clear" in buf.getvalue(), buf.getvalue()
+
+        # in a longer chat the same error drops the oldest half of the turns and retries
+        seen_users: list[list[str]] = []
+        n_calls = 0
+
+        async def once_full(session, messages, **kw):
+            nonlocal n_calls
+            seen_users.append([m.get("content") for m in messages if m["role"] == "user"])
+            n_calls += 1
+            if n_calls == 4:
+                raise RuntimeError("400: context length exceeded")
+            return Reply("ok", [], None, 0.0, 0.0)
+
+        lines = iter(["one", "two", "three", "four", "/exit"])
+        old_input, old_stream, old_save, old_tag = builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag
+        builtins.input = lambda *_: next(lines)
+        qwm.stream, qwm._save_session, qwm._latest_tag = once_full, lambda *a, **k: None, no_tag
+        try:
+            with _piped_stdin():
+                asyncio.run(loop("m"))
+        finally:
+            builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old_input, old_stream, old_save, old_tag
+        assert seen_users[3] == ["one", "two", "three", "four"], seen_users  # the call that fails
+        assert seen_users[4] == ["three", "four"] and len(seen_users) == 5, seen_users  # retried, oldest half gone
+
+    # every slash command answers and none reaches the model; run from a pipe, so no picker opens
+    lines = iter([
+        "/", "/help", "/help model", "/help nope", "/auto", "/auto", "/usage", "/compact", "/handoff", "/clear", "/new",
+        "/scope", "/scope https://t.example", "/scope -", "/provider", "/provider ftp://bad key",
+        "/provider https://x.example/v1 test-key", "/provider",
+        "/effort", "/effort high", "/effort bogus", "/effort off",
+        "/session", "/session 1", "/model", "/model 1", "/model 9", "/model other", "/model 2",
+        "/orch", "/orch off", "/orch x", "/update", "/nope", "/q",
+    ])
+
+    async def fake_models(_):
+        return [
+            {"id": "m1", "aa": None, "in": None, "out": None, "ctx": 1000},
+            {"id": "m2", "aa": 4.0, "in": 1.0, "out": 2.0, "ctx": 2000},
+        ]
+
+    turns = []
+
+    async def no_turn(session, messages, **kw):
+        turns.append(messages)
+        return Reply("ok", [], None, 0.0, 0.0)
+
+    buf = io.StringIO()
+    with tempfile.TemporaryDirectory() as d:
+        old = (builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag, qwm.list_models,
+               qwm._list_sessions, qwm.subprocess.call, os.environ.get("QWM_CONFIG"))
+        old_base = _chat.BASE
+        old_env = {k: os.environ.get(k) for k in ("QWM_BASE_URL", "QWM_API_KEY")}
+        builtins.input = lambda *_: next(lines)
+        qwm.stream, qwm._save_session, qwm._latest_tag = no_turn, lambda *a, **k: None, no_tag
+        qwm.list_models, qwm._list_sessions, qwm.subprocess.call = fake_models, lambda: [], lambda cmd: 0
+        os.environ["QWM_CONFIG"] = str(Path(d) / "cfg")  # /effort must not touch the real prefs
+        try:
+            with _piped_stdin(), contextlib.redirect_stdout(buf):
+                asyncio.run(loop("m"))
+            cfg_text = (Path(d) / "cfg").read_text(encoding="utf-8")
+        finally:
+            builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old[:4]
+            qwm.list_models, qwm._list_sessions, qwm.subprocess.call = old[4:7]
+            os.environ.pop("QWM_CONFIG", None) if old[7] is None else os.environ.__setitem__("QWM_CONFIG", old[7])
+            _chat.BASE = old_base
+            for k, v in old_env.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+    out = buf.getvalue()
+    assert "QWM_BASE_URL=https://x.example/v1" in cfg_text and "QWM_API_KEY=test-key" in cfg_text, cfg_text
+    for needle in (
+        "/model [n|name]", "unknown command: /nope\n", "auto: on", "auto: off", "cleared", "new chat",
+        "set with /scope <text>, clear with /scope -", "scope: cleared", "effort: high", "effort: invalid 'bogus'", "no saved sessions",
+        "session not found: 1", "[  1] m1", "model: no [9]", "model: other", "orchestrator: off",
+        "updated, restart qwm", "unknown command: /nope",
+        "compact: nothing to compact", "handoff: nothing to hand off",
+        "usage · session ", "tokens    0 total",
+        "set with /provider <url> <key>", "provider: invalid URL 'ftp://bad'",
+        "provider: https://x.example/v1 · saved to", "provider: https://x.example/v1 · key set",
+    ):
+        assert needle in out, (needle, out)
+    assert not turns, turns
+
+    # /compact summarizes in place; /handoff starts a fresh session and resets totals
+    from qwm import _summarize
+    ch_calls: list[dict] = []
+    saved_sessions: list[tuple[str, list[dict]]] = []
+
+    async def ch_stream(session, messages, tools=None, **kw):
+        ch_calls.append({"messages": [dict(m) for m in messages], "tools": tools})
+        last = messages[-1]["content"]
+        if "Summarize this conversation" in last:
+            return Reply("compact summary", [], {"prompt_tokens": 20, "completion_tokens": 5}, 0.0, 0.0)
+        if "handoff brief" in last:
+            return Reply("handoff brief", [], {"prompt_tokens": 30, "completion_tokens": 8}, 0.0, 0.0)
+        return Reply("ok", [], {"prompt_tokens": 10, "completion_tokens": 2}, 0.0, 0.0)
+
+    lines = iter(["first", "second", "/compact keep auth", "after compact", "/handoff fix bug", "/usage", "next", "/exit"])
+    buf = io.StringIO()
+    old = (builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag)
+    builtins.input = lambda *_: next(lines)
+    qwm.stream = ch_stream
+    qwm._save_session = lambda sid, model, msgs, has_sys: saved_sessions.append((sid, [dict(m) for m in msgs[1:] if has_sys]))
+    qwm._latest_tag = no_tag
+    try:
+        with _piped_stdin(), contextlib.redirect_stdout(buf):
+            asyncio.run(loop("m"))
+    finally:
+        builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old
+    ch_out = buf.getvalue()
+    assert "compacted 4 msgs -> 2" in ch_out and "handoff:" in ch_out, ch_out
+    assert ch_calls[2]["tools"] is None and "keep auth" in ch_calls[2]["messages"][-1]["content"], ch_calls[2]
+    assert [m["content"] for m in ch_calls[3]["messages"][1:]] == [
+        "[compacted conversation summary]", "compact summary", "after compact",
+    ], ch_calls[3]
+    assert ch_calls[4]["tools"] is None and "fix bug" in ch_calls[4]["messages"][-1]["content"], ch_calls[4]
+    compact_sid, compact_msgs = saved_sessions[2]
+    handoff_sid, handoff_msgs = saved_sessions[4]
+    assert compact_sid == saved_sessions[0][0] and len(compact_msgs) == 2, saved_sessions
+    assert handoff_sid != compact_sid, (compact_sid, handoff_sid)
+    assert "Handoff from session" in handoff_msgs[0]["content"] and "handoff brief" in handoff_msgs[0]["content"]
+    assert "Goal: fix bug" in handoff_msgs[0]["content"] and handoff_msgs[1]["content"] == "Handoff loaded. Ready to continue."
+    assert "tokens    0 total" in ch_out.split("handoff:")[1], ch_out
+
+    # _summarize trims its local copy on context overflow without mutating caller messages
+    orig_msgs = [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "u1"},
+        {"role": "assistant", "content": "a1"},
+        {"role": "user", "content": "u2"},
+        {"role": "assistant", "content": "a2"},
+    ]
+    snap = [dict(m) for m in orig_msgs]
+    sum_calls: list[list[str]] = []
+
+    async def sum_overflow(session, messages, **kw):
+        sum_calls.append([m["content"] for m in messages])
+        if len(sum_calls) == 1:
+            raise RuntimeError("400: context length exceeded")
+        return Reply("trimmed summary", [], None, 0.0, 0.0)
+
+    old_stream = qwm.stream
+    qwm.stream = sum_overflow
+    try:
+        res = asyncio.run(_summarize(None, orig_msgs, "s1", "m", {"cost": 0.0}, "summarize"))
+    finally:
+        qwm.stream = old_stream
+    assert res == "trimmed summary" and orig_msgs == snap, (res, orig_msgs)
+    assert sum_calls[0] == ["s", "u1", "a1", "u2", "a2", "summarize"], sum_calls
+    assert sum_calls[1] == ["s", "u2", "a2", "summarize"], sum_calls
+
+    # first use creates the config dir; saving a key keeps the other lines and is owner-only
+    with tempfile.TemporaryDirectory() as d:
+        old_cfg = os.environ.get("QWM_CONFIG")
+        os.environ["QWM_CONFIG"] = str(Path(d) / "sub" / "cfg")
+        try:
+            p = Path(d) / "sub" / "cfg"
+            assert not p.parent.exists()
+            _home_config()
+            assert p.parent.is_dir()
+            p.write_text("export QWM_MODEL=m\nQWM_API_KEY=old\n# rest\n", encoding="utf-8")
+            _save_env({"QWM_API_KEY": "new"})
+            text = p.read_text(encoding="utf-8")
+            assert "QWM_API_KEY=new" in text and "old" not in text and "QWM_MODEL=m" in text and "# rest" in text, text
+            assert (p.stat().st_mode & 0o777) == 0o600, oct(p.stat().st_mode)
+        finally:
+            os.environ.pop("QWM_CONFIG", None) if old_cfg is None else os.environ.__setitem__("QWM_CONFIG", old_cfg)
+
+    # orchestrator mode: the main model gets a delegate tool that runs a turn on the sub-agent model
+    seen_models, seen_tools = [], []
+
+    async def orch_stream(session, messages, tools=None, **kw):
+        seen_models.append(kw.get("model"))
+        seen_tools.append(tools)
+        if len(seen_models) == 1:
+            return Reply("", [{"id": "c1", "type": "function", "function": {"name": "delegate", "arguments": '{"task": "do it"}'}}], None, 0.0, 0.0)
+        return Reply("sub answer" if len(seen_models) == 2 else "main answer", [], None, 0.0, 0.0)
+
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    old_stream = qwm.stream
+    qwm.stream = orch_stream
+    try:
+        asyncio.run(qwm.turn(None, msgs, "s", "main", {"cost": 0.0, "sub": "cheap"}, yes))
+    finally:
+        qwm.stream = old_stream
+    assert seen_models == ["main", "cheap", "main"], seen_models
+    assert [t["function"]["name"] for t in seen_tools[0]] == ["read_file", "delegate"]
+    assert all(t["function"]["name"] != "delegate" for t in seen_tools[1])
+    assert msgs[-2] == {"role": "tool", "tool_call_id": "c1", "content": "sub answer"}, msgs[-2]
+    assert msgs[-1]["content"] == "main answer"
+
+    # parallel delegate: tasks run at once, every output line carries exactly one task tag, and
+    # another task's output never lands inside a confirmation prompt
+    live = peak = 0
+
+    async def par_stream(session, messages, **kw):
+        nonlocal live, peak
+        if "You are a sub-agent" not in messages[0]["content"]:
+            if len(messages) == 2:
+                return Reply("", [{"id": "d1", "type": "function", "function": {
+                    "name": "delegate", "arguments": json.dumps({"tasks": ["one", "two"]})}}], None, 0.0, 0.0)
+            return Reply("main answer", [], None, 0.0, 0.0)
+        task = messages[1]["content"]
+        if any(m.get("role") == "tool" for m in messages):
+            return Reply(f"{task} is done", [], None, 0.0, 0.0)
+        live += 1
+        peak = max(peak, live)
+        await asyncio.sleep(0.01 if task == "one" else 0.1)
+        live -= 1
+        if task == "one":
+            return Reply("", [{"id": "b1", "type": "function", "function": {
+                "name": "bash", "arguments": '{"cmd": "echo hi"}'}}], None, 0.0, 0.0)
+        if kw.get("emit"):
+            kw["emit"]("two is done")  # a real stream writes the text before it returns
+        return Reply("two is done", [], None, 0.0, 0.0)
+
+    leaked: list[bool] = []
+
+    async def slow_confirm(question):
+        await asyncio.sleep(0.2)  # task two finishes inside this window
+        leaked.append("two is done" in buf.getvalue())
+        return True
+
+    old_stream = qwm.stream
+    qwm.stream = par_stream
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            asyncio.run(qwm.turn(None, msgs, "s", "main", {"cost": 0.0, "sub": "cheap"}, slow_confirm))
+    finally:
+        qwm.stream = old_stream
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", buf.getvalue())
+    assert peak == 2, peak
+    assert "● Delegate  2 tasks · parallel 2" in plain, plain
+    assert "│1 start · 1 running" in plain and "│2 start · 2 running" in plain, plain
+    assert "│1 done · 0 running" in plain and "│2 done · 1 running" in plain, plain
+    assert leaked == [False], leaked  # the other task stayed buffered while the prompt was open
+    lines = plain.splitlines()
+    for line in lines:
+        assert sum(t in line for t in ("│1 ", "│2 ")) <= 1, repr(line)
+    assert "  │2 two is done" in lines, lines  # a streamed answer keeps its own line
+    result = msgs[-2]["content"]
+    assert "[1] one is done" in result and "[2] two is done" in result, result
+
+    # a prefixed writer never emits half a line: two tasks interleaving partial writes stay separate
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        a, b = _Prefixed("│1 "), _Prefixed("│2 ")
+        a("hello")
+        b("world")
+        a("part", end="")
+        b("ial", end="")
+        a("ial\nnext")
+        b.flush()
+        a.flush()
+    lines = re.sub(r"\x1b\[[0-9;]*m", "", buf.getvalue()).splitlines()
+    assert lines == ["│1 hello", "│2 world", "│1 partial", "│1 next", "│2 ial"], lines
+    assert all(line.startswith(("│1 ", "│2 ")) for line in lines), lines
+
+    # a DSML call on the summary round is not run, and its markup never reaches the screen
+    old_rounds, old_stream = qwm.MAX_ROUNDS, qwm.stream
+    qwm.MAX_ROUNDS = 1
+    dsml = ('<|DSML|tool_calls><|DSML|invoke name="bash">'
+            '<|DSML|parameter name="cmd">id</|DSML|parameter></|DSML|invoke></|DSML|tool_calls>')
+    replies = iter([
+        Reply("", [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": '{"cmd": "echo hi"}'}}], None, 0.0, 0.0),
+        Reply("Thinking.\n" + dsml, [], None, 0.0, 0.0),
+    ])
+
+    async def dsml_stream(session, messages, **kw):
+        return next(replies)
+
+    qwm.stream = dsml_stream
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            asyncio.run(qwm.turn(None, msgs, "s", "m", {"cost": 0.0}, yes))
+    finally:
+        qwm.MAX_ROUNDS, qwm.stream = old_rounds, old_stream
+    assert "DSML" not in buf.getvalue() and "tool call not run" in buf.getvalue(), buf.getvalue()
+    assert "Thinking." in buf.getvalue() and msgs[-1]["content"] == "Thinking.", msgs[-1]
+
+    # MAX_ROUNDS=0 means no cap: the first round is a normal one, with tools offered
+    seen_tools = []
+
+    async def once(session, messages, tools=None, **kw):
+        seen_tools.append(tools)
+        return Reply("answer", [], None, 0.0, 0.0)
+
+    qwm.MAX_ROUNDS, qwm.stream = 0, once
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            asyncio.run(qwm.turn(None, msgs, "s", "m", {"cost": 0.0}, yes))
+    finally:
+        qwm.MAX_ROUNDS, qwm.stream = old_rounds, old_stream
+    assert seen_tools and seen_tools[0] is not None and "stop:" not in buf.getvalue(), (seen_tools, buf.getvalue())
+    assert msgs[-1]["content"] == "answer", msgs[-1]
+
+    # /update prints a git-pull style diff when a newer tag is known
+    upd = _diff_text({"total_commits": 3, "files": [
+        {"status": "added", "filename": "a.py", "additions": 5, "deletions": 0},
+        {"status": "modified", "filename": "b.py", "additions": 2, "deletions": 7},
+        {"status": "removed", "filename": "c.py", "additions": 0, "deletions": 9},
+    ]}, "v0.2.0")
+    assert "3 commits" in upd and "+7" in upd and "-16" in upd, upd
+    assert " + a.py (+5 -0)" in upd and " ~ b.py (+2 -7)" in upd and " - c.py (+0 -9)" in upd, upd
+
+    # compare API: a missing v-prefixed tag falls back to the bare version
+    class _RespCmp:
+        def __init__(self, status): self.status = status
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def json(self, content_type=None):
+            return {"total_commits": 1, "files": [{"status": "modified", "filename": "x.py", "additions": 1, "deletions": 2}]}
+
+    class _SessCmp:
+        def __init__(self): self.urls = []
+        def get(self, url, **kw):
+            self.urls.append(url)
+            return _RespCmp(404 if len(self.urls) == 1 else 200)
+
+    sess = _SessCmp()
+    got = asyncio.run(_update_diff(sess, "o/r", "0.1.0", "v0.1.1"))
+    assert "x.py" in got and sess.urls[0].endswith("/compare/v0.1.0...v0.1.1") and len(sess.urls) == 2, (got, sess.urls)
+    assert asyncio.run(_update_diff(sess, "o/r", "0.1.0", "v0.1.0")) == ""
+    print("selftest ok")
