@@ -12,12 +12,11 @@ import aiohttp
 
 from . import confirm
 from .chat import EFFORT, MODEL, Reply, _effort, stream
-from .tools import _SECRET_ENV, _kill_group, _num_env
+from .tools import MAX_OUT, _SECRET_ENV, _kill_group, _num_env
 from .triage import _cap, _valid_cand, _write
 
 MAX_TRIES = 3
 TIMEOUT = _num_env("QWM_POC_TIMEOUT", 60)  # seconds per run, None = no limit
-MAX_OUT = 8_000
 _warned = False
 
 SYSTEM = """You write one proof-of-concept script for a vulnerability that triage kept as a candidate.
@@ -359,6 +358,48 @@ def selftest() -> None:
             shutil.which = real_which
             os.environ.pop("QWM_SANDBOX", None)
         assert _script("```python\nprint(1)\n```") == "print(1)" and _script("print(2)") == "print(2)"
+        # end to end: slice -> triage -> poc -> report, one fake model answers all four stages
+        from . import slice as sl
+        from .report import run as report_run
+        from .triage import run as triage_run
+
+        with tempfile.TemporaryDirectory() as d2:
+            er = Path(d2) / "repo"
+            er.mkdir()
+            (er / "target.py").write_text("def run(value):\n    return eval(value)\n", encoding="utf-8")
+            cands = sl.scan(er)
+            assert len(cands) == 1 and cands[0]["rule"] == "eval", cands
+            stage = {"n": 0}
+
+            async def pipeline(session, messages, **kw):
+                stage["n"] += 1
+                if stage["n"] == 1:  # triage
+                    return Reply(json.dumps({
+                        "verdict": "CANDIDATE", "vuln_type": "code_injection", "source": "target.py:1",
+                        "sink": "target.py:2", "taint_path": ["value", "eval(value)"],
+                        "exploit_strategy": "call run() with a print expression",
+                    }), [], None, 0.0, 0.0)
+                if stage["n"] == 2:  # poc
+                    canary = json.loads(messages[1]["content"])["canary"]
+                    script = "import target\nprint('CANARY=' + target.run(repr(%s)))" % json.dumps(canary)
+                    return Reply("```python\n" + script + "\n```", [], None, 0.0, 0.0)
+                return Reply(json.dumps({  # report
+                    "severity": "High", "summary": "run() evals caller input.",
+                    "patch": "--- a/target.py\n+++ b/target.py\n@@ -1,2 +1,2 @@\n def run(value):\n-    return eval(value)\n+    return value\n",
+                    "cvss": {"AV": "N", "AC": "L", "PR": "N", "UI": "N", "S": "U", "C": "H", "I": "H", "A": "H"},
+                }), [], None, 0.0, 0.0)
+
+            async def ok(*a):
+                return True
+
+            kept = asyncio.run(triage_run(cands, "fake", "", Path(d2) / "triage.json", session=object(), stream_fn=pipeline))
+            assert [c["verdict"] for c in kept] == ["CANDIDATE"], kept
+            proved = asyncio.run(run(kept, er, "fake", "", Path(d2) / "verified.json", session=object(),
+                                         stream_fn=pipeline, approve=ok))
+            assert proved and proved[0]["canary"] in proved[0]["output"], proved
+            reports = asyncio.run(report_run(proved, er, "fake", "", Path(d2) / "reports", session=object(), stream_fn=pipeline))
+            assert len(reports) == 1 and "target.py" in reports[0].read_text(encoding="utf-8"), reports
+            assert (Path(d2) / "reports" / "report.sarif").is_file()
     print("selftest ok")
 
 

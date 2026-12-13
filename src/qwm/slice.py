@@ -4,13 +4,14 @@ Python is parsed with ast; JavaScript (.js/.mjs/.cjs) is matched with regexes, s
 code window and its callers are unknown.
 Usage: python -m qwm.slice [path]   writes .qwm/candidates.json
 """
-import argparse, ast, hashlib, json, re, tempfile
+import argparse, ast, hashlib, json, re, tempfile, warnings
 from pathlib import Path
 
 SKIP = {".venv", "venv", ".git", "__pycache__", "tests", "node_modules"}
 MAX_SCAN_FILE = 2_000_000  # bytes; a generated file this big is noise, not a hand-written sink
 ROUTES = {"get", "post", "put", "patch", "delete", "route"}
 FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
+SQL_CALLS = ("execute", "executemany", "executescript")
 
 JS_SUFFIXES = (".js", ".mjs", ".cjs")
 JS_SINKS = (
@@ -37,10 +38,44 @@ def _name(node) -> str:
     return ""
 
 
-def _rule(call: ast.Call) -> str | None:
+def _assigns(fn) -> dict:
+    """Local name -> value for simple assignments in a function; the SQL rule uses it to see f-strings."""
+    return {
+        t.id: n.value
+        for n in ast.walk(fn)
+        if isinstance(n, ast.Assign)
+        for t in n.targets
+        if isinstance(t, ast.Name)
+    }
+
+
+def _dynamic(node, assigns: dict, depth: int = 0) -> bool:
+    """True when a value is built at runtime: f-string, % or +, .format(), or a local name bound to one."""
+    if depth > 3:
+        return False
+    if isinstance(node, ast.JoinedStr):
+        return True
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+        return True
+    if isinstance(node, ast.Call):
+        name = _name(node.func).split(".")[-1]
+        if name == "format":
+            return True
+        if name == "text" and node.args:
+            return _dynamic(node.args[0], assigns, depth + 1)
+    if isinstance(node, ast.Name) and node.id in assigns:
+        return _dynamic(assigns[node.id], assigns, depth + 1)
+    return False
+
+
+def _rule(call: ast.Call, assigns: dict | None = None) -> str | None:
     """Sink rule for a call, or None when the call is not a sink."""
     fn = _name(call.func)
     kw = {k.arg: k.value for k in call.keywords}
+    # shortcut: SQL is a sink only when its text is built at runtime, so a parameterised query
+    # with a literal is not flagged; a string built in another function or module is missed
+    if fn.split(".")[-1] in SQL_CALLS and call.args and _dynamic(call.args[0], assigns or {}):
+        return f"sql:{fn.split('.')[-1]}"
     # shortcut: aliases (import subprocess as sp, from subprocess import run) are not resolved
     # -> keep an alias table per file from the import statements
     if fn.startswith(("subprocess.", "requests.", "httpx.")) and fn.split(".")[-1] not in ("Session", "AsyncClient", "Client"):
@@ -92,15 +127,15 @@ def _src(lines: list[str], fn) -> str:
     return "\n".join(lines[start:fn.end_lineno])
 
 
-def _sinks(node, fn, out: list) -> None:
+def _sinks(node, fn, out: list, assigns: dict | None = None) -> None:
     """Collect (call, rule, enclosing function) for sinks; the innermost function wins."""
     for child in ast.iter_child_nodes(node):
         if isinstance(child, FUNC):
-            _sinks(child, child, out)
+            _sinks(child, child, out, _assigns(child))
             continue
-        if isinstance(child, ast.Call) and (rule := _rule(child)):
+        if isinstance(child, ast.Call) and (rule := _rule(child, assigns)):
             out.append((child, rule, fn))
-        _sinks(child, fn, out)
+        _sinks(child, fn, out, assigns)
 
 
 def _js_slice(lines: list[str], line: int) -> str:
@@ -146,7 +181,9 @@ def scan(root: Path) -> list[dict]:
             js.append((rel, src))
             continue
         try:
-            tree = ast.parse(src)
+            with warnings.catch_warnings():  # a target file's invalid escape is not our warning to print
+                warnings.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(src)
         except (SyntaxError, ValueError):
             continue
         files[rel] = (src, tree)
@@ -271,6 +308,13 @@ def selftest() -> None:
     assert rules("open('config.json')") == []
     assert rules("open(path)") == ["open"]
     assert rules("open(f'data/{name}')") == ["open"]
+    # SQL is a sink only when its text is built at runtime
+    assert rules("db.session.execute(f'SELECT {x}')") == ["sql:execute"]
+    assert rules("cursor.execute('SELECT %s' % name)") == ["sql:execute"]
+    assert rules("cursor.execute('SELECT {}'.format(name))") == ["sql:execute"]
+    assert rules("cursor.execute('SELECT ?', (name,))") == []
+    assert rules("db.session.execute(text('SELECT 1'))") == []
+    assert rules("db.session.execute(text(f'SELECT {x}'))") == ["sql:execute"]
 
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "app.py").write_text(FIXTURE, encoding="utf-8")
@@ -311,6 +355,16 @@ def selftest() -> None:
         (Path(d) / "a.py").write_text("import subprocess\ndef f(a, b):\n    subprocess.run(a); subprocess.run(b)\n", encoding="utf-8")
         two = scan(Path(d))
     assert len(two) == 2 and len({c["id"] for c in two}) == 2, two
+    # a query built in a local variable is still a sink: the SQL rule reads the assignment
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "db.py").write_text(
+            "from sqlalchemy import text\n\n"
+            "def find_user(db, name):\n"
+            "    query = f\"SELECT * FROM users WHERE name = '{name}'\"\n"
+            "    return db.session.execute(text(query))\n",
+            encoding="utf-8")
+        sql = scan(Path(d))
+    assert [(c["rule"], c["func_name"]) for c in sql] == [("sql:execute", "find_user")], sql
     print("selftest ok")
 
 
