@@ -1,0 +1,30 @@
+Changelog
+=========
+
+0.1.1 - 2026-12-13
+------------------
+fixed
+  - scope guard checks ssh/scp/rsync user@host and treats -x/--proxy as a hop, not a target
+  - a missing prompt/ no longer feeds the current directory into the system prompt
+  - a plain source checkout works: version fallback, python -m qwm, module selftests
+  - the scanner survives malformed model output; one bad candidate no longer ends a run
+  - --test-cmd runs without the agent API keys; the audit log is written owner-only
+  - triage, poc and report call the model with temperature 0
+  - slice skips symlinks and files over 2 MB, writes atomically, and finds SQL built at runtime
+  - /update no longer blocks the event loop while uv runs
+
+added
+  - search and replace tools; write_file refuses .qwm/ and .git/
+  - /update prints a git-pull style summary: commits, files, +additions/-deletions per file
+  - QWM_MAX_CANDIDATES caps model calls; QWM_SANDBOX=require fails closed
+  - qwm --clean removes generated .qwm scan and eval files
+  - metadata cache lives in ~/.cache/qwm instead of every project's .qwm
+  - end-to-end pipeline selftest with a fake model
+  - CI: Linux 3.13/3.14 and macOS selftests, ruff, wheel build, prompt and install checks
+
+changed
+  - README: honest scope and threat model, privacy line, new tools, limits, MIT license
+
+0.1.0
+-----
+  first tagged version

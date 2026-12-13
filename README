@@ -44,6 +44,7 @@ Run
   qwm --effort <level>           set reasoning effort (low|medium|high|xhigh|max|off)
   qwm --scope "<text>"           set the authorized target scope for this session
   qwm --version                  print version
+  qwm --clean                    remove generated .qwm scan and eval files; sessions and audit stay
   uv run qwm --selftest          run built-in self-checks
   uv run qwm --eval m1,m2        run evals.json against one or more models
   python -m qwm                  same as the qwm command when qwm is installed in the env
@@ -81,8 +82,11 @@ Run them through the env that has qwm installed (`uv run` in the repo):
   uv run python -m qwm.report --repo .  stage 4: one markdown report per verified finding -> reports/<id>_<vuln_type>.md, plus reports/report.sarif
 
 Stage 1 parses Python with ast and scans JavaScript (.js/.mjs/.cjs) with regexes. Files larger
-than 2 MB and the usual build dirs are skipped. Stage 2 and 3 call the model with temperature 0
-and no tools. QWM_MAX_CANDIDATES caps the number of candidates a stage processes (0 = no cap).
+than 2 MB and the usual build dirs are skipped. A SQL call is a sink when the query is built at
+runtime (f-string, % or +, .format, or a local name bound to one); a parameterised query with a
+literal is not flagged. Authz candidates come from route decorators, so routes declared in an
+OpenAPI spec are invisible to stage 1. Stage 2 and 3 call the model with temperature 0 and no
+tools. QWM_MAX_CANDIDATES caps the number of candidates a stage processes (0 = no cap).
 Artifacts are written atomically and updated after every decision, so a killed run keeps what
 was already decided.
 
@@ -212,7 +216,8 @@ Prompts & state
   prompt/*            all non-hidden files loaded into system prompt (system first)
   .qwm/audit.jsonl    write_file, replace and bash audit log
   .qwm/sessions/      saved chat sessions
-  .qwm/eval_*.json    evaluation reports
+  .qwm/eval_*.json    evaluation reports; qwm --clean removes them with the scan files
+  ~/.cache/qwm/       models.dev, rating and update-check cache; not project state
 
 Limits
 ------
@@ -222,7 +227,9 @@ Limits
   malicious repository can try prompt injection through files and tool output. The system
   prompt says to treat that content as data, not instructions; that is guidance, not a boundary.
 - Scanner recall is bounded by stage 1: ast-based Python rules and JS regexes, no taint
-  analysis, no Go/Java/PHP/Rust/Solidity. Triage sees only the code slice it is given.
+  analysis, no Go/Java/PHP/Rust/Solidity. Stage 1 is pattern-based: SQL built in another
+  function and routes declared outside decorators (OpenAPI specs, config routers) are missed.
+  Triage sees only the code slice it is given.
 - Reports inherit the model's judgement: severity and CVSS are model-chosen, and --verify-patch
   checks the canary, not that the patch is correct.
 
@@ -235,5 +242,8 @@ Development
   uv run python -m qwm.report --selftest
   uvx ruff check src
 
-Every module ships its own selftest; none of them call the network. CI (.github/workflows/ci.yml)
-runs all five selftests and ruff on every push and pull request.
+Every module ships its own selftest; none of them call the network. The poc selftest also runs
+the whole slice -> triage -> poc -> report pipeline with a fake model. CI
+(.github/workflows/ci.yml) runs the five selftests on Linux (3.13, 3.14) and macOS (3.13),
+lints with ruff, then builds the wheel, checks that prompt/ is inside it and runs qwm from the
+installed wheel. Release notes are in CHANGELOG.

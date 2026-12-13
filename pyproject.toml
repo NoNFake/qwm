@@ -1,6 +1,6 @@
 [project]
 name = "qwm"
-version = "0.1.0"
+version = "0.1.1"
 description = "Terminal coding and security agent with a white-box scanner"
 readme = { file = "README", content-type = "text/plain" }
 license = "MIT"
