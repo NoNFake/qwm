@@ -9,6 +9,7 @@ from pathlib import Path
 
 SKIP = {".venv", "venv", ".git", "__pycache__", "tests", "node_modules"}
 MAX_SCAN_FILE = 2_000_000  # bytes; a generated file this big is noise, not a hand-written sink
+MAX_SLICE_CHARS = 8_000
 ROUTES = {"get", "post", "put", "patch", "delete", "route"}
 FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
 SQL_CALLS = ("execute", "executemany", "executescript")
@@ -264,11 +265,12 @@ def scan(root: Path) -> list[dict]:
                     h = _name(c.func).split(".")[-1]
                     if h in local and h not in helpers:
                         helpers.append(h)
-            # shortcut: the slice is the function plus at most 2 helpers, with no size cap
-            # -> cap by lines and add the class attributes and imports the function uses
             parts = [_src(lines, f) for f in [fn, *(local[h] for h in helpers[:2])] if f]
             if not fn:
                 parts = [ast.get_source_segment(src, node) or ""]
+            code_slice = "\n\n".join(parts)
+            if len(code_slice) > MAX_SLICE_CHARS:
+                code_slice = code_slice[:MAX_SLICE_CHARS] + "\n# ... truncated"
             # shortcut: only name(), self.name() and cls.name() count as callers, so obj.name() is missed
             # -> resolve the receiver type to count it
             callers = sorted(
@@ -285,7 +287,7 @@ def scan(root: Path) -> list[dict]:
                 "file": rel,
                 "line": line,
                 "func_name": name,
-                "code_slice": "\n\n".join(parts),
+                "code_slice": code_slice,
                 "callers": callers,
                 "lang": "python",
             })
@@ -529,6 +531,13 @@ def selftest() -> None:
         sc = from_sarif(sarif_p, root)
         assert len(sc) == 1 and sc[0]["lang"] == "typescript" and "fetch(u)" in sc[0]["code_slice"], sc
         assert len(merge_cands(ac, sc, sc)) == len(ac) + len(sc)
+    # oversized functions are capped so triage/poc prompts stay bounded
+    with tempfile.TemporaryDirectory() as d:
+        pad = "\n".join(f"    x_{i} = {i}" for i in range(800))
+        (Path(d) / "big.py").write_text(f"def big(v):\n{pad}\n    return eval(v)\n", encoding="utf-8")
+        big_cands = scan(Path(d))
+    assert len(big_cands) == 1 and len(big_cands[0]["code_slice"]) <= MAX_SLICE_CHARS + 32
+    assert big_cands[0]["code_slice"].endswith("# ... truncated")
     print("selftest ok")
 
 
@@ -550,6 +559,8 @@ def main() -> None:
     out = Path.cwd() / ".qwm" / "candidates.json"
     write(cands, out)
     print(f"{len(cands)} candidates -> {out}")
+    if not cands:
+        print("hint: built-in slicer covers Python/JS; pass --external or --sarif for other languages")
 
 
 if __name__ == "__main__":

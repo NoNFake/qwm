@@ -12,12 +12,13 @@ import aiohttp
 
 from . import confirm
 from .chat import EFFORT, MODEL, Reply, _conc, _effort, _usage_cost, stream
-from .tools import MAX_OUT, _SECRET_ENV, _kill_group, _num_env
+from .tools import MAX_OUT, _kill_group, _num_env
 from .progress import Progress, quiet
 from .triage import _cap, _valid_cand, _write
 
 MAX_TRIES = 3
 TIMEOUT = _num_env("QWM_POC_TIMEOUT", 60)  # seconds per run, None = no limit
+_POC_ENV = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM", "SSL_CERT_FILE", "SSL_CERT_DIR")
 _warned = False
 
 SYSTEM = """You write one proof-of-concept script for a vulnerability that triage kept as a candidate.
@@ -156,8 +157,8 @@ def _script(text: str) -> str:
     return (m.group(1) if m else text).strip()
 
 
-def _sandbox(d: Path, repo: Path) -> list[str] | None:
-    """Wrapper that cuts the network and makes the repository read-only: bwrap, unshare, or none.
+def _sandbox(d: Path, repo: Path, python: str | None = None) -> list[str] | None:
+    """Wrapper that cuts the network, hides $HOME, and mounts the repository read-only.
 
     QWM_SANDBOX=auto|bwrap|unshare|require|off; require fails closed when no sandbox tool exists.
     """
@@ -166,18 +167,34 @@ def _sandbox(d: Path, repo: Path) -> list[str] | None:
         return None
     required = mode in ("require", "strict")
     if mode in ("auto", "bwrap", "require", "strict") and (bwrap := shutil.which("bwrap")):
+        home = Path.home().resolve()
+        repo_res = repo.resolve()
         args = [bwrap, "--unshare-net", "--unshare-pid", "--die-with-parent",
                 "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-                "--bind", str(d), str(d), "--chdir", str(d)]
-        # shortcut: the rest of the filesystem stays readable; hide the usual secret dirs
-        # -> bind a minimal root (distro libs, repo, interpreter) instead of all of /
-        home = Path.home()
-        hidden = [home / ".ssh", home / ".aws", home / ".gnupg", home / ".config" / "qwm"]
-        for p in hidden:
-            if p.is_dir():
-                args += ["--tmpfs", str(p)]  # an empty dir: no keys, no user config
-        for env_file in (Path(os.getenv("QWM_CONFIG") or home / ".config" / "qwm" / ".env"), repo / ".env"):
-            if env_file.is_file() and not any(env_file.is_relative_to(p) for p in hidden if p.is_dir()):
+                "--tmpfs", str(home)]
+        ro_binds: list[tuple[Path, Path]] = [(repo_res, repo_res)]
+        for p in (Path(sys.prefix), Path(sys.base_prefix)):
+            ro_binds.append((p.resolve(), p))
+        for raw in (python, sys.executable, shutil.which("node")):
+            if not raw:
+                continue
+            cur = Path(raw)
+            for _ in range(8):
+                root = cur.parent.parent if cur.parent.name == "bin" else cur.parent
+                ro_binds.append((root.resolve(), root))
+                ro_binds.append((root.resolve(), root.resolve()))
+                if not cur.is_symlink():
+                    break
+                nxt = cur.readlink()
+                cur = Path(os.path.normpath(nxt if nxt.is_absolute() else cur.parent / nxt))
+        seen: list[Path] = []
+        for src, dst in sorted({(s, d) for s, d in ro_binds if s.exists()}, key=lambda pair: len(pair[1].parts)):
+            if dst.is_relative_to(home) and dst != home and not any(dst.is_relative_to(s) for s in seen):
+                seen.append(dst)
+                args += ["--ro-bind", str(src), str(dst)]
+        args += ["--bind", str(d), str(d), "--chdir", str(d)]
+        for env_file in (Path(os.getenv("QWM_CONFIG") or home / ".config" / "qwm" / ".env"), repo_res / ".env"):
+            if env_file.is_file() and (not env_file.resolve().is_relative_to(home) or env_file.resolve().is_relative_to(repo_res)):
                 args += ["--ro-bind", "/dev/null", str(env_file)]
         return [*args, "--"]
     # shortcut: unshare isolates only the network, the filesystem stays the user's -> bwrap for both
@@ -195,7 +212,7 @@ def _sandbox(d: Path, repo: Path) -> list[str] | None:
 
 async def _run(script: str, repo: Path, python: str | None, lang: str = "python", canary: str = "") -> tuple[str, int]:
     """Run the script in an empty temp dir; return (output, exit code)."""
-    env = {k: v for k, v in os.environ.items() if k not in _SECRET_ENV}
+    env = {k: os.environ[k] for k in _POC_ENV if k in os.environ}
     env["PYTHONPATH"] = env["NODE_PATH"] = str(repo)
     env["PYTHONDONTWRITEBYTECODE"] = "1"  # the repository must stay untouched
     with tempfile.TemporaryDirectory() as d:
@@ -209,9 +226,13 @@ async def _run(script: str, repo: Path, python: str | None, lang: str = "python"
             else:
                 (Path(d) / "runner.py").write_text(RUNNER, encoding="utf-8")
                 cmd = [sys.executable, "runner.py", str(repo), "poc.py", *([canary] if canary else [])]
-        if sandbox := _sandbox(Path(d), repo):
+        if sandbox := _sandbox(Path(d), repo, python=python):
             env["HOME"] = env["TMPDIR"] = d  # nothing may write to the real home or /tmp
             cmd = [*sandbox, *cmd]
+        else:
+            for k in ("HOME", "TMPDIR"):
+                if k in os.environ:
+                    env[k] = os.environ[k]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=d,
@@ -395,7 +416,7 @@ def selftest() -> None:
 
             return fn
 
-        os.environ["QWM_API_KEY"], os.environ["AA_API_KEY"] = "secret-one", "secret-two"
+        os.environ["QWM_API_KEY"], os.environ["AA_API_KEY"], os.environ["OPENAI_API_KEY"] = "secret-one", "secret-two", "secret-three"
         # first try proves it through eval, with the missing package mocked and no .pyc left in the repository
         proof = asyncio.run(verify(object(), cand, repo, "fake-model", "", stream_fn=stream_of("good")))
         assert proof and proof["attempts"] == 1 and proof["sink_hit"] == "eval" and "CANARY=" + proof["canary"] in proof["output"], proof
@@ -426,9 +447,10 @@ def selftest() -> None:
             os.environ.pop("QWM_CONCURRENCY", None)
         saved = json.loads(out.read_text(encoding="utf-8"))
         assert [k["id"] for k in kept] == ["t1"] and [k["id"] for k in saved] == ["t1"], (kept, saved)
-        # the keys never reach the script
-        res = asyncio.run(_run('import os\nprint(os.environ.get("QWM_API_KEY"), os.environ.get("AA_API_KEY"))', repo, None))
-        assert res == ("None None\n", 0), res
+        # non-allowlisted env vars (including API keys) never reach the script
+        res = asyncio.run(_run('import os\nprint(os.environ.get("QWM_API_KEY"), os.environ.get("AA_API_KEY"), os.environ.get("OPENAI_API_KEY"))', repo, None))
+        assert res == ("None None None\n", 0), res
+        os.environ.pop("OPENAI_API_KEY", None)
         # a JavaScript candidate is proved with node when it is installed
         if shutil.which("node"):
             (repo / "target.js").write_text("function run(v) { return eval(v); }\nmodule.exports = {run};\n", encoding="utf-8")
@@ -458,6 +480,17 @@ def selftest() -> None:
             res = asyncio.run(_run(script, repo, None))
             assert "leaked" not in res[0], res
             (repo / ".env").unlink()
+            # files in $HOME outside repo are also hidden
+            with tempfile.NamedTemporaryFile("w", dir=Path.home(), delete=False) as hf:
+                hf.write("home-secret\n")
+                hpath = Path(hf.name)
+            try:
+                script = ("import pathlib\ntry:\n    print(pathlib.Path(%s).read_text())\nexcept OSError:\n    print('blocked')"
+                          % json.dumps(str(hpath)))
+                res = asyncio.run(_run(script, repo, None))
+                assert "home-secret" not in res[0], res
+            finally:
+                hpath.unlink(missing_ok=True)
         # require fails closed when no sandbox tool is installed
         real_which = shutil.which
         shutil.which = lambda _: None

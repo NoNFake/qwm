@@ -89,6 +89,8 @@ PROMPT_DIR = next(
 _raw_rounds = os.getenv("QWM_MAX_ROUNDS", "").strip().lower()
 MAX_ROUNDS = 0 if _raw_rounds in ("0", "off", "none", "false") else int(_num_env("QWM_MAX_ROUNDS", 16) or 16)  # 0 = no limit
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_FUCK_HEX = "#af5f5f"
+_FUCK_ANSI = "\033[38;5;131m"
 
 
 def _load_system() -> str:
@@ -941,7 +943,7 @@ def _pick(items: list[str], title: str = "select", start: int = 0) -> int | None
             print(f"\x1b[{drawn - 1}A\r", end="", flush=True)
 
 
-def _prompt_session(models=lambda: [], sessions=lambda: [], bar=None):
+def _prompt_session(models=lambda: [], sessions=lambda: [], bar=None, mode=lambda: ""):
     """Session whose menu lists commands with descriptions as soon as / is typed."""
     from prompt_toolkit import PromptSession
     from prompt_toolkit.completion import Completer, Completion
@@ -965,9 +967,10 @@ def _prompt_session(models=lambda: [], sessions=lambda: [], bar=None):
 
     toolbar = None
     if bar is not None:
-        def toolbar() -> str:
+        def toolbar():
             # the bar is one line: cut it to the terminal width instead of wrapping the prompt
-            return bar()[: max(1, shutil.get_terminal_size().columns - 1)]
+            text = bar()[: max(1, shutil.get_terminal_size().columns - 1)]
+            return [("class:fuck-toolbar", text)] if mode() == "fuck" else text
 
     # the menu is clipped to the reserved rows minus one, so all commands need room
     return PromptSession(
@@ -982,6 +985,8 @@ def _prompt_session(models=lambda: [], sessions=lambda: [], bar=None):
             Style.from_dict({
                 "bottom-toolbar": "fg:#808080 noreverse",
                 "bottom-toolbar.text": "fg:#808080",
+                "fuck-prompt": f"fg:{_FUCK_HEX}",
+                "fuck-toolbar": f"fg:{_FUCK_HEX} noreverse",
             }),
         ]),
     )
@@ -1052,8 +1057,13 @@ def _list_sessions(root: Path = SESSIONS_DIR) -> list[dict]:
     return items
 
 
-def _mascot() -> tuple[str, str, str]:
-    """Three-line 9-column cat mascot with per-launch random state, eyes, and held item."""
+def _mascot(mode: str = "") -> tuple[str, str, str]:
+    """Three-line 9-column mascot: cat normally, devil when /fuck mode is active."""
+    if mode == "fuck":
+        top = random.choice((" \\/_\\/   ", " \\/_\\/ ~ "))
+        eyes = random.choice((">_<", ">_>", "o_O", "x_x", "-_-"))
+        paws = random.choice((" />--E   ", " /> <\\~  ", " /| |\\~  "))
+        return top, f"( {eyes} )  ", paws
     state = random.choice(("sleepy", "coffee", "item"))
     if state == "sleepy":
         top = random.choice((" /\\_/\\ z ", " /\\_/\\ zZ"))
@@ -1084,13 +1094,14 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
         "in": 0, "out": 0, "cached": 0, "think": 0,
         "list": 0.0, "rounds": 0, "last": 0, "bill": "",
     }
+    mode_name = ""
     ps = _prompt_session(
         lambda: models_cache,
         lambda: sessions_cache or _list_sessions(),
         lambda: _toolbar_text(stats),
+        lambda: mode_name,
     ) if sys.stdin.isatty() else None
     prefill = ""
-    mode_name = ""
     base = [{"role": "system", "content": _system(scope)}] if SYSTEM else []
     messages = list(base)
 
@@ -1405,7 +1416,20 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 return ""
             mode_name = want
             sync_system()
-            print(f"fuck: {'on' if mode_name else 'off'}")
+            if mode_name == "fuck":
+                notice = (
+                    "fuck: on",
+                    "* authorized targets only; respect scope and laws.",
+                    "* you alone are responsible for every action taken.",
+                )
+                if sys.stdout.isatty():
+                    for art, row in zip(_mascot("fuck"), notice):
+                        print(f"{_FUCK_ANSI}{art}  {row}\033[0m")
+                else:
+                    for row in notice:
+                        print(row)
+            else:
+                print("fuck: off")
             return ""
         if text == "/findings":
             print(_load_findings() or "findings: empty; add with /findings <note>")
@@ -1530,7 +1554,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
             "\033[2mtype / for commands · /help <cmd> · Tab completes options · Shift+Tab toggles the orchestrator\033[0m",
         )
         if sys.stdout.isatty():
-            for art, row in zip(_mascot(), banner):
+            for art, row in zip(_mascot(mode_name), banner):
                 print(f"{art}  {row}")
         else:
             for row in banner:
@@ -1539,7 +1563,8 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
             try:
                 tags = (" orchestrator" if stats["sub"] else "") + (f" {mode_name}" if mode_name else "")
                 msg = f"\n{model} [{stats['effort'] or 'default'}]{tags}> "
-                raw = await ps.prompt_async(msg, default=prefill) if ps else input(msg)
+                prompt_msg = [("class:fuck-prompt", msg)] if mode_name == "fuck" else msg
+                raw = await ps.prompt_async(prompt_msg, default=prefill) if ps else input(msg)
                 prefill = ""
             except (EOFError, KeyboardInterrupt):
                 print()

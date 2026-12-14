@@ -966,6 +966,9 @@ def selftest() -> None:
     for m in seen_mascots:
         assert len(m) == 3 and all(len(row) == 9 for row in m), m
         assert m[0].startswith(" /\\_/\\") and m[1].startswith("("), m
+    devil = _mascot("fuck")
+    assert len(devil) == 3 and all(len(row) == 9 for row in devil), devil
+    assert devil[0].startswith(" \\/_\\/") and devil[1].startswith("("), devil
 
     # prose word-wrapping across streamed chunks: keeps words whole, no trailing space, skips indented code
     assert "QWM_WIDTH" in _SAFE_CWD_KEYS
