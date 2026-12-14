@@ -1,6 +1,24 @@
 Changelog
 =========
 
+0.3.1 - 2026-12-14
+------------------
+added
+  - /compact [focus] and /handoff [goal] slash commands for in-place summarization and fresh-session handoff
+  - /findings [note|clear] engagement tracker (.qwm/findings.md) injected into system prompt across /compact and /handoff
+  - /fuck [on|off] mode command; moved prompt/fuck into prompt/modes/fuck
+  - qwm --scan [path] unified 4-stage scanner pipeline (--sarif, --external, --verify-patch, --test-cmd, --python)
+  - triage --repo: optional read-only read_file/search lookups (up to 3) during Stage 2
+  - slice: import alias resolution, SSRF/SSTI/XXE/deser rules, Django URL param authz, SARIF 2.1.0 and semgrep/gitleaks ingestion
+  - poc: runtime sink-hit verification (QWM_SINK_HIT) in the default runner
+  - report: deduplication by (file, line, rule) and sink confirmation status
+  - tools: CIDR range matching in QWM_SCOPE and full bash evidence logs in .qwm/evidence/ linked from audit.jsonl
+  - TTY startup mascot with per-launch random state and eyes; QWM_WIDTH prose word-wrapping (default 96)
+changed
+  - compact per-turn footer line; moved cache_aa_web.json to ~/.cache/qwm/
+  - generalized models.dev lookup and fallback cost estimation beyond opencode providers; x-opencode-session sent only to opencode.ai
+  - extracted selftest() from __init__.py into qwm/selftest.py
+
 0.3.0 - 2026-12-13
 ------------------
 added

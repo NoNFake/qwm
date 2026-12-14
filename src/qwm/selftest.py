@@ -11,13 +11,13 @@ def selftest() -> None:
         DEFAULT, SCHEMAS, USAGE, _Prefixed, _SAFE_CWD_KEYS, _add_usage, _bar,
         _cached_ctx, _clean, _complete_matches, _ctx_from_md, _diff_text,
         _drop_oldest, _dsml, _esc_hits, _full_context, _home_config,
-        _list_sessions, _load_prefs, _load_system, _merge_usage, _parse_env,
+        _list_sessions, _load_mode, _load_prefs, _load_system, _mascot, _merge_usage, _parse_env,
         _pct, _pick_move, _qwm_ignored, _repo_slug, _reset_usage, _save_env,
         _save_prefs, _summary, _tok, _toolbar_text, _typed, _update_diff,
         _usage_panel, _ver, confirm, loop,
     )
     from qwm import chat as _chat
-    from qwm.chat import Reply, _headers, _md_info, _norm_usage, _num_env, _to_responses, _usage_cost, feed, stream
+    from qwm.chat import Reply, _Wrap, _headers, _md_info, _norm_usage, _num_env, _to_responses, _usage_cost, _wrap_text, feed, stream
     from qwm.eval import check_case
     from qwm.tools import MAX_FILE as _mf, _read_text, out_of_scope, run as run_tool, safe
 
@@ -55,9 +55,13 @@ def selftest() -> None:
     # usage from the Responses API is normalised for the footer, and the footer stays readable
     assert _norm_usage({"input_tokens": 5, "output_tokens": 2})["prompt_tokens"] == 5
     assert _norm_usage({"prompt_tokens": 5}) == {"prompt_tokens": 5} and _norm_usage(None) is None
-    line = Reply("", [], {"prompt_tokens": 100, "completion_tokens": 10, "opencode": {"allowance": 0.01}},
+    line = Reply("", [], {"prompt_tokens": 100, "completion_tokens": 10, "opencode": {"allowance": 0.01, "billing_source": "go-plus"}},
                  2.0, 0.5, "m", "high").line(0.5, 1000)
     assert "m (high)" in line and "ctx 100/1k (10%)" in line and "sum $0.5000" in line, line
+    assert all(x not in line for x in ("reasoning", "cache", "ttft", "go-plus")), line
+    rline = Reply("", [], {"prompt_tokens": 100, "completion_tokens": 100, "completion_tokens_details": {"reasoning_tokens": 90}},
+                  1.0, 0.2, "m").line()
+    assert "(90r)" in rline, rline
     # context/token helpers: compact numbers, the fill bar, session totals and the /usage panel
     assert [_tok(n) for n in (0, 999, 1241, 43_210, 327_018, 1_000_000, 42_991_794)] == [
         "0", "999", "1.2k", "43.2k", "327k", "1.0M", "42.99M"
@@ -179,6 +183,9 @@ def selftest() -> None:
     os.environ["QWM_SCOPE"] = "*.example.com"
     assert out_of_scope("nmap a.b.example.com") == []
     assert out_of_scope("nmap example.com") == ["example.com"]
+    os.environ["QWM_SCOPE"] = "10.10.0.0/16"
+    assert out_of_scope("nmap -sV 10.10.5.42") == []
+    assert out_of_scope("nmap -sV 10.11.0.1") == ["10.11.0.1"]
     os.environ["QWM_SCOPE"] = ""
     assert out_of_scope("nmap evil.example.org") == []
 
@@ -428,6 +435,9 @@ def selftest() -> None:
     assert nu["prompt_tokens"] == 10 and nu["completion_tokens"] == 5
     assert nu["prompt_tokens_details"]["cached_tokens"] == 4 and nu["completion_tokens_details"]["reasoning_tokens"] == 2
     assert qwm.PROMPT_DIR is not None and qwm.PROMPT_DIR.is_dir()
+    assert "fuckcode" not in _load_system()
+    assert "fuckcode" in _load_mode("fuck")
+    assert _load_mode("nonexistent") == "" and _load_mode("../system") == ""
     assert _ver("v0.2.0") > _ver("0.1.0") and _ver("v0.1.0") == _ver("0.1.0")
     assert _ver("1.0.0-rc1") == (1, 0, 0) and _ver("v0.10.0") > _ver("v0.9.9")
     # a missing prompt dir falls back to DEFAULT, never to files in the current directory
@@ -501,6 +511,8 @@ def selftest() -> None:
     assert "/new" in _complete_matches("/ne", [], [])
     assert "/compact" in _complete_matches("/co", [], [])
     assert "/handoff" in _complete_matches("/ha", [], [])
+    assert "/fuck" in _complete_matches("/fu", [], [])
+    assert "off" in _complete_matches("/fuck ", [], [])
     assert "/effort" in USAGE and "high" in USAGE["/effort"]
     # model picker navigation clamps and pages
     assert _pick_move(b"\x1b[A", 0, 5, 3) == 0
@@ -574,6 +586,14 @@ def selftest() -> None:
             for k, v in old_keys.items():
                 os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
         assert "[][]" in env_out and "secret" not in env_out, env_out
+        # long bash outputs write full evidence logs under .qwm/evidence/ linked from audit.jsonl
+        with contextlib.redirect_stdout(io.StringIO()):
+            long_out = asyncio.run(run_tool("bash", {"cmd": "python3 -c 'print(\"E\" * 700)'"}, yes))
+        assert "exit 0" in long_out
+        ev_files = list((Path(d) / ".qwm" / "evidence").glob("*.log"))
+        assert len(ev_files) == 1 and "E" * 700 in ev_files[0].read_text(encoding="utf-8"), ev_files
+        audit_lines = (Path(d) / ".qwm" / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+        assert json.loads(audit_lines[-1])["evidence"].startswith(".qwm/evidence/"), audit_lines[-1]
 
         # a context-length error tells the user how to get out
         async def full_stream(session, messages, **kw):
@@ -622,7 +642,7 @@ def selftest() -> None:
         "/provider https://x.example/v1 test-key", "/provider",
         "/effort", "/effort high", "/effort bogus", "/effort off",
         "/session", "/session 1", "/model", "/model 1", "/model 9", "/model other", "/model 2",
-        "/orch", "/orch off", "/orch x", "/update", "/nope", "/q",
+        "/orch", "/orch off", "/orch x", "/fuck", "/fuck off", "/update", "/nope", "/q",
     ])
 
     async def fake_models(_):
@@ -666,6 +686,7 @@ def selftest() -> None:
         "session not found: 1", "[  1] m1", "model: no [9]", "model: other", "orchestrator: off",
         "updated, restart qwm", "unknown command: /nope",
         "compact: nothing to compact", "handoff: nothing to hand off",
+        "fuck: on", "fuck: off",
         "usage · session ", "tokens    0 total",
         "set with /provider <url> <key>", "provider: invalid URL 'ftp://bad'",
         "provider: https://x.example/v1 · saved to", "provider: https://x.example/v1 · key set",
@@ -740,6 +761,25 @@ def selftest() -> None:
     assert res == "trimmed summary" and orig_msgs == snap, (res, orig_msgs)
     assert sum_calls[0] == ["s", "u1", "a1", "u2", "a2", "summarize"], sum_calls
     assert sum_calls[1] == ["s", "u2", "a2", "summarize"], sum_calls
+
+    # /fuck switches system prompt to prompt/modes/fuck while keeping Authorized scope
+    fuck_sys: list[str] = []
+
+    async def fuck_stream(session, messages, **kw):
+        fuck_sys.append(messages[0]["content"])
+        return Reply("ok", [], None, 0.0, 0.0)
+
+    lines = iter(["/scope https://t.example", "/fuck", "hi", "/fuck off", "hi2", "/exit"])
+    old = (builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag)
+    builtins.input = lambda *_: next(lines)
+    qwm.stream, qwm._save_session, qwm._latest_tag = fuck_stream, lambda *a, **k: None, no_tag
+    try:
+        with _piped_stdin():
+            asyncio.run(loop("m"))
+    finally:
+        builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old
+    assert "fuckcode" in fuck_sys[0] and "Authorized scope: https://t.example" in fuck_sys[0], fuck_sys[0]
+    assert "fuckcode" not in fuck_sys[1] and "Authorized scope: https://t.example" in fuck_sys[1], fuck_sys[1]
 
     # first use creates the config dir; saving a key keeps the other lines and is owner-only
     with tempfile.TemporaryDirectory() as d:
@@ -919,4 +959,57 @@ def selftest() -> None:
     got = asyncio.run(_update_diff(sess, "o/r", "0.1.0", "v0.1.1"))
     assert "x.py" in got and sess.urls[0].endswith("/compare/v0.1.0...v0.1.1") and len(sess.urls) == 2, (got, sess.urls)
     assert asyncio.run(_update_diff(sess, "o/r", "0.1.0", "v0.1.0")) == ""
+
+    # mascot: 3 fixed-width lines with random state, eyes, and held item
+    seen_mascots = {_mascot() for _ in range(40)}
+    assert len(seen_mascots) > 1
+    for m in seen_mascots:
+        assert len(m) == 3 and all(len(row) == 9 for row in m), m
+        assert m[0].startswith(" /\\_/\\") and m[1].startswith("("), m
+
+    # prose word-wrapping across streamed chunks: keeps words whole, no trailing space, skips indented code
+    assert "QWM_WIDTH" in _SAFE_CWD_KEYS
+    chunks: list[str] = []
+    w = _Wrap(12, chunks.append)
+    sample = "hello world foo bar\n  keep_this_indented_code_line_unwrapped\n"
+    for i in range(0, len(sample), 2):
+        w.feed(sample[i:i + 2])
+    w.flush()
+    wrapped = "".join(chunks)
+    assert wrapped == "hello world\nfoo bar\n  keep_this_indented_code_line_unwrapped\n", repr(wrapped)
+    assert all(not line.endswith(" ") for line in wrapped.splitlines())
+    long_tok = "https://" + "a" * 30
+    assert _wrap_text(long_tok, 15).replace("\n", "") == long_tok
+    assert _wrap_text(sample, 0) == sample
+
+    # /findings persists engagement notes in .qwm/findings.md across /handoff and clear
+    from qwm import _system
+    with tempfile.TemporaryDirectory() as d, contextlib.chdir(d):
+        seen_sys_f: list[str] = []
+
+        async def f_stream(session, messages, **kw):
+            seen_sys_f.append(messages[0]["content"])
+            if "handoff brief" in messages[-1]["content"]:
+                return Reply("brief", [], None, 0.0, 0.0)
+            return Reply("ok", [], None, 0.0, 0.0)
+
+        lines = iter([
+            "/findings IDOR on /api/invoices/1", "/findings", "hi",
+            "/handoff next", "after", "/findings clear", "clean", "/exit",
+        ])
+        f_buf = io.StringIO()
+        old = (builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag)
+        builtins.input = lambda *_: next(lines)
+        qwm.stream, qwm._save_session, qwm._latest_tag = f_stream, lambda *a, **k: None, no_tag
+        try:
+            with _piped_stdin(), contextlib.redirect_stdout(f_buf):
+                asyncio.run(loop("m"))
+        finally:
+            builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old
+        assert "IDOR on /api/invoices/1" not in _system()
+        assert "IDOR on /api/invoices/1" in f_buf.getvalue()
+        assert "IDOR on /api/invoices/1" in seen_sys_f[0]
+        assert "IDOR on /api/invoices/1" in seen_sys_f[2]  # persisted after /handoff
+        assert "IDOR on /api/invoices/1" not in seen_sys_f[3]  # removed after /findings clear
+        assert "findings: saved" in f_buf.getvalue() and "findings: cleared" in f_buf.getvalue()
     print("selftest ok")

@@ -44,16 +44,79 @@ Rules:
 # shortcut: missing packages become mocks and a mocked decorator keeps the function, which covers
 # the common "handler behind a framework decorator" case -> install real dependencies with --python
 RUNNER = '''\
-import importlib.abc, importlib.util, runpy, sys
+import atexit, builtins, importlib.abc, importlib.util, os, pathlib, pickle, runpy, subprocess, sys, urllib.request
 from unittest.mock import MagicMock
 
 repo, script = sys.argv[1], sys.argv[2]
+canary = sys.argv[3] if len(sys.argv) > 3 else ""
+sys.argv = [script]
 sys.path.insert(0, repo)
+_HIT = ""
+_IN_HOOK = False
+
+
+def _hit(name, args, kwargs):
+    global _HIT, _IN_HOOK
+    if _HIT or _IN_HOOK or not canary:
+        return
+    _IN_HOOK = True
+    try:
+        for v in (*args, *kwargs.values()):
+            if isinstance(v, bytes):
+                if canary in v.decode(errors="replace"):
+                    _HIT = name
+                    return
+            elif canary in repr(v):
+                _HIT = name
+                return
+    except Exception:
+        pass
+    finally:
+        _IN_HOOK = False
+
+
+def _wrap(obj, attr, label, pred=None):
+    orig = getattr(obj, attr, None)
+    if orig is None:
+        return
+
+    def wrapped(*a, **k):
+        if pred is None or pred(a, k):
+            _hit(label, a, k)
+        return orig(*a, **k)
+
+    setattr(obj, attr, wrapped)
+
+
+if canary:
+    _wrap(builtins, "eval", "eval", lambda a, _: bool(a) and isinstance(a[0], (str, bytes)))
+    _wrap(builtins, "exec", "exec", lambda a, _: bool(a) and isinstance(a[0], (str, bytes)))
+    _wrap(builtins, "open", "open")
+    _wrap(os, "system", "os.system")
+    _wrap(os, "popen", "os.popen")
+    _wrap(subprocess, "Popen", "subprocess")
+    _wrap(pickle, "loads", "pickle.loads")
+    _wrap(urllib.request, "urlopen", "urllib.request.urlopen")
+    for _m in ("read_text", "write_text", "read_bytes", "write_bytes", "open"):
+        _wrap(pathlib.Path, _m, f"Path.{_m}")
+    try:
+        import yaml as _yaml
+        _wrap(_yaml, "load", "yaml.load")
+    except Exception:
+        pass
+
+    @atexit.register
+    def _report_hit():
+        if _HIT:
+            print(f"QWM_SINK_HIT={_HIT}", flush=True)
 
 
 class _Mock(MagicMock):
     def __call__(self, *a, **k):
-        return a[0] if len(a) == 1 and not k and callable(a[0]) else super().__call__(*a, **k)
+        if len(a) == 1 and not k and callable(a[0]):
+            return a[0]
+        _hit(self._extract_mock_name() or "mock", a, k)
+        return super().__call__(*a, **k)
 
 
 class _Loader(importlib.abc.Loader):
@@ -130,7 +193,7 @@ def _sandbox(d: Path, repo: Path) -> list[str] | None:
     return None
 
 
-async def _run(script: str, repo: Path, python: str | None, lang: str = "python") -> tuple[str, int]:
+async def _run(script: str, repo: Path, python: str | None, lang: str = "python", canary: str = "") -> tuple[str, int]:
     """Run the script in an empty temp dir; return (output, exit code)."""
     env = {k: v for k, v in os.environ.items() if k not in _SECRET_ENV}
     env["PYTHONPATH"] = env["NODE_PATH"] = str(repo)
@@ -145,7 +208,7 @@ async def _run(script: str, repo: Path, python: str | None, lang: str = "python"
                 cmd = [python, "poc.py"]
             else:
                 (Path(d) / "runner.py").write_text(RUNNER, encoding="utf-8")
-                cmd = [sys.executable, "runner.py", str(repo), "poc.py"]
+                cmd = [sys.executable, "runner.py", str(repo), "poc.py", *([canary] if canary else [])]
         if sandbox := _sandbox(Path(d), repo):
             env["HOME"] = env["TMPDIR"] = d  # nothing may write to the real home or /tmp
             cmd = [*sandbox, *cmd]
@@ -182,6 +245,12 @@ async def _approve(cand_id: str, script: str) -> bool:
     return await confirm(f"run this PoC for {cand_id}?")
 
 
+_HOOKED_PREFIXES = (
+    "eval", "exec", "os.system", "subprocess.", "open", "pickle.loads",
+    "yaml.load", "Path.read_", "Path.write_", "requests.", "httpx.", "urllib.",
+)
+
+
 async def verify(session, cand: dict, repo: Path, model: str, effort: str, python: str | None = None, stream_fn=stream, stats=None, approve=None) -> dict | None:
     """Proof for one candidate, or None when no try prints the canary."""
     lang = cand.get("lang", "python")
@@ -201,6 +270,7 @@ async def verify(session, cand: dict, repo: Path, model: str, effort: str, pytho
         "repo": str(repo),
         "canary": canary,
     }
+    need_sink = lang == "python" and python is None and cand["rule"].startswith(_HOOKED_PREFIXES)
     last = {}
     for attempt in range(1, MAX_TRIES + 1):
         user = json.dumps({**payload, "previous_attempt": last} if last else payload, ensure_ascii=False)
@@ -216,12 +286,24 @@ async def verify(session, cand: dict, repo: Path, model: str, effort: str, pytho
         if approve is not None and not await approve(cand["id"], script):
             print(f"declined {cand['id']}: not run")
             return None
-        out, code = await _run(script, repo, python, lang)
-        # shortcut: the gate sees the canary in the output, it cannot tell that the sink produced it
-        # -> run the PoC against a build of the target where only the sink can reach the canary
-        if code == 0 and f"CANARY={canary}" in out:
-            return {"poc": script, "canary": canary, "attempts": attempt, "output": out}
-        last = {"script": script, "exit_code": code, "output": out[-2_000:]}
+        out, code = await _run(script, repo, python, lang, canary=canary)
+        sink_hit = ""
+        kept_lines = []
+        for ln in out.splitlines():
+            if ln.startswith("QWM_SINK_HIT="):
+                sink_hit = ln.split("=", 1)[1].strip()
+            else:
+                kept_lines.append(ln)
+        clean_out = "\n".join(kept_lines) + ("\n" if out.endswith("\n") and kept_lines else "")
+        if code == 0 and f"CANARY={canary}" in clean_out:
+            if not need_sink or sink_hit:
+                return {"poc": script, "canary": canary, "attempts": attempt, "output": clean_out, "sink_hit": sink_hit}
+            last = {
+                "script": script, "exit_code": code,
+                "output": "error: canary printed without passing through the target sink\n" + clean_out[-1_500:],
+            }
+            continue
+        last = {"script": script, "exit_code": code, "output": clean_out[-2_000:]}
     return None
 
 
@@ -305,6 +387,7 @@ def selftest() -> None:
                     raise AssertionError("more tries than expected")
                 script = {
                     "good": 'import target\nprint("CANARY=" + target.run(repr(%s)))' % json.dumps(canary),
+                    "cheat": 'print("CANARY=" + %s)' % json.dumps(canary),
                     "wrong": 'print("CANARY=qwm-0000")',
                     "crash": "raise SystemExit(3)",
                 }[queue.pop(0)]
@@ -315,8 +398,10 @@ def selftest() -> None:
         os.environ["QWM_API_KEY"], os.environ["AA_API_KEY"] = "secret-one", "secret-two"
         # first try proves it through eval, with the missing package mocked and no .pyc left in the repository
         proof = asyncio.run(verify(object(), cand, repo, "fake-model", "", stream_fn=stream_of("good")))
-        assert proof and proof["attempts"] == 1 and "CANARY=" + proof["canary"] in proof["output"], proof
+        assert proof and proof["attempts"] == 1 and proof["sink_hit"] == "eval" and "CANARY=" + proof["canary"] in proof["output"], proof
         assert not (repo / "__pycache__").exists()
+        # printing the canary directly without passing through eval is rejected
+        assert asyncio.run(verify(object(), cand, repo, "fake-model", "", stream_fn=stream_of("cheat", "cheat", "cheat"))) is None
         # a crash and a wrong canary are fed back; the third try proves it
         proof = asyncio.run(verify(object(), cand, repo, "fake-model", "", stream_fn=stream_of("crash", "wrong", "good")))
         assert proof and proof["attempts"] == 3, proof

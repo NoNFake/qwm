@@ -181,13 +181,19 @@ def _markdown(cand: dict, r: dict, applies: bool | None, cvss: tuple[str, float]
 - PoC on the patched copy: {closed}
 - Tests: {tests}
 """
+    sink_note = f" (sink confirmed: {cand['sink_hit']})" if cand.get("sink_hit") else ""
+    proof_note = (
+        f"PoC executed; canary `{cand['canary']}` printed (tries: {cand['attempts']}){sink_note}."
+        if sink_note
+        else f"PoC executed; canary `{cand['canary']}` printed (tries: {cand['attempts']}). The gate checks the canary string, not that the sink produced it."
+    )
     return f"""# {cand['vuln_type']} in {cand['file']}:{cand['line']}
 
 - ID: {cand['id']}
 - Severity: {severity}
 - Rule: {cand['rule']}
 {score}
-- Proof: PoC executed; canary `{cand['canary']}` printed (tries: {cand['attempts']}). The gate checks the canary string, not that the sink produced it.
+- Proof: {proof_note}
 
 ## Summary
 
@@ -244,6 +250,17 @@ async def run(cands: list[dict], repo: Path, model: str, effort: str, out_dir: P
         session_cm = aiohttp.ClientSession(trust_env=True)
         session = await session_cm.__aenter__()
     out_dir.mkdir(parents=True, exist_ok=True)
+    dedup: list[dict] = []
+    seen_keys: set[tuple[object, ...]] = set()
+    for c in cands:
+        if not isinstance(c, dict):
+            dedup.append(c)
+            continue
+        key = (c.get("file"), c.get("line"), c.get("rule"))
+        if key not in seen_keys:
+            seen_keys.add(key)
+            dedup.append(c)
+    cands = dedup
     failed, stats = 0, {"cost": 0.0}
     results: list[tuple[Path, dict] | None] = [None] * len(cands)
     progress = Progress("report", len(cands))
@@ -326,7 +343,12 @@ def selftest() -> None:
         async def fake_stream(session, messages, **kw):
             return Reply(replies.pop(0), [], {"opencode": {"allowance": 0.01}}, 0.0, 0.0)
 
-        cands = [cand, {**cand, "id": "ff00ff00"}, {**cand, "id": "cc00cc00"}, {**cand, "id": "dead0000"}]
+        cands = [
+            cand,
+            {**cand, "id": "ff00ff00", "rule": "exec"},
+            {**cand, "id": "cc00cc00", "rule": "os.system"},
+            {**cand, "id": "dead0000", "rule": "open"},
+        ]
         os.environ["QWM_CONCURRENCY"] = "1"  # the reply queue below is order-sensitive
         try:
             written = asyncio.run(run(cands, repo, "fake-model", "", Path(d) / "reports", verify=True,
@@ -389,6 +411,13 @@ def selftest() -> None:
         finally:
             os.environ.pop("QWM_CONCURRENCY", None)
         assert peak == 2 and [p.name.split("_")[0] for p in written] == ["p3", "p5", "p7"], (peak, written)
+
+        # duplicate (file, line, rule) entries collapse to one report; sink_hit is rendered
+        dup_cand = {**cand, "id": "d1", "sink_hit": "eval"}
+        dup_out = Path(d) / "dedup"
+        written = asyncio.run(run([dup_cand, {**dup_cand, "id": "d2"}], repo, "fake-model", "", dup_out,
+                                  session=object(), stream_fn=slow_stream))
+        assert len(written) == 1 and "sink confirmed: eval" in written[0].read_text(encoding="utf-8")
     print("selftest ok")
 
 

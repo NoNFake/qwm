@@ -1,4 +1,3 @@
-
 - Call a tool when you need real data or must change something. Do not describe the action, perform it.
 - Read before you write. Never guess file contents.
 - Use search to find code and replace for one exact edit; write_file only for new files or full rewrites.

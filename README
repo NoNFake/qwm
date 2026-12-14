@@ -43,6 +43,7 @@ Run
   qwm --model <name>             override default model
   qwm --effort <level>           set reasoning effort (low|medium|high|xhigh|max|off)
   qwm --scope "<text>"           set the authorized target scope for this session
+  qwm --scan [path]              run all 4 white-box scanner stages on path (supports --sarif, --external, --verify-patch, --test-cmd, --python, -y)
   qwm --version                  print version
   qwm --clean                    remove generated .qwm scan and eval files; sessions and audit stay
   uv run qwm --selftest          run built-in self-checks
@@ -64,7 +65,8 @@ A bash command that names a host outside the scope is blocked before it runs and
 blocked. Hosts in URLs are always checked; bare hostnames only when the command uses a network
 tool (nmap, curl, dig, ssh, ...), including user@host for ssh/scp/rsync. Proxy arguments
 (-x, --proxy) are treated as a hop, not a target. Loopback is always allowed; `*.example.com`
-covers subdomains but not the apex; IPs match exactly. Without a scope nothing is blocked.
+covers subdomains but not the apex; IPs and CIDR ranges (e.g. `10.0.0.0/8`) match directly.
+Without a scope nothing is blocked.
 
 This is an accident guard, not a security boundary. It does not inspect interpreters
 (python -c, perl, php, socat), the contents of scripts run as `./scan.sh` or `bash scan.sh`,
@@ -76,16 +78,17 @@ White-box scanner
 Four stages, each a module; they read and write files under .qwm/ of the current directory.
 Run them through the env that has qwm installed (`uv run` in the repo):
 
-  uv run python -m qwm.slice [path]  stage 1, no model: list sink and authz candidates -> .qwm/candidates.json
-  uv run python -m qwm.triage        stage 2: one model call per candidate, keep the likely ones -> .qwm/triage.json
-  uv run python -m qwm.poc --repo .  stage 3: run a model-written PoC per candidate, keep only what prints a canary -> .qwm/verified.json
+  uv run python -m qwm.slice [path]  stage 1, no model: list sink and authz candidates -> .qwm/candidates.json (supports --sarif, --external)
+  uv run python -m qwm.triage [--repo .]  stage 2: isolated model call per candidate (with optional read-only repo lookups) -> .qwm/triage.json
+  uv run python -m qwm.poc --repo .  stage 3: run a model-written PoC per candidate -> .qwm/verified.json
   uv run python -m qwm.report --repo .  stage 4: one markdown report per verified finding -> reports/<id>_<vuln_type>.md, plus reports/report.sarif
 
-Stage 1 parses Python with ast and scans JavaScript (.js/.mjs/.cjs) with regexes. Files larger
+Stage 1 parses Python with ast (including import aliases, SSRF/SSTI/XXE/deser, and Django path params),
+scans JS/TS regexes, and can ingest SARIF 2.1.0 (--sarif) or installed semgrep/gitleaks (--external). Files larger
 than 2 MB and the usual build dirs are skipped. A SQL call is a sink when the query is built at
 runtime (f-string, % or +, .format, or a local name bound to one); a parameterised query with a
-literal is not flagged. Authz candidates come from route decorators, so routes declared in an
-OpenAPI spec are invisible to stage 1. Stage 2 and 3 call the model with temperature 0 and no
+literal is not flagged. Authz candidates come from route decorators and Django URL patterns, so routes declared in an
+OpenAPI spec are invisible to stage 1. Stage 2 (with --repo) allows up to 3 read_file/search lookups; Stage 3 calls the model with temperature 0 and no
 tools. QWM_MAX_CANDIDATES caps the number of candidates a stage processes (0 = no cap).
 Artifacts are written atomically and updated after every decision, so a killed run keeps what
 was already decided.
@@ -98,9 +101,9 @@ falling back, auto is the default, off disables it. Every script is printed and 
 before it runs; --yes skips the question in a batch run, so read those scripts yourself.
 Add --python <venv_python> to run the PoC with the target's real dependencies instead of mocks.
 
-The canary gate proves only that the script printed CANARY=<random token>. A model knows the
-token and can print it without going through the sink, so "verified" here means "the PoC ran
-and printed the canary", not "the vulnerability was exploited". A report says so as well.
+The canary gate proves that the script printed CANARY=<random token>; for hooked Python sinks under the
+default runner, it also verifies the canary passed through the target sink (QWM_SINK_HIT). Report stage
+deduplicates identical (file, line, rule) findings.
 
 Stage 4 scores each finding with CVSS 3.1 and writes SARIF 2.1.0 for the whole run. The
 severity and CVSS metrics come from the same model that wrote the PoC. With --verify-patch it
@@ -141,6 +144,7 @@ Config (.env or environment)
   QWM_STREAM_TIMEOUT  total stream timeout in seconds (default: 600, 0 = off)
   QWM_STREAM_READ_TIMEOUT  max silence between chunks (default: 180, 0 = off)
   QWM_CONTEXT_LIMIT   fallback context window when models.dev does not know the model
+  QWM_WIDTH           max prose wrap width in terminal columns (default: 96, 0 = off)
   QWM_SCOPE           authorized target scope appended to system prompt
   QWM_REPO            override the repo slug used by /update (trusted config only)
   QWM_TRUST_CWD_ENV   set to 1 to let ./.env set every key (trusted workdir only)
@@ -159,12 +163,14 @@ Chat commands
   /provider [url] [key]  set a custom provider; bare /provider asks for url and key
   /effort [level]     pick or set effort; bare /effort opens the list
   /scope [text]       show or set scope; /scope - clears it
+  /findings [note|clear]  show, append to, or clear .qwm/findings.md
   /orch               pick the main model, then the sub-agent; /orch off disables
   /session [n|id]     pick or load a session; its history is reprinted
   /auto               toggle tool auto-approve (or press 'a' at [y/N/a])
   /usage              context window fill, session tokens, cache hit and cost
   /compact [focus]    summarize conversation in place to free context; optional focus
   /handoff [goal]     summarize into a fresh session with optional next goal
+  /fuck [on|off]      toggle prompt/modes/fuck mode
   /update             upgrade qwm and print what changed: commits and +additions/-deletions
                       per file, git-pull style, when a newer tag is known
   /new                start a new chat (same as /clear)
@@ -259,8 +265,11 @@ so treat it as a local record, not a tamper-proof ledger.
 
 Prompts & state
 ---------------
-  prompt/*            all non-hidden files loaded into system prompt (system first)
+  prompt/*            top-level non-hidden files loaded into system prompt (system first)
+  prompt/modes/*      optional mode prompts activated on demand (e.g. /fuck)
   .qwm/audit.jsonl    write_file, replace and bash audit log
+  .qwm/evidence/      full stdout logs (>500 chars) from bash runs, linked from audit.jsonl
+  .qwm/findings.md    engagement notes kept across /compact and /handoff
   .qwm/sessions/      saved chat sessions
   .qwm/eval_*.json    evaluation reports; qwm --clean removes them with the scan files
   ~/.cache/qwm/       models.dev, rating and update-check cache; not project state

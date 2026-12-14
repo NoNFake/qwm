@@ -1,4 +1,4 @@
-import asyncio, contextlib, difflib, json, os, re, signal, subprocess, time
+import asyncio, contextlib, difflib, hashlib, ipaddress, json, os, re, signal, subprocess, time
 from fnmatch import fnmatch
 from collections import deque
 from pathlib import Path
@@ -9,6 +9,7 @@ MAX_FILE = 15_000
 MAX_OUT  = 8_000
 MAX_TAIL = 2_000
 MAX_PRINT = 20_000
+MAX_EVIDENCE = 256_000
 HEAD_OUT = MAX_OUT - MAX_TAIL
 TIMEOUT  = _num_env("QWM_BASH_TIMEOUT", 300)  # None = no limit
 _SECRET_ENV = {"QWM_API_KEY", "AA_API_KEY"}
@@ -47,7 +48,12 @@ def out_of_scope(cmd: str) -> list[str]:
     scope = os.getenv("QWM_SCOPE", "")
     if not scope.strip():
         return []
-    pats = re.findall(r"(?:\*\.)?(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+", scope.lower())
+    nets = []
+    for tok in re.findall(r"[0-9a-fA-F:.]+/\d{1,3}", scope):
+        with contextlib.suppress(ValueError):
+            nets.append(ipaddress.ip_network(tok, strict=False))
+    host_scope = re.sub(r"[0-9a-fA-F:.]+/\d{1,3}", " ", scope.lower())
+    pats = re.findall(r"(?:\*\.)?(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+", host_scope)
     cmd = _PROXY_ARG.sub(" ", cmd)
     hosts = {h.strip(".,;'\"").strip("[]") for h in re.findall(r"://(?:[^/\s@]+@)?(\[[0-9a-fA-F:]+\]|\w[^/\s:@]*)", cmd)}
     if _NET_TOOL.search(cmd.lower()):
@@ -60,11 +66,20 @@ def out_of_scope(cmd: str) -> list[str]:
             h for h in re.findall(r"[\w.-]+@((?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+)", cmd)
             if h.rsplit(".", 1)[-1].lower() not in _FILE_EXT
         }
-    return sorted(
-        h for h in hosts
-        if h.lower() not in ("localhost", "::1", "0.0.0.0") and not h.startswith("127.")
-        and not any(fnmatch(h.lower(), p) for p in pats)
-    )
+
+    def _allowed(h: str) -> bool:
+        low = h.lower()
+        if low in ("localhost", "::1", "0.0.0.0") or low.startswith("127."):
+            return True
+        if any(fnmatch(low, p) for p in pats):
+            return True
+        try:
+            ip = ipaddress.ip_address(h)
+            return any(ip in net for net in nets)
+        except ValueError:
+            return False
+
+    return sorted(h for h in hosts if not _allowed(h))
 
 
 DELEGATE = {
@@ -165,17 +180,16 @@ SCHEMAS = [
 ]
 
 
-def safe(path: str) -> Path:
-    root = Path.cwd().resolve()
-    p = (root / path).resolve()
+def safe(path: str, root: Path | None = None) -> Path:
+    base = (root or Path.cwd()).resolve()
+    p = (base / path).resolve()
 
-    if not p.is_relative_to(root):
+    if not p.is_relative_to(base):
         raise ValueError(f"outside workspace: {path}")
     return p
 
 
-def _check_writable(path: Path) -> str | None:
-    root = Path.cwd().resolve()
+def _check_writable(path: Path, root: Path) -> str | None:
     if any(path.is_relative_to(root / d) for d in (".qwm", ".git")):
         return "error: .qwm/ and .git/ are qwm/git-owned; use bash if you really must"
     return None
@@ -206,10 +220,20 @@ def _search_files(root: Path, base: Path, rx: re.Pattern, glob_pat: str, cap: in
         return "no matches"
     return "\n".join(hits) + (f"\n[{cap} matches, stopped]" if len(hits) >= cap else "")
 
-def _audit(tool: str, args: dict, outcome: str) -> None:
-    p = Path.cwd() / ".qwm" / "audit.jsonl"
-    rec = {"ts": int(time.time()), "tool": tool, "args": args, "out": outcome[:500]}
+def _audit(tool: str, args: dict, outcome: str, full: str | None = None) -> None:
+    qwm_dir = Path.cwd() / ".qwm"
+    p = qwm_dir / "audit.jsonl"
+    rec: dict[str, object] = {"ts": int(time.time()), "tool": tool, "args": args, "out": outcome[:500]}
     try:
+        if full is not None and len(full) > 500:
+            ev_dir = qwm_dir / "evidence"
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha1(full.encode("utf-8", errors="replace")).hexdigest()[:8]
+            ev = ev_dir / f"{rec['ts']}_{digest}.log"
+            ev.write_text(full, encoding="utf-8")
+            with contextlib.suppress(OSError):
+                ev.chmod(0o600)
+            rec["evidence"] = f".qwm/evidence/{ev.name}"
         p.parent.mkdir(parents=True, exist_ok=True)
         with p.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -307,12 +331,14 @@ async def run(
     args: dict,
     confirm,
     out=print,
+    root: Path | None = None,
 ) -> str:
     if not isinstance(args, dict):
         return "error: tool arguments must be a JSON object"
+    base = (root or Path.cwd()).resolve()
     try:
         if name == "read_file":
-            path = safe(args["path"])
+            path = safe(args["path"], base)
             offset = max(1, int(args.get("offset") or 1))
             limit = max(0, int(args["limit"])) if args.get("limit") is not None else None
             text, truncated = _read_text(path, offset, limit)
@@ -326,14 +352,13 @@ async def run(
                 rx = re.compile(pat)
             except re.error as e:
                 return f"error: bad regex: {e}"
-            base = Path.cwd().resolve()
-            root = safe(args.get("path") or ".")
+            target = safe(args.get("path") or ".", base)
             cap = max(1, min(int(args.get("max_results") or 100), 500))
-            return await asyncio.to_thread(_search_files, root, base, rx, str(args.get("glob") or "*"), cap)
+            return await asyncio.to_thread(_search_files, target, base, rx, str(args.get("glob") or "*"), cap)
 
         if name == "replace":
-            path = safe(args["path"])
-            if err := _check_writable(path):
+            path = safe(args["path"], base)
+            if err := _check_writable(path, base):
                 return err
             old, new = args.get("old"), args.get("new")
             if not isinstance(old, str) or not old or not isinstance(new, str):
@@ -350,7 +375,7 @@ async def run(
             changed = text.replace(old, new, 1)
             added, removed = _show_diff(text, changed, out)
             try:
-                shown = path.relative_to(Path.cwd().resolve())
+                shown = path.relative_to(base)
             except ValueError:
                 shown = path
             if not await confirm(f"replace 1 occurrence in {shown}?"):
@@ -364,11 +389,11 @@ async def run(
         if name == "write_file":
             if not isinstance(args.get("content"), str):
                 return "error: content must be a string"
-            path = safe(args["path"])
-            if err := _check_writable(path):
+            path = safe(args["path"], base)
+            if err := _check_writable(path, base):
                 return err
             try:
-                shown = path.relative_to(Path.cwd().resolve())
+                shown = path.relative_to(base)
             except ValueError:
                 shown = path
             res = f"written {len(args['content'])} chars"
@@ -411,7 +436,8 @@ async def run(
             )
             head: list[str] = []
             tail: deque[str] = deque()
-            head_len = tail_len = total = printed = 0
+            ev_parts: list[str] = []
+            head_len = tail_len = ev_len = total = printed = 0
             print_stopped = False
 
             def body() -> str:
@@ -424,11 +450,15 @@ async def run(
                 return "".join(head) + f"\n[... {gap} chars omitted ...]\n" + tail_s
 
             async def _read() -> None:
-                nonlocal head_len, tail_len, total, printed, print_stopped
+                nonlocal head_len, tail_len, ev_len, total, printed, print_stopped
                 assert proc.stdout is not None
                 while data := await proc.stdout.read(65536):
                     s = data.decode(errors="replace")
                     total += len(s)
+                    if ev_len < MAX_EVIDENCE:
+                        ev_piece = s[: MAX_EVIDENCE - ev_len]
+                        ev_parts.append(ev_piece)
+                        ev_len += len(ev_piece)
                     room = HEAD_OUT - head_len
                     if room > 0:
                         piece = s[:room]
@@ -471,7 +501,7 @@ async def run(
                 res = f"timeout after {TIMEOUT:g}s\n{body()}"
             else:
                 res = f"exit {proc.returncode}\n{body()}"
-            _audit(name, {"cmd": cmd}, res)
+            _audit(name, {"cmd": cmd}, res, full="".join(ev_parts))
             return res
 
         return f"unknown tool: {name}"

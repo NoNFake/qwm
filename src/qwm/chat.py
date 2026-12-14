@@ -1,4 +1,4 @@
-import asyncio, contextlib, json, os, re, time
+import asyncio, contextlib, json, os, re, shutil, sys, time
 from dataclasses import dataclass
 from pathlib import Path
 import aiohttp
@@ -135,26 +135,129 @@ class Reply:
         out = u.get("completion_tokens", 0)
         gen = self.elapsed - self.ttft
         speed = out / gen if gen > 0 else 0
-
         think = u.get("completion_tokens_details", {}).get("reasoning_tokens", 0)
-        cache = u.get("prompt_tokens_details", {}).get("cached_tokens", 0)
         lim = ctx_limit or int(os.getenv("QWM_CONTEXT_LIMIT", "0"))
-        ctx = f"ctx {_tok(inp)}/{_tok(lim)} ({_pct(inp, lim)}%)" if lim > 0 else f"ctx {_tok(inp)}"
-        cost, list_cost, bill = _usage_cost(self.usage, self.model)
-        sum_s = f" (sum ${session_cost:.4f})" if session_cost > 0 else ""
+        cost, _, _ = _usage_cost(self.usage, self.model)
         tag = f"{self.model} ({self.effort})" if self.effort else self.model
 
-        return (
-            f"{tag} · {self.elapsed:.1f}s · {out} out ({think} reasoning)"
-            f" · {ctx} · cache {cache}"
-            f" · {speed:.0f} tok/s · ttft {self.ttft:.1f}s"
-            f" · ${cost:.6f} (${list_cost:.6f}){sum_s}"
-            f" · {bill or '?'}"
-        )
+        parts = [p for p in (tag, f"{self.elapsed:.1f}s") if p]
+        parts.append(f"{_tok(out)} out" + (f" ({_tok(think)}r)" if think else ""))
+        if speed > 0:
+            parts.append(f"{speed:.0f} t/s")
+        if inp > 0:
+            parts.append(f"ctx {_tok(inp)}/{_tok(lim)} ({_pct(inp, lim)}%)" if lim > 0 else f"ctx {_tok(inp)}")
+        if cost > 0:
+            sum_s = f" (sum ${session_cost:.4f})" if session_cost > cost + 1e-6 else ""
+            parts.append(f"${cost:.4f}{sum_s}")
+        elif session_cost > 0:
+            parts.append(f"sum ${session_cost:.4f}")
+        return " · ".join(parts)
 
 
 def _print(text: str, dim: bool = False) -> None:
     print(f"\033[2m{text}\033[0m" if dim else text, end="", flush=True)
+
+
+def _text_width() -> int:
+    """Prose wrap width in TTY columns (QWM_WIDTH, default 96; 0 = off or non-TTY)."""
+    if not sys.stdout.isatty():
+        return 0
+    cap = _num_env("QWM_WIDTH", 96)
+    if cap is None or cap <= 0:
+        return 0
+    return max(20, min(int(cap), shutil.get_terminal_size((96, 24)).columns))
+
+
+class _Wrap:
+    """Streaming word wrapper for prose; leaves indented code lines unwrapped."""
+
+    def __init__(self, width: int, write):
+        self.width, self.write = max(1, width), write
+        self.col = 0
+        self.space = self.word = self.lead = ""
+        self.dim = self.code = False
+        self.sol = True
+
+    def _out(self, s: str) -> None:
+        if s:
+            self.write(f"\033[2m{s}\033[0m" if self.dim else s)
+
+    def _flush_lead(self) -> None:
+        if self.lead:
+            self._out(self.lead)
+            self.col += len(self.lead.expandtabs(4))
+            self.lead = ""
+            self.sol = False
+
+    def _flush_word(self) -> None:
+        if not self.word:
+            return
+        need = (len(self.space) if self.col else 0) + len(self.word)
+        if self.col and self.col + need > self.width:
+            self.write("\n")
+            self.col = 0
+            self.space = ""
+        elif self.col and self.space:
+            self._out(self.space)
+            self.col += len(self.space)
+            self.space = ""
+        else:
+            self.space = ""
+        self._out(self.word)
+        self.col += len(self.word)
+        self.word = ""
+
+    def feed(self, text: str, dim: bool = False) -> None:
+        if dim != self.dim:
+            self._flush_lead()
+            self._flush_word()
+            self.dim = dim
+        for ch in text:
+            if ch == "\r":
+                continue
+            if ch == "\n":
+                self._flush_lead()
+                self._flush_word()
+                self.space = ""
+                self.write("\n")
+                self.col = 0
+                self.sol = True
+                self.code = False
+                continue
+            if self.sol:
+                if ch in (" ", "\t"):
+                    self.lead += ch
+                    if ch == "\t" or len(self.lead) >= 2:
+                        self.code = True
+                    continue
+                self._flush_lead()
+                self.sol = False
+            if self.code:
+                self._out(ch)
+                self.col += 1
+            elif ch in (" ", "\t"):
+                self._flush_word()
+                self.space += " "
+            else:
+                self.word += ch
+                if len(self.word) >= self.width:
+                    self._flush_word()
+
+    def flush(self) -> None:
+        self._flush_lead()
+        self._flush_word()
+        self.space = ""
+
+
+def _wrap_text(text: str, width: int | None = None) -> str:
+    w = _text_width() if width is None else width
+    if w <= 0 or not text:
+        return text
+    out: list[str] = []
+    wrap = _Wrap(w, out.append)
+    wrap.feed(text)
+    wrap.flush()
+    return "".join(out)
 
 
 async def _spin(t0: float) -> None:
@@ -378,6 +481,7 @@ async def stream(
     attempts = 0
     spin = asyncio.create_task(_spin(t0)) if emit is _print else None
     spin_done = False
+    wrap = _Wrap(w, lambda s: print(s, end="", flush=True)) if emit is _print and (w := _text_width()) else None
 
     def stop_spin() -> None:
         nonlocal spin_done
@@ -388,7 +492,10 @@ async def stream(
 
     def on_emit(s: str, dim: bool = False) -> None:
         stop_spin()
-        emit(s, dim)
+        if wrap:
+            wrap.feed(s, dim)
+        else:
+            emit(s, dim)
 
     try:
         while True:
@@ -470,6 +577,8 @@ async def stream(
             stop_spin()
             with contextlib.suppress(asyncio.CancelledError):
                 await spin
+        if wrap:
+            wrap.flush()
 
     return Reply(
         text="".join(text),

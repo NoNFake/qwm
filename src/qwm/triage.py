@@ -10,6 +10,10 @@ import aiohttp
 
 from .chat import EFFORT, MODEL, Reply, _conc, _effort, _num_env, _usage_cost, stream
 from .progress import Progress
+from .tools import SCHEMAS, run as run_tool
+
+READ_TOOLS = [t for t in SCHEMAS if t["function"]["name"] in ("read_file", "search")]
+MAX_LOOKUPS = 3
 
 SYSTEM = """You are a security triage agent. You see one code slice and decide whether untrusted input reaches a dangerous sink, or an authz/IDOR gap exists.
 Reply with strict JSON only: no markdown, no prose, no code fences.
@@ -64,8 +68,8 @@ def parse_verdict(text: str) -> dict | None:
     return v
 
 
-async def _verdict(session, cand: dict, model: str, effort: str, stream_fn=stream, stats=None) -> dict:
-    """One fresh context per candidate, no tools; one retry on invalid JSON, then DROP/invalid_json."""
+async def _verdict(session, cand: dict, model: str, effort: str, stream_fn=stream, stats=None, repo: Path | None = None) -> dict:
+    """One fresh context per candidate; optional read-only repo lookups, then strict-JSON verdict."""
     payload = {
         "kind": cand["kind"],
         "rule": cand["rule"],
@@ -73,19 +77,49 @@ async def _verdict(session, cand: dict, model: str, effort: str, stream_fn=strea
         "callers": cand.get("callers", []),
         "code_slice": cand.get("code_slice", ""),
     }
-    # shortcut: the model only sees the slice, no repo search
-    # -> pass file paths so a later stage can fetch more context on demand
+    sys_prompt = SYSTEM + (
+        f"\nYou may call read_file or search (up to {MAX_LOOKUPS} lookups) to inspect callers, "
+        "middleware, or sanitizers before replying with the final JSON verdict."
+        if repo is not None else ""
+    )
     user = json.dumps(payload, ensure_ascii=False)
-    for _ in range(2):
+    msgs: list[dict] = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}]
+
+    async def _deny(_: str) -> bool:
+        return False
+
+    for rnd in range(MAX_LOOKUPS + 1):
+        tools = READ_TOOLS if (repo is not None and rnd < MAX_LOOKUPS) else None
         reply = await stream_fn(
-            session,
-            [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
-            sid=uuid.uuid4().hex, model=model, effort=effort, temp=0.0, emit=lambda *_: None,
+            session, msgs, tools=tools, sid=uuid.uuid4().hex, model=model, effort=effort, temp=0.0, emit=lambda *_: None,
         )
         if stats is not None:
             stats["cost"] += _usage_cost(reply.usage, reply.model)[0]
-        if (v := parse_verdict(reply.text)) is not None:
-            return v
+        if tools is None or not reply.calls:
+            if (v := parse_verdict(reply.text)) is not None:
+                return v
+            break
+        msgs.append({"role": "assistant", "content": reply.text or None, "tool_calls": reply.calls})
+        for call in reply.calls:
+            cname = call["function"]["name"]
+            try:
+                cargs = json.loads(call["function"]["arguments"] or "{}")
+            except json.JSONDecodeError:
+                res = "error: invalid JSON"
+            else:
+                res = (
+                    await run_tool(cname, cargs, _deny, root=repo)
+                    if cname in ("read_file", "search") and isinstance(cargs, dict)
+                    else "error: only read_file and search are allowed in triage"
+                )
+            msgs.append({"role": "tool", "tool_call_id": call["id"], "content": res})
+    reply = await stream_fn(
+        session, msgs, tools=None, sid=uuid.uuid4().hex, model=model, effort=effort, temp=0.0, emit=lambda *_: None,
+    )
+    if stats is not None:
+        stats["cost"] += _usage_cost(reply.usage, reply.model)[0]
+    if (v := parse_verdict(reply.text)) is not None:
+        return v
     return {"verdict": "DROP", "reason": "invalid_json"}
 
 
@@ -96,7 +130,7 @@ def _write(path: Path, kept: list[dict]) -> None:
     tmp.replace(path)
 
 
-async def run(cands: list[dict], model: str, effort: str, out_path: Path | None = None, session=None, stream_fn=stream) -> list[dict]:
+async def run(cands: list[dict], model: str, effort: str, out_path: Path | None = None, session=None, stream_fn=stream, repo: Path | None = None) -> list[dict]:
     own = session is None
     if own:
         session_cm = aiohttp.ClientSession(trust_env=True)
@@ -111,7 +145,7 @@ async def run(cands: list[dict], model: str, effort: str, out_path: Path | None 
         async with sem:
             progress.start()
             try:
-                v = await _verdict(session, cand, model, effort, stream_fn, stats)
+                v = await _verdict(session, cand, model, effort, stream_fn, stats, repo=repo)
             except Exception as e:  # one failed call must not throw away the whole run
                 failed += 1
                 progress.line(f"error {cand.get('id', '?')}: {e}")
@@ -245,6 +279,23 @@ def selftest() -> None:
         finally:
             os.environ.pop("QWM_CONCURRENCY", None)
         assert [k["id"] for k in kept] == ["x", "y"] == [k["id"] for k in json.loads(out2.read_text(encoding="utf-8"))]
+
+        # with repo=..., triage can inspect sibling files via read_file before deciding
+        repo_dir = Path(d) / "repo"
+        repo_dir.mkdir()
+        (repo_dir / "auth.py").write_text("def check_owner(u): return True\n", encoding="utf-8")
+        tool_seen: list[str] = []
+
+        async def lookup_stream(session, messages, tools=None, **kw):
+            if not any(m["role"] == "tool" for m in messages):
+                assert tools and {t["function"]["name"] for t in tools} == {"read_file", "search"}
+                return Reply("", [{"id": "l1", "type": "function", "function": {
+                    "name": "read_file", "arguments": '{"path": "auth.py"}'}}], None, 0.0, 0.0)
+            tool_seen.append(messages[-1]["content"])
+            return Reply(good_drop, [], None, 0.0, 0.0)
+
+        res = asyncio.run(run(cands[:1], "fake-model", "", None, session=object(), stream_fn=lookup_stream, repo=repo_dir))
+        assert res == [] and tool_seen and "check_owner" in tool_seen[0], (res, tool_seen)
     print("selftest ok")
 
 
@@ -254,7 +305,8 @@ async def _amain(args) -> None:
     in_path = Path(args.input)
     cands = _cap(json.loads(in_path.read_text(encoding="utf-8")))
     eff = _effort(args.effort)
-    await run(cands, args.model, eff, Path(args.output))
+    repo = Path(args.repo).resolve() if args.repo else None
+    await run(cands, args.model, eff, Path(args.output), repo=repo)
 
 
 def main() -> None:
@@ -263,6 +315,7 @@ def main() -> None:
     ap.add_argument("--effort", default=EFFORT)
     ap.add_argument("--input", default=".qwm/candidates.json")
     ap.add_argument("--output", default=".qwm/triage.json")
+    ap.add_argument("--repo", default=None, help="optional repository root for read-only lookups")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
     if args.selftest:

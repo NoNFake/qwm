@@ -4,7 +4,7 @@ Python is parsed with ast; JavaScript (.js/.mjs/.cjs) is matched with regexes, s
 code window and its callers are unknown.
 Usage: python -m qwm.slice [path]   writes .qwm/candidates.json
 """
-import argparse, ast, hashlib, json, re, tempfile, warnings
+import argparse, ast, contextlib, hashlib, json, re, shutil, subprocess, tempfile, warnings
 from pathlib import Path
 
 SKIP = {".venv", "venv", ".git", "__pycache__", "tests", "node_modules"}
@@ -22,6 +22,9 @@ JS_SINKS = (
     (re.compile(r"\bdocument\.write(?:ln)?\s*\("), "document.write"),
     (re.compile(r"\b(?:readFile|readFileSync|writeFile|writeFileSync|createReadStream|createWriteStream)\s*\("), "fs"),
     (re.compile(r"\brequire\s*\(\s*[^'\"\s)]"), "dynamic require"),
+    (re.compile(r"\bfetch\s*\(\s*[^'\"\s)]"), "ssrf"),
+    (re.compile(r"\baxios\.(?:get|post|put|patch|delete|request)\s*\(\s*[^'\"\s)]"), "ssrf"),
+    (re.compile(r"\.(?:query|execute)\s*\(\s*(?:`[^`]*\$\{|[^'\"\s)]*\+)"), "sql:query"),
 )
 JS_ROUTE = re.compile(r"\.(?:get|post|put|patch|delete|all|use)\s*\(\s*['\"][^'\"]*:(\w+)")
 
@@ -68,19 +71,53 @@ def _dynamic(node, assigns: dict, depth: int = 0) -> bool:
     return False
 
 
-def _rule(call: ast.Call, assigns: dict | None = None) -> str | None:
+def _aliases(tree) -> dict[str, str]:
+    """Map imported local names to their full module/symbol paths."""
+    out: dict[str, str] = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                if a.asname:
+                    out[a.asname] = a.name
+        elif isinstance(n, ast.ImportFrom) and n.module:
+            for a in n.names:
+                if a.name != "*":
+                    out[a.asname or a.name] = f"{n.module}.{a.name}"
+    return out
+
+
+def _resolve(fn: str, aliases: dict[str, str]) -> str:
+    if not aliases or not fn:
+        return fn
+    head, _, tail = fn.partition(".")
+    if head in aliases:
+        base = aliases[head]
+        return f"{base}.{tail}" if tail else base
+    return fn
+
+
+def _rule(call: ast.Call, assigns: dict | None = None, aliases: dict[str, str] | None = None) -> str | None:
     """Sink rule for a call, or None when the call is not a sink."""
-    fn = _name(call.func)
+    fn = _resolve(_name(call.func), aliases or {})
     kw = {k.arg: k.value for k in call.keywords}
     # shortcut: SQL is a sink only when its text is built at runtime, so a parameterised query
     # with a literal is not flagged; a string built in another function or module is missed
     if fn.split(".")[-1] in SQL_CALLS and call.args and _dynamic(call.args[0], assigns or {}):
         return f"sql:{fn.split('.')[-1]}"
-    # shortcut: aliases (import subprocess as sp, from subprocess import run) are not resolved
-    # -> keep an alias table per file from the import statements
     if fn.startswith(("subprocess.", "requests.", "httpx.")) and fn.split(".")[-1] not in ("Session", "AsyncClient", "Client"):
         return fn
-    if fn in ("os.system", "eval", "exec", "pickle.loads"):
+    if fn == "urllib.request.urlopen":
+        return fn
+    if fn.startswith("aiohttp.ClientSession.") and fn.split(".")[-1] in ("get", "post", "put", "patch", "delete", "request"):
+        return fn
+    if fn in ("render_template_string", "flask.render_template_string", "jinja2.Template"):
+        return fn
+    if fn in (
+        "xml.etree.ElementTree.fromstring", "xml.etree.ElementTree.parse",
+        "lxml.etree.fromstring", "lxml.etree.parse", "xml.sax.parseString",
+    ):
+        return fn
+    if fn in ("os.system", "eval", "exec", "pickle.loads", "marshal.loads", "shelve.open", "jsonpickle.decode"):
         return fn
     # shortcut: static open("config.json") is skipped by name only
     # -> a literal with format placeholders still needs a check
@@ -112,7 +149,7 @@ def _authz(fn) -> str | None:
             continue
         # shortcut: id-like is decided by the argument name
         # -> compare with the path parameters of the decorator
-        if a.arg == "id" or a.arg.endswith("_id") or "uuid" in a.arg or "slug" in a.arg:
+        if a.arg in ("id", "pk") or a.arg.endswith(("_id", "_pk")) or "uuid" in a.arg or "slug" in a.arg:
             return a.arg
     return None
 
@@ -127,15 +164,26 @@ def _src(lines: list[str], fn) -> str:
     return "\n".join(lines[start:fn.end_lineno])
 
 
-def _sinks(node, fn, out: list, assigns: dict | None = None) -> None:
+def _sinks(node, fn, out: list, assigns: dict | None = None, aliases: dict[str, str] | None = None) -> None:
     """Collect (call, rule, enclosing function) for sinks; the innermost function wins."""
     for child in ast.iter_child_nodes(node):
         if isinstance(child, FUNC):
-            _sinks(child, child, out, _assigns(child))
+            _sinks(child, child, out, _assigns(child), aliases)
             continue
-        if isinstance(child, ast.Call) and (rule := _rule(child, assigns)):
+        if isinstance(child, ast.Call) and (rule := _rule(child, assigns, aliases)):
             out.append((child, rule, fn))
-        _sinks(child, fn, out, assigns)
+        _sinks(child, fn, out, assigns, aliases)
+
+
+def _django_routes(tree, aliases: dict[str, str]) -> list[ast.Call]:
+    out: list[ast.Call] = []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call) and _resolve(_name(n.func), aliases).split(".")[-1] in ("path", "re_path"):
+            if n.args and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str):
+                pat = n.args[0].value
+                if "<" in pat and ">" in pat:
+                    out.append(n)
+    return out
 
 
 def _js_slice(lines: list[str], line: int) -> str:
@@ -200,10 +248,12 @@ def scan(root: Path) -> list[dict]:
     out = []
     for rel, (src, tree) in files.items():
         lines = src.splitlines()
+        aliases = _aliases(tree)
         found = []
-        _sinks(tree, None, found)
+        _sinks(tree, None, found, aliases=aliases)
         cands = [(c.lineno, "sink", rule, fn, c) for c, rule, fn in found]
         cands += [(f.lineno, "authz", f"authz:{arg}", f, f) for f in by_file[rel] if (arg := _authz(f))]
+        cands += [(c.lineno, "authz", "authz:url_param", None, c) for c in _django_routes(tree, aliases)]
         for line, kind, rule, fn, node in sorted(cands, key=lambda c: c[0]):
             name = fn.name if fn else "<module>"
             local = {f.name: f for f in by_file[rel] if f is not fn}
@@ -241,6 +291,91 @@ def scan(root: Path) -> list[dict]:
             })
     out += _js(js)
     return sorted(out, key=lambda c: (c["file"], c["line"]))
+
+
+_LANG_BY_EXT = {
+    ".py": "python", ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+    ".ts": "typescript", ".tsx": "typescript", ".go": "go", ".java": "java",
+    ".php": "php", ".rs": "rust", ".rb": "ruby", ".sol": "solidity",
+}
+
+
+def from_sarif(sarif_path: Path, root: Path) -> list[dict]:
+    """Convert SARIF 2.1.0 findings (e.g. semgrep, gitleaks) into qwm candidates."""
+    try:
+        data = json.loads(sarif_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    base = root.resolve()
+    out: list[dict] = []
+    for run_obj in data.get("runs") or []:
+        for res in run_obj.get("results") or []:
+            rule = str(res.get("ruleId") or "sarif")
+            loc = ((res.get("locations") or [{}])[0].get("physicalLocation") or {})
+            uri = str(((loc.get("artifactLocation") or {}).get("uri") or "")).removeprefix("file://")
+            if not uri:
+                continue
+            line = max(1, int(((loc.get("region") or {}).get("startLine") or 1)))
+            target = (base / uri).resolve()
+            rel = uri
+            code_slice = ""
+            if target.is_relative_to(base) and target.is_file():
+                rel = target.relative_to(base).as_posix()
+                with contextlib.suppress(OSError):
+                    code_slice = _js_slice(target.read_text(encoding="utf-8", errors="replace").splitlines(), line)
+            kind = "authz" if ("authz" in rule.lower() or "idor" in rule.lower()) else "sink"
+            lang = _LANG_BY_EXT.get(Path(rel).suffix.lower(), Path(rel).suffix.lstrip(".") or "text")
+            out.append({
+                "id": hashlib.sha1(f"{rel}:{line}:0:{rule}".encode()).hexdigest()[:8],
+                "kind": kind,
+                "rule": rule,
+                "file": rel,
+                "line": line,
+                "func_name": "",
+                "code_slice": code_slice,
+                "callers": [],
+                "lang": lang,
+            })
+    return out
+
+
+def run_external(root: Path) -> list[dict]:
+    """Run installed external SAST/secret scanners (semgrep, gitleaks) into SARIF and convert."""
+    out: list[dict] = []
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        if semgrep := shutil.which("semgrep"):
+            sf = tmp / "semgrep.sarif"
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    [semgrep, "--config", "auto", "--sarif", "--quiet", "-o", str(sf), str(root)],
+                    capture_output=True, text=True, timeout=120,
+                )
+            if sf.is_file():
+                out += from_sarif(sf, root)
+        if gitleaks := shutil.which("gitleaks"):
+            gf = tmp / "gitleaks.sarif"
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    [gitleaks, "detect", "--source", str(root), "--no-git", "--report-format", "sarif", "--report-path", str(gf)],
+                    capture_output=True, text=True, timeout=120,
+                )
+            if gf.is_file():
+                out += from_sarif(gf, root)
+    return out
+
+
+def merge_cands(*lists: list[dict]) -> list[dict]:
+    """Merge candidate lists, deduplicating by (file, line, rule)."""
+    seen: set[tuple[str, int, str]] = set()
+    merged: list[dict] = []
+    for lst in lists:
+        for c in lst:
+            key = (str(c.get("file", "")), int(c.get("line", 0)), str(c.get("rule", "")))
+            if key not in seen:
+                seen.add(key)
+                merged.append(c)
+    return sorted(merged, key=lambda c: (c["file"], c["line"]))
 
 
 def write(cands: list[dict], out: Path) -> None:
@@ -365,18 +500,53 @@ def selftest() -> None:
             encoding="utf-8")
         sql = scan(Path(d))
     assert [(c["rule"], c["func_name"]) for c in sql] == [("sql:execute", "find_user")], sql
+    # import aliases, extra rules (SSRF, SSTI, XXE, deser), Django url params, and SARIF import
+    alias_code = (
+        "import subprocess as sp, urllib.request\n"
+        "from flask import render_template_string\n"
+        "from xml.etree import ElementTree as ET\n"
+        "import marshal\n"
+        "def h(x):\n"
+        "    sp.run(x); urllib.request.urlopen(x); render_template_string(x); ET.fromstring(x); marshal.loads(x)\n"
+    )
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "mod.py").write_text(alias_code, encoding="utf-8")
+        (root / "urls.py").write_text("from django.urls import path\nurlpatterns = [path('items/<int:pk>/', v)]\n", encoding="utf-8")
+        (root / "app.ts").write_text("function f(u: string) { return fetch(u); }\n", encoding="utf-8")
+        sarif_p = root / "ext.sarif"
+        sarif_p.write_text(json.dumps({
+            "version": "2.1.0",
+            "runs": [{"results": [{"ruleId": "ts.ssrf", "locations": [{"physicalLocation": {
+                "artifactLocation": {"uri": "app.ts"}, "region": {"startLine": 1}}}]}]}],
+        }), encoding="utf-8")
+        ac = scan(root)
+        rules_found = {c["rule"] for c in ac}
+        assert {
+            "subprocess.run", "urllib.request.urlopen", "flask.render_template_string",
+            "xml.etree.ElementTree.fromstring", "marshal.loads", "authz:url_param",
+        } <= rules_found, rules_found
+        sc = from_sarif(sarif_p, root)
+        assert len(sc) == 1 and sc[0]["lang"] == "typescript" and "fetch(u)" in sc[0]["code_slice"], sc
+        assert len(merge_cands(ac, sc, sc)) == len(ac) + len(sc)
     print("selftest ok")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(prog="python -m qwm.slice", description=__doc__.splitlines()[0])
     ap.add_argument("path", nargs="?", default=".", help="repository root to scan")
+    ap.add_argument("--sarif", action="append", default=[], help="ingest additional SARIF 2.1.0 file(s)")
+    ap.add_argument("--external", action="store_true", help="also run installed semgrep/gitleaks if on PATH")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
     if args.selftest:
         selftest()
         return
-    cands = scan(Path(args.path))
+    root = Path(args.path)
+    extra = [from_sarif(Path(p), root) for p in args.sarif]
+    if args.external:
+        extra.append(run_external(root))
+    cands = merge_cands(scan(root), *extra)
     out = Path.cwd() / ".qwm" / "candidates.json"
     write(cands, out)
     print(f"{len(cands)} candidates -> {out}")

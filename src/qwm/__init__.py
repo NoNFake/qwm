@@ -1,4 +1,4 @@
-import os, re, sys, uuid, json, asyncio, argparse, contextlib, difflib, select, shutil, subprocess, termios, time, tty
+import os, random, re, sys, uuid, json, asyncio, argparse, contextlib, difflib, select, shutil, subprocess, termios, time, tty
 from importlib.metadata import PackageNotFoundError, metadata, version as pkg_version
 from pathlib import Path
 
@@ -13,6 +13,7 @@ _SAFE_CWD_KEYS = {
     "AA_API_KEY", "QWM_API_KEY", "QWM_MODEL", "QWM_EFFORT", "QWM_TEMP",
     "QWM_MAX_TOKENS", "QWM_MAX_ROUNDS", "QWM_BASH_TIMEOUT", "QWM_CONTEXT_LIMIT",
     "QWM_SCOPE", "QWM_RESPONSES", "QWM_STREAM_TIMEOUT", "QWM_STREAM_READ_TIMEOUT",
+    "QWM_WIDTH",
 }
 _TRUST_FLAG = "QWM_TRUST_CWD_ENV"
 _SKIPPED_CWD: list[tuple[str, str]] = []
@@ -103,9 +104,33 @@ def _load_system() -> str:
     return "\n\n".join(p for p in parts if p) or DEFAULT
 
 
-def _system(scope: str = "") -> str:
+def _load_mode(name: str) -> str:
+    if not name or name.startswith(".") or "/" in name or "\\" in name or PROMPT_DIR is None:
+        return ""
+    p = PROMPT_DIR / "modes" / name
+    return p.read_text(encoding="utf-8").strip() if p.is_file() else ""
+
+
+def _findings_path() -> Path:
+    return Path.cwd() / ".qwm" / "findings.md"
+
+
+def _load_findings(cap: int = 4000) -> str:
+    try:
+        text = _findings_path().read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    return text[-cap:] if len(text) > cap else text
+
+
+def _system(scope: str = "", mode: str = "") -> str:
     scope = scope.strip()
-    return SYSTEM + (f"\n\nAuthorized scope: {scope}" if scope else "")
+    prompt = (mode and _load_mode(mode)) or SYSTEM
+    if scope:
+        prompt += f"\n\nAuthorized scope: {scope}"
+    if notes := _load_findings():
+        prompt += f"\n\nEngagement findings (.qwm/findings.md):\n{notes}"
+    return prompt
 
 
 def _ignored_env_note() -> str:
@@ -467,14 +492,20 @@ async def turn(
     # a sub-agent writes through out (tagged, line-atomic); the main turn writes to the terminal
     say = print if out is None else out
 
+    sub_wrap = None
     if out is None:
         emit = _print  # stream() draws its spinner only for this exact callable
+    elif w := _chat._text_width():
+        sub_wrap = _chat._Wrap(max(20, w - len(out.tag)), out.write)
+        emit = sub_wrap.feed
     else:
         def emit(text: str, dim: bool = False) -> None:
             out.write(f"\033[2m{text}\033[0m" if dim else text)
 
     def fresh() -> None:
         """A streamed chunk can leave a partial line; the next line must not continue it."""
+        if sub_wrap is not None:
+            sub_wrap.flush()
         if out is not None:
             out.flush()
 
@@ -502,7 +533,7 @@ async def turn(
         clean, leaked = _dsml(reply.text)
         if final and clean:
             fresh()
-            say(clean)
+            say(_chat._wrap_text(clean))
         fresh()
         say(f"{gap}\033[2m{reply.line(stats['cost'], stats.get('ctx', 0))}\033[0m")
         if final:
@@ -608,12 +639,14 @@ COMMANDS = {
     "/provider": "set a custom base URL and API key",
     "/effort": "pick or set reasoning effort",
     "/scope": "show or set authorized scope (<text>)",
+    "/findings": "show, add, or clear engagement findings",
     "/orch": "pick the orchestrator and sub-agent models",
     "/session": "pick or load a saved session",
     "/auto": "toggle auto-approve for tools",
     "/usage": "context window fill, session tokens, cache hit, cost",
     "/compact": "summarize conversation in place to free context",
     "/handoff": "summarize into a fresh session for the next task",
+    "/fuck": "toggle special fuck prompt mode",
     "/update": "upgrade qwm to latest version",
     "/new": "start a new chat",
     "/clear": "start fresh session",
@@ -627,12 +660,14 @@ USAGE = {
     "/provider": "/provider [url] [key]  set a custom provider; bare /provider asks for url and key",
     "/effort": "/effort [level]     pick or set low | medium | high | xhigh | max | off",
     "/scope": "/scope <text>        set authorized scope; /scope - clears it",
+    "/findings": "/findings [note|clear]  show, append to, or clear .qwm/findings.md",
     "/orch": "/orch                pick the main model, then the sub-agent; /orch off disables",
     "/session": "/session [n|id]    load a saved session; bare /session opens the picker",
     "/auto": "/auto                 toggle tool auto-approve",
     "/usage": "/usage                context window fill, session tokens, cache hit, cost",
     "/compact": "/compact [focus]    summarize this session in place; optional focus instruction",
     "/handoff": "/handoff [goal]     carry a brief into a fresh session; optional next goal",
+    "/fuck": "/fuck [on|off]       toggle prompt/modes/fuck mode",
     "/update": "/update             upgrade qwm to the latest version",
     "/new": "/new                   start a new chat; same as /clear",
     "/clear": "/clear               start a fresh session",
@@ -762,6 +797,10 @@ def _complete_matches(text: str, models: list[dict], sessions: list[dict]) -> li
         opts = list(COMMANDS) + [c[1:] for c in COMMANDS]
     elif head == "/orch":
         opts = ["off"]
+    elif head == "/fuck":
+        opts = ["on", "off"]
+    elif head == "/findings":
+        opts = ["clear"]
     else:
         return []
     return list(dict.fromkeys(o for o in opts if o and o.startswith(arg)))
@@ -787,7 +826,7 @@ def _print_history(messages: list[dict], cap: int = 4000) -> None:
     for i, m in enumerate(rows):
         if i:
             print()
-        text = m["content"].strip()
+        text = _chat._wrap_text(m["content"].strip())
         if len(text) > cap:
             text = text[:cap] + f"\n\033[2m[... {len(text) - cap} chars omitted]\033[0m"
         print(f"\033[2m{'you' if m['role'] == 'user' else 'assistant'}:\033[0m {text}")
@@ -1013,6 +1052,24 @@ def _list_sessions(root: Path = SESSIONS_DIR) -> list[dict]:
     return items
 
 
+def _mascot() -> tuple[str, str, str]:
+    """Three-line 9-column cat mascot with per-launch random state, eyes, and held item."""
+    state = random.choice(("sleepy", "coffee", "item"))
+    if state == "sleepy":
+        top = random.choice((" /\\_/\\ z ", " /\\_/\\ zZ"))
+        eyes = random.choice(("-_-", "=_=", "u_u"))
+        paws = random.choice((" /> <\\   ", " /| |\\   "))
+    elif state == "coffee":
+        top = " /\\_/\\ ~ "
+        eyes = random.choice(("-_-", "o_o", "=_=", "o.o"))
+        paws = " /> c[_] "
+    else:
+        top = " /\\_/\\   "
+        eyes = random.choice(("o_o", "o.O", "-_-", ">_<", "o.o"))
+        paws = random.choice((" />[>_]  ", " /> o-   ", " /> ==+  ", " /> <\\   "))
+    return top, f"( {eyes} )  ", paws
+
+
 async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str = "") -> None:
     scope = (scope or os.getenv("QWM_SCOPE", "")).strip()
     os.environ["QWM_SCOPE"] = scope
@@ -1033,8 +1090,13 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
         lambda: _toolbar_text(stats),
     ) if sys.stdin.isatty() else None
     prefill = ""
-    base =[{"role": "system", "content": _system(scope)}] if SYSTEM else []
+    mode_name = ""
+    base = [{"role": "system", "content": _system(scope)}] if SYSTEM else []
     messages = list(base)
+
+    def sync_system() -> None:
+        base[:] = [{"role": "system", "content": _system(scope, mode_name)}] if SYSTEM else []
+        messages[:] = list(base) + [m for m in messages if m.get("role") != "system"]
     sid = uuid.uuid4().hex
     eff_tag = f" · effort {effort or 'default'}"
     plain = model  # the normal-mode model; orchestrator mode has its own main model
@@ -1172,7 +1234,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
 
     async def command(text: str) -> str | None:
         """Run a slash command: "" when it was handled, "exit" to quit, None when the text is a message."""
-        nonlocal model, messages, sid, scope, sessions_cache, models_cache
+        nonlocal model, messages, sid, scope, mode_name, sessions_cache, models_cache
         if text in ("/", "/help"):
             for cmd, desc in COMMANDS.items():
                 print(f"  {cmd:<10} {desc}")
@@ -1235,7 +1297,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 _save_session(sid, model, messages, bool(base))
             except OSError as e:
                 print(f"* session not saved: {e}")
-            print(summary)
+            print(_chat._wrap_text(summary))
             print(f"\033[2m{note}\033[0m")
             return ""
         if text in ("/clear", "/new"):
@@ -1324,9 +1386,45 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
             if scope.lower() in ("-", "clear", "off", "none"):
                 scope = ""
             os.environ["QWM_SCOPE"] = scope
-            base[:] = [{"role": "system", "content": _system(scope)}] if SYSTEM else []
-            messages = list(base) + [m for m in messages if m.get("role") != "system"]
+            sync_system()
             print(f"scope: {scope or 'cleared'}")
+            return ""
+        if text == "/fuck" or text.startswith("/fuck "):
+            arg = text[5:].strip().lower()
+            if arg in ("", "toggle"):
+                want = "" if mode_name == "fuck" else "fuck"
+            elif arg in ("on", "1"):
+                want = "fuck"
+            elif arg in ("off", "-", "0", "none"):
+                want = ""
+            else:
+                print("fuck: use /fuck, /fuck on, or /fuck off")
+                return ""
+            if want and not _load_mode(want):
+                print("fuck: prompt/modes/fuck not found")
+                return ""
+            mode_name = want
+            sync_system()
+            print(f"fuck: {'on' if mode_name else 'off'}")
+            return ""
+        if text == "/findings":
+            print(_load_findings() or "findings: empty; add with /findings <note>")
+            return ""
+        if text.startswith("/findings "):
+            arg = text[10:].strip()
+            fp = _findings_path()
+            if arg.lower() in ("-", "clear"):
+                fp.unlink(missing_ok=True)
+                sync_system()
+                print("findings: cleared")
+            elif arg:
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                with fp.open("a", encoding="utf-8") as f:
+                    f.write(f"- [{time.strftime('%Y-%m-%d %H:%M')}] {arg}\n")
+                with contextlib.suppress(OSError):
+                    fp.chmod(0o600)
+                sync_system()
+                print("findings: saved")
             return ""
         if text == "/provider" or text.startswith("/provider "):
             args = text.split()[1:]
@@ -1426,13 +1524,21 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
             print(f"\033[2m{note}\033[0m")
         if not _qwm_ignored():
             print("\033[2mqwm: .qwm/ (sessions, audit log) is not ignored by git here; do not commit it\033[0m")
-        print(f"qwm v{VER} · {model}{eff_tag} · {mode}{orch_tag}{scope_tag}{upd}")
-        print(f"\033[2mqwm: prompts, file contents and command output go to {_chat.BASE}\033[0m")
-        print("\033[2mtype / for commands · /help <cmd> · Tab completes options · Shift+Tab toggles the orchestrator\033[0m")
+        banner = (
+            f"qwm v{VER} · {model}{eff_tag} · {mode}{orch_tag}{scope_tag}{upd}",
+            f"\033[2mqwm: prompts, file contents and command output go to {_chat.BASE}\033[0m",
+            "\033[2mtype / for commands · /help <cmd> · Tab completes options · Shift+Tab toggles the orchestrator\033[0m",
+        )
+        if sys.stdout.isatty():
+            for art, row in zip(_mascot(), banner):
+                print(f"{art}  {row}")
+        else:
+            for row in banner:
+                print(row)
         while True:
             try:
-                tag = " orchestrator" if stats["sub"] else ""
-                msg = f"\n{model} [{stats['effort'] or 'default'}]{tag}> "
+                tags = (" orchestrator" if stats["sub"] else "") + (f" {mode_name}" if mode_name else "")
+                msg = f"\n{model} [{stats['effort'] or 'default'}]{tags}> "
                 raw = await ps.prompt_async(msg, default=prefill) if ps else input(msg)
                 prefill = ""
             except (EOFError, KeyboardInterrupt):
@@ -1512,12 +1618,45 @@ def _clean() -> tuple[int, float]:
     return len(gone), freed / 1_000_000
 
 
+async def _scan_pipeline(
+    repo: Path, model: str, effort: str, yes: bool,
+    verify_patch: bool, test_cmd: str | None, python: str | None,
+    sarif: list[str], external: bool,
+) -> None:
+    from . import poc, report, slice as sl, triage
+    repo = repo.resolve()
+    qwm_dir = Path.cwd() / ".qwm"
+    extra = [sl.from_sarif(Path(p), repo) for p in sarif]
+    if external:
+        extra.append(sl.run_external(repo))
+    cands = sl.merge_cands(sl.scan(repo), *extra)
+    sl.write(cands, qwm_dir / "candidates.json")
+    print(f"slice: {len(cands)} candidates -> {qwm_dir / 'candidates.json'}")
+    cands = triage._cap(cands)
+    async with aiohttp.ClientSession(trust_env=True) as session:
+        kept = await triage.run(cands, model, effort, qwm_dir / "triage.json", session=session, repo=repo)
+        proved = await poc.run(
+            kept, repo, model, effort, qwm_dir / "verified.json", python=python, session=session,
+            approve=None if yes else poc._approve,
+        )
+        await report.run(
+            proved, repo, model, effort, Path.cwd() / "reports",
+            verify=verify_patch, test_cmd=test_cmd, python=python, session=session,
+        )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(prog="qwm")
     ap.add_argument("--model", default=MODEL)
     ap.add_argument("--effort", default=None, help="low|medium|high|xhigh|max|off")
     ap.add_argument("--scope", default=None, help="authorized target scope for this session")
     ap.add_argument("-y", "--yes", action="store_true", help="auto-approve tools")
+    ap.add_argument("--scan", nargs="?", const=".", default=None, metavar="PATH", help="run white-box scanner pipeline on PATH")
+    ap.add_argument("--verify-patch", action="store_true", help="verify generated patches during --scan")
+    ap.add_argument("--test-cmd", default=None, help="test command to run on patched copy during --scan")
+    ap.add_argument("--python", default=None, help="interpreter with target dependencies for PoC stage")
+    ap.add_argument("--sarif", action="append", default=[], help="ingest SARIF file(s) into --scan")
+    ap.add_argument("--external", action="store_true", help="run installed semgrep/gitleaks during --scan")
     ap.add_argument("--eval", nargs="*", metavar="MODELS")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--clean", action="store_true", help="remove generated .qwm scan and eval files, keep sessions and the audit log")
@@ -1532,7 +1671,7 @@ def main() -> None:
         print(f"cleaned {n} files, {mb:.1f} MB from {Path.cwd() / '.qwm'}")
         return
     if not os.getenv("QWM_API_KEY", "").strip():
-        if args.eval is not None or not sys.stdin.isatty():
+        if args.eval is not None or args.scan is not None or not sys.stdin.isatty():
             raise SystemExit("qwm: QWM_API_KEY is not set; put it in ~/.config/qwm/.env or export it")
         print("qwm: no API key yet; set one with /provider <url> <key>")
     saved = _effort(str(_load_prefs().get("effort") or ""))
@@ -1541,6 +1680,12 @@ def main() -> None:
     effort = _effort(raw)
     if effort and effort not in EFFORTS:
         raise SystemExit(f"qwm: invalid effort {raw!r}; use {', '.join(EFFORTS)} or off")
+    if args.scan is not None:
+        asyncio.run(_scan_pipeline(
+            Path(args.scan), args.model, effort, args.yes,
+            args.verify_patch, args.test_cmd, args.python, args.sarif, args.external,
+        ))
+        return
     if args.eval is not None:
         from .eval import run_eval
         raw = " ".join(args.eval).strip("[]")
