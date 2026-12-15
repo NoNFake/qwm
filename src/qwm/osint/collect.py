@@ -40,7 +40,7 @@ _LAST_HIT: dict[str, float] = {}
 _CACHE_TTL = 3600
 _MIN_INTERVAL = 0.5
 
-_DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+_DOMAIN_RE = re.compile(r"^(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z]{2,63}$")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}")
 _ISO_TZ_RE = re.compile(r"T(\d{2}):\d{2}:\d{2}(Z|[+-]\d{2}:\d{2})?$")
 _TRACKER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -840,7 +840,7 @@ async def collect_dns(
                     added_r += 1
             elif rtype == "TXT":
                 if "v=spf1" in val.lower():
-                    for inc in re.findall(r"\binclude:([A-Za-z0-9.-]+)", val, flags=re.I):
+                    for inc in re.findall(r"\binclude:([A-Za-z0-9_.-]+)", val, flags=re.I):
                         inc_dom = _clean_domain(inc)
                         if inc_dom:
                             spf_includes.append(inc_dom)
