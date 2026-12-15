@@ -1,0 +1,252 @@
+"""OSINT tool schemas and dispatcher for qwm agent turns."""
+from pathlib import Path
+
+from ..tools import DELEGATE, SCHEMAS, _audit
+from ..triage import default_critic_model
+from . import DEFAULT_MAX_HOPS
+from .collect import collect
+from .correlate import critique_all, critique_relation
+from .dossier import export_all
+from .evidence import save_evidence
+from .graph import OsintGraph
+
+OSINT_LABELS = {
+    "osint_collect": "OSINT",
+    "osint_graph": "Graph",
+    "osint_critic": "Critic",
+    "osint_dossier": "Dossier",
+}
+
+OSINT_SCHEMAS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "osint_collect",
+            "description": "Run a deterministic, OPSEC-checked OSINT collector, save raw evidence by SHA-256, update graph.db, and return a concise summary",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "collector": {
+                        "type": "string",
+                        "enum": ["crtsh", "wayback", "github", "git_local", "gravatar", "rdap", "dns", "http_trackers"],
+                    },
+                    "target": {"type": "string", "description": "domain, IP, email, username, repo path, or URL"},
+                    "kind": {"type": "string", "enum": ["user", "org"], "description": "for github collector"},
+                },
+                "required": ["collector", "target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "osint_graph",
+            "description": "Query or update the OSINT SQLite entity/relation graph (summary, entities, relations, unexpanded pivots, or manual corroborated record)",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["summary", "entities", "relations", "pivots", "add_entity", "add_relation"],
+                    },
+                    "kind": {"type": "string"},
+                    "value": {"type": "string"},
+                    "src_kind": {"type": "string"},
+                    "src_value": {"type": "string"},
+                    "dst_kind": {"type": "string"},
+                    "dst_value": {"type": "string"},
+                    "rel_type": {"type": "string"},
+                    "status": {"type": "string"},
+                    "source_family": {"type": "string"},
+                    "tier": {"type": "string", "enum": ["primary", "secondary"]},
+                    "url": {"type": "string"},
+                    "summary": {"type": "string"},
+                    "limit": {"type": "integer"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "osint_critic",
+            "description": "Run the adversarial Defense Counsel critic in a fresh context on candidate graph relations (or one relation_id)",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "relation_id": {"type": "integer", "description": "specific relation ID, or omit to critique all unreviewed >=2-source relations"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "osint_dossier",
+            "description": "Export Markdown dossier (with SHA-256 Chain-of-Custody verification), JSON snapshot, and GraphML into out_dir",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "out_dir": {"type": "string", "description": "output directory (default: reports)"},
+                },
+            },
+        },
+    },
+]
+
+
+def osint_tool_schemas(opsec_mode: str, *, orchestrator: bool = False) -> list[dict]:
+    """Return tool schemas allowed in OSINT mode; omit bash/write tools outside active mode."""
+    by_name = {t["function"]["name"]: t for t in SCHEMAS}
+    read_only = [by_name[n] for n in ("read_file", "search") if n in by_name]
+    if orchestrator:
+        graph_tool = next(t for t in OSINT_SCHEMAS if t["function"]["name"] == "osint_graph")
+        return [*([by_name["read_file"]] if "read_file" in by_name else []), graph_tool, DELEGATE]
+    if opsec_mode == "active":
+        bash_tool = [by_name["bash"]] if "bash" in by_name else []
+        return [*OSINT_SCHEMAS, *read_only, *bash_tool]
+    return [*OSINT_SCHEMAS, *read_only]
+
+
+async def run_osint_tool(
+    name: str,
+    args: dict,
+    confirm=None,
+    *,
+    opsec_mode: str = "passive",
+    scope: str = "",
+    max_hops: int = DEFAULT_MAX_HOPS,
+    session=None,
+    model: str = "",
+    effort: str = "",
+    critic_model: str | None = None,
+    root: Path | None = None,
+    fetch_fn=None,
+    stream_fn=None,
+) -> str:
+    """Execute one OSINT tool against .qwm/graph.db with OPSEC enforcement and audit logging."""
+    _ = confirm
+    if not isinstance(args, dict):
+        return "error: tool arguments must be a JSON object"
+    base = (root or Path.cwd()).resolve()
+    try:
+        with OsintGraph(root=base) as graph:
+            if name == "osint_collect":
+                collector = str(args.get("collector") or "").strip()
+                target = str(args.get("target") or "").strip()
+                kind = str(args.get("kind") or "user").strip() or "user"
+                if not collector or not target:
+                    return "error: 'collector' and 'target' are required"
+                res = await collect(
+                    collector,
+                    target,
+                    graph,
+                    session,
+                    kind=kind,
+                    opsec=opsec_mode,
+                    scope=scope,
+                    max_hops=max_hops,
+                    root=base,
+                    fetch_fn=fetch_fn,
+                )
+                out = res["summary"]
+                if res.get("evidence_sha256"):
+                    out += f" · sha256={res['evidence_sha256'][:12]}"
+                _audit(name, {"collector": collector, "target": target, "opsec": opsec_mode}, out)
+                return out
+
+            if name == "osint_graph":
+                action = str(args.get("action") or "summary").strip()
+                limit = max(1, min(int(args.get("limit") or 50), 200))
+                if action == "summary":
+                    res = graph.format_summary(limit=limit)
+                elif action == "entities":
+                    rows = graph.list_entities(kind=args.get("kind"), limit=limit)
+                    res = "\n".join(
+                        f"{e['kind']}:{e['value']} (hop={e['hop']}"
+                        + (f", noise={e['noise_reason']}" if e["noise_reason"] else "")
+                        + ")"
+                        for e in rows
+                    ) or "no entities"
+                elif action == "relations":
+                    rows = graph.list_relations(status=args.get("status"), limit=limit)
+                    res = "\n".join(
+                        f"#{r['id']} [{r['status']}] {r['src_kind']}:{r['src_value']} --{r['rel_type']}--> "
+                        f"{r['dst_kind']}:{r['dst_value']} (sources={r['distinct_families']}/primary={r['distinct_primary']})"
+                        for r in rows
+                    ) or "no relations"
+                elif action == "pivots":
+                    rows = graph.unexpanded_pivots(max_hops=max_hops, limit=limit)
+                    res = "\n".join(f"{e['kind']}:{e['value']} (hop={e['hop']})" for e in rows) or "no eligible pivots"
+                elif action == "add_entity":
+                    ek = str(args.get("kind") or "").strip()
+                    ev = str(args.get("value") or "").strip()
+                    if not ek or not ev:
+                        return "error: 'kind' and 'value' required"
+                    eid, created = graph.add_entity(ek, ev, hop=0)
+                    res = f"entity #{eid} {'created' if created else 'updated'}: {ek}:{ev}"
+                elif action == "add_relation":
+                    sk, sv = str(args.get("src_kind") or "").strip(), str(args.get("src_value") or "").strip()
+                    dk, dv = str(args.get("dst_kind") or "").strip(), str(args.get("dst_value") or "").strip()
+                    rt = str(args.get("rel_type") or "").strip()
+                    if not (sk and sv and dk and dv and rt):
+                        return "error: src_kind, src_value, dst_kind, dst_value, rel_type are required"
+                    sid_e, _ = graph.add_entity(sk, sv, hop=1)
+                    did_e, _ = graph.add_entity(dk, dv, hop=1)
+                    ev_meta = None
+                    if fam := str(args.get("source_family") or "").strip():
+                        tier = str(args.get("tier") or "secondary")
+                        url = str(args.get("url") or "manual://observation")
+                        summ = str(args.get("summary") or f"{sk}:{sv} {rt} {dk}:{dv}")
+                        ev_meta = save_evidence(summ, source_family=fam, tier=tier, url=url, ext="txt", root=base)
+                    rid = graph.add_relation(sid_e, did_e, rt, evidence_meta=ev_meta, summary=str(args.get("summary") or ""))
+                    res = f"relation #{rid} recorded"
+                else:
+                    return f"error: unknown osint_graph action: {action!r}"
+                _audit(name, {"action": action}, res)
+                return res
+
+            if name == "osint_critic":
+                if session is None and stream_fn is None:
+                    return "error: LLM session required for osint_critic"
+                cm = critic_model or default_critic_model(model)
+                kw = {"stream_fn": stream_fn} if stream_fn is not None else {}
+                rid = args.get("relation_id")
+                if rid is not None and int(rid) > 0:
+                    one = await critique_relation(session, graph, int(rid), cm, effort, **kw)
+                    res = (
+                        f"relation #{one['relation_id']}: {one['decision']} -> {one['new_status']} ({one['reason']})"
+                        if one
+                        else f"relation #{rid}: not found or invalid critic reply"
+                    )
+                else:
+                    many = await critique_all(session, graph, cm, effort, **kw)
+                    res = (
+                        "\n".join(
+                            f"relation #{r['relation_id']}: {r['decision']} -> {r['new_status']} ({r['reason']})"
+                            for r in many
+                        )
+                        or "no >=2-source unreviewed relations to critique"
+                    )
+                _audit(name, {"relation_id": rid}, res)
+                return res
+
+            if name == "osint_dossier":
+                raw_dir = str(args.get("out_dir") or "reports").strip() or "reports"
+                out_dir = (base / raw_dir).resolve()
+                if not out_dir.is_relative_to(base):
+                    return "error: out_dir must stay inside working directory"
+                exp = export_all(graph, out_dir, root=base)
+                res = (
+                    f"exported dossier -> {exp['md']} (verified={exp['verified']}, "
+                    f"hypotheses={exp['hypotheses']}, leads={exp['leads']}, refuted={exp['refuted']}, "
+                    f"evidence_ok={exp['evidence_ok']}, evidence_bad={exp['evidence_bad']}); "
+                    f"graphml -> {exp['graphml']}"
+                )
+                _audit(name, {"out_dir": raw_dir}, res)
+                return res
+
+        return f"unknown OSINT tool: {name}"
+    except (OSError, KeyError, ValueError, TypeError) as e:
+        return f"error: {e}"

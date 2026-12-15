@@ -41,6 +41,41 @@ def sanitize_terminal(text: str) -> str:
     return repr(text) if (_ANSI_RE.search(text) or _CTRL_RE.search(text)) else text
 
 
+_PASSIVE_ALLOW = frozenset({"crt.sh", "web.archive.org", "api.github.com", "gravatar.com", "www.gravatar.com", "localhost", "0.0.0.0"})
+
+
+def _extract_hosts(cmd: str) -> set[str]:
+    hosts = {h.strip(".,;'\"").strip("[]") for h in re.findall(r"://(?:[^/\s@]+@)?(\[[0-9a-fA-F:]+\]|\w[^/\s:@]*)", cmd)}
+    if _NET_TOOL.search(cmd.lower()):
+        hosts |= {
+            h for h in re.findall(r"(?<![\w.@/])(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+\b", cmd)
+            if h.rsplit(".", 1)[-1].lower() not in _FILE_EXT
+        }
+        # ssh/scp/rsync name the host as user@host; the lookbehind above skips it for dig @8.8.8.8
+        hosts |= {
+            h for h in re.findall(r"[\w.-]+@((?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+)", cmd)
+            if h.rsplit(".", 1)[-1].lower() not in _FILE_EXT
+        }
+    return hosts
+
+
+def passive_block(cmd: str, scope: str = "") -> list[str]:
+    """Hosts in cmd disallowed in passive OPSEC mode (everything except loopback and passive third-party APIs)."""
+    _ = scope
+    blocked: list[str] = []
+    for h in sorted(_extract_hosts(cmd)):
+        low = h.lower()
+        if low in _PASSIVE_ALLOW:
+            continue
+        try:
+            if ipaddress.ip_address(h).is_loopback:
+                continue
+        except ValueError:
+            pass
+        blocked.append(h)
+    return blocked
+
+
 def out_of_scope(cmd: str) -> list[str]:
     """Hosts in cmd that QWM_SCOPE does not cover; empty when no scope is set.
 
@@ -56,17 +91,7 @@ def out_of_scope(cmd: str) -> list[str]:
             nets.append(ipaddress.ip_network(tok, strict=False))
     host_scope = re.sub(r"[0-9a-fA-F:.]+/\d{1,3}", " ", scope.lower())
     pats = re.findall(r"(?:\*\.)?(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+", host_scope)
-    hosts = {h.strip(".,;'\"").strip("[]") for h in re.findall(r"://(?:[^/\s@]+@)?(\[[0-9a-fA-F:]+\]|\w[^/\s:@]*)", cmd)}
-    if _NET_TOOL.search(cmd.lower()):
-        hosts |= {
-            h for h in re.findall(r"(?<![\w.@/])(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+\b", cmd)
-            if h.rsplit(".", 1)[-1].lower() not in _FILE_EXT
-        }
-        # ssh/scp/rsync name the host as user@host; the lookbehind above skips it for dig @8.8.8.8
-        hosts |= {
-            h for h in re.findall(r"[\w.-]+@((?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+)", cmd)
-            if h.rsplit(".", 1)[-1].lower() not in _FILE_EXT
-        }
+    hosts = _extract_hosts(cmd)
 
     def _allowed(h: str) -> bool:
         low = h.lower()
@@ -430,6 +455,14 @@ async def run(
             if not isinstance(cmd, str) or not cmd.strip():
                 return "error: missing 'cmd'"
             cmd = cmd.strip()
+            if os.getenv("QWM_OPSEC", "").strip().lower() == "passive":
+                if pbad := passive_block(cmd):
+                    res = (
+                        f"blocked: {', '.join(pbad)} disallowed in --passive OPSEC mode; "
+                        "use osint_collect or switch to --active"
+                    )
+                    _audit(name, {"cmd": cmd}, res)
+                    return res
             if bad := out_of_scope(cmd):
                 res = f"blocked: {', '.join(bad)} is outside the authorized scope; widen it with /scope"
                 _audit(name, {"cmd": cmd}, res)
