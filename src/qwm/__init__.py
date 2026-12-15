@@ -76,7 +76,7 @@ _load_env_file(
 
 from . import chat as _chat
 from .chat import EFFORT, MODEL, _conc, _effort, _num_env, _pct, _print, _tok, list_models, stream
-from .osint import DEFAULT_MAX_HOPS, OPSEC_MODES
+from .osint import DEFAULT_MAX_HOPS, OPSEC_MODES, case_slug
 from .osint.tools import OSINT_LABELS, osint_tool_schemas, run_osint_tool
 from .tools import DELEGATE, SCHEMAS, _open_private, run, sanitize_terminal
 
@@ -442,7 +442,7 @@ async def _delegate(session, task, sid, model, stats, confirm_fn, messages, out=
         {"role": "user", "content": task},
     ]
     sub = {"cost": 0.0, "ctx": 0, "effort": stats.get("effort")}
-    for k in ("profile", "opsec", "max_hops", "scope"):
+    for k in ("profile", "opsec", "max_hops", "scope", "case"):
         if k in stats:
             sub[k] = stats[k]
     say = out or _Prefixed("  │ ")
@@ -623,6 +623,7 @@ async def turn(
                             opsec_mode=stats.get("opsec", "passive"),
                             scope=stats.get("scope", os.getenv("QWM_SCOPE", "")),
                             max_hops=int(stats.get("max_hops") or DEFAULT_MAX_HOPS),
+                            case=stats.get("case") or None,
                             session=session,
                             model=model,
                             effort=str(stats.get("effort") or ""),
@@ -679,6 +680,7 @@ COMMANDS = {
     "/provider": "set a custom base URL and API key",
     "/effort": "pick or set reasoning effort",
     "/scope": "show or set authorized scope (<text>)",
+    "/osint": "start autonomous LLM-driven OSINT investigation on <target>",
     "/opsec": "show or set OSINT OPSEC mode (passive|semi-passive|active)",
     "/dossier": "export OSINT Markdown/JSON/GraphML dossier",
     "/osint-guide": "print OSINT usage guide, workflow, and result viewers",
@@ -703,6 +705,7 @@ USAGE = {
     "/provider": "/provider [url] [key]  set a custom provider; bare /provider asks for url and key",
     "/effort": "/effort [level]     pick or set low | medium | high | xhigh | max | off",
     "/scope": "/scope <text>        set authorized scope; /scope - clears it",
+    "/osint": "/osint <target>      switch to OSINT mode, isolate case, and investigate <target>",
     "/opsec": "/opsec [mode]        set passive | semi-passive | active OPSEC mode",
     "/dossier": "/dossier [dir]       export OSINT dossier, JSON, and GraphML (default: reports)",
     "/osint-guide": "/osint-guide        print OSINT usage guide, workflow, and result viewers",
@@ -857,6 +860,8 @@ def _complete_matches(text: str, models: list[dict], sessions: list[dict]) -> li
         opts = list(OPSEC_MODES)
     elif head == "/dossier":
         opts = ["reports"]
+    elif head == "/osint":
+        opts = []
     elif head == "/findings":
         opts = ["clear"]
     else:
@@ -1153,6 +1158,67 @@ def _mascot(mode: str = "") -> tuple[str, str, str]:
     return top, f"( {eyes} )  ", paws
 
 
+def _detect_osint_target(target: str) -> tuple[str, str, str, str]:
+    """Classify target into (kind, normalized_value, raw_target, case_slug)."""
+    import ipaddress as _ipaddr
+    raw_t = target.strip()
+    slug = case_slug(raw_t)
+    try:
+        ip = _ipaddr.ip_address(raw_t)
+        return "ip", str(ip), raw_t, slug
+    except ValueError:
+        pass
+    if "@" in raw_t and "." in raw_t.split("@", 1)[-1] and not raw_t.startswith("@"):
+        return "email", raw_t.lower(), raw_t, slug
+    p = Path(raw_t).expanduser()
+    if p.is_dir() and (p / ".git").exists():
+        return "repo", str(p.resolve()), raw_t, slug
+    if "." in raw_t and not raw_t.startswith("@") and "/" not in raw_t:
+        return "domain", raw_t.lower().rstrip("."), raw_t, slug
+    return "username", raw_t.lstrip("@").lower() or slug, raw_t, slug
+
+
+def _init_osint_case(
+    target: str,
+    *,
+    opsec: str = "passive",
+    scope: str = "",
+    max_hops: int = DEFAULT_MAX_HOPS,
+    root: Path | None = None,
+) -> tuple[str, str]:
+    """Create isolated case `.qwm/osint/<slug>/graph.db`, seed hop-0 entity, and build investigation prompt."""
+    from .osint import OsintGraph
+    kind, norm, raw_t, slug = _detect_osint_target(target)
+    with OsintGraph(root=root, case=slug) as g:
+        g.set_meta("target", raw_t)
+        g.set_meta("case_slug", slug)
+        g.set_meta("scope", scope)
+        g.set_meta("opsec_mode", opsec)
+        g.set_meta("max_hops", str(max_hops))
+        attrs = {"aliases": [raw_t]} if raw_t != norm else {}
+        g.add_entity(kind, norm, hop=0, attrs=attrs)
+
+    lead_hint = (
+        "1. Generate realistic handle variants (`handle_variants`), enumerate public profiles (`username_enum`), "
+        "search the web for mentions (`web_search`), and check `github`, `gitlab`, `pgp`.\n"
+        if kind in ("username", "email")
+        else "1. Run passive discovery (`crtsh`, `wayback`, `web_search`) and, if allowed by OPSEC, `rdap` and `dns`.\n"
+    )
+    prompt = (
+        f"Investigate target `{raw_t}` (type={kind}, normalized={norm}) in isolated case `{slug}` "
+        f"under OPSEC mode `{opsec}`, scope `{scope or 'unset'}`, max_hops={max_hops}.\n"
+        "Execute a multi-step autonomous investigation:\n"
+        f"{lead_hint}"
+        "2. Use `fetch_page` to read promising profiles, Telegram public previews (`t.me/s/<handle>`), forum threads, "
+        "and comments to gather secondary anchors (bio links, alternate handles, emails, timezones, recurring phrases).\n"
+        "3. Check `osint_graph(action='pivots')` and pivot on high-value non-noise clues within max_hops; merge "
+        "confirmed same-person accounts via `osint_graph(action='add_relation', rel_type='same_actor')` when 2+ anchors align.\n"
+        "4. Run `osint_critic` on candidate multi-source relations, export `osint_dossier`, and reply with a structured "
+        "human-readable investigative breakdown citing evidence URLs and SHA-256 prefixes."
+    )
+    return slug, prompt
+
+
 async def loop(
     model: str,
     auto: bool = False,
@@ -1162,6 +1228,7 @@ async def loop(
     profile: str = "sast",
     opsec: str = "passive",
     max_hops: int = DEFAULT_MAX_HOPS,
+    initial_target: str = "",
 ) -> None:
     scope = (scope or os.getenv("QWM_SCOPE", "")).strip()
     os.environ["QWM_SCOPE"] = scope
@@ -1183,14 +1250,11 @@ async def loop(
         "opsec": opsec,
         "max_hops": max_hops,
         "scope": scope,
+        "case": "",
     }
     mode_name = "osint" if profile == "osint" else ""
-    if profile == "osint" and scope:
-        from .osint import OsintGraph
-        with OsintGraph() as g:
-            g.set_meta("scope", scope)
-            g.set_meta("opsec_mode", opsec)
-            g.set_meta("max_hops", str(max_hops))
+    pending_prompt: list[str] = []
+    exit_after_initial = False
     ps = _prompt_session(
         lambda: models_cache,
         lambda: sessions_cache or _list_sessions(),
@@ -1204,6 +1268,32 @@ async def loop(
     def sync_system() -> None:
         base[:] = [{"role": "system", "content": _system(scope, mode_name)}] if SYSTEM else []
         messages[:] = list(base) + [m for m in messages if m.get("role") != "system"]
+
+    def activate_osint(target: str) -> str:
+        nonlocal mode_name
+        stats["profile"] = "osint"
+        mode_name = "osint"
+        os.environ["QWM_OPSEC"] = stats["opsec"]
+        slug, auto_prompt = _init_osint_case(
+            target, opsec=stats["opsec"], scope=stats["scope"], max_hops=int(stats["max_hops"]),
+        )
+        stats["case"] = slug
+        sync_system()
+        print(
+            f"osint case: {slug} · .qwm/osint/{slug}/graph.db · "
+            f"opsec {stats['opsec']} · hops {stats['max_hops']}"
+        )
+        return auto_prompt
+
+    if profile == "osint" and scope and not initial_target:
+        from .osint import OsintGraph
+        with OsintGraph(case="default") as g:
+            g.set_meta("scope", scope)
+            g.set_meta("opsec_mode", opsec)
+            g.set_meta("max_hops", str(max_hops))
+    if initial_target:
+        pending_prompt.append(activate_osint(initial_target))
+        exit_after_initial = not sys.stdin.isatty()
     sid = uuid.uuid4().hex
     eff_tag = f" · effort {effort or 'default'}"
     plain = model  # the normal-mode model; orchestrator mode has its own main model
@@ -1513,9 +1603,22 @@ async def loop(
                 os.environ["QWM_OPSEC"] = arg
             print(f"opsec: {arg}")
             return ""
+        if text == "/osint":
+            print(
+                f"osint: profile={stats['profile']} · case={stats['case'] or 'none'} · "
+                f"opsec={stats['opsec']} · start a case with /osint <target>"
+            )
+            return ""
+        if text.startswith("/osint "):
+            target = text[7:].strip()
+            if not target:
+                print("osint: usage /osint <target>")
+                return ""
+            pending_prompt.append(activate_osint(target))
+            return ""
         if text == "/dossier" or text.startswith("/dossier "):
             arg = text[8:].strip() or "reports"
-            res = await run_osint_tool("osint_dossier", {"out_dir": arg}, ask)
+            res = await run_osint_tool("osint_dossier", {"out_dir": arg}, ask, case=stats.get("case") or None)
             print(res)
             return ""
         if text in ("/osint-guide", "/osint-help"):
@@ -1693,32 +1796,39 @@ async def loop(
             for row in banner:
                 print(row)
         while True:
-            try:
-                tags = (" orchestrator" if stats["sub"] else "") + (f" {mode_name}" if mode_name else "")
-                msg = f"\n{model} [{stats['effort'] or 'default'}]{tags}> "
-                prompt_msg = [("class:fuck-prompt", msg)] if mode_name == "fuck" else msg
-                raw = await ps.prompt_async(prompt_msg, default=prefill) if ps else input(msg)
-                prefill = ""
-            except (EOFError, KeyboardInterrupt):
-                print()
-                return
-
-            if raw is None:  # Shift+Tab: toggle the orchestrator, keep what was typed
-                prefill = ps.default_buffer.text
-                if stats["sub"]:
-                    orch_off()
-                elif not orch_on():
-                    await pick_orch()
-                continue
-
-            text = raw.strip()
-            if not text:
-                continue
-
-            if (done := await command(text)) is not None:
-                if done == "exit":
+            if pending_prompt:
+                text = pending_prompt.pop(0)
+            else:
+                if exit_after_initial:
                     return
-                continue
+                try:
+                    tags = (" orchestrator" if stats["sub"] else "") + (f" {mode_name}" if mode_name else "")
+                    msg = f"\n{model} [{stats['effort'] or 'default'}]{tags}> "
+                    prompt_msg = [("class:fuck-prompt", msg)] if mode_name == "fuck" else msg
+                    raw = await ps.prompt_async(prompt_msg, default=prefill) if ps else input(msg)
+                    prefill = ""
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    return
+
+                if raw is None:  # Shift+Tab: toggle the orchestrator, keep what was typed
+                    prefill = ps.default_buffer.text
+                    if stats["sub"]:
+                        orch_off()
+                    elif not orch_on():
+                        await pick_orch()
+                    continue
+
+                text = raw.strip()
+                if not text:
+                    continue
+
+                if (done := await command(text)) is not None:
+                    if done == "exit":
+                        return
+                    continue
+                if pending_prompt:
+                    text = pending_prompt.pop(0)
 
             mark = len(messages)
             messages.append({"role": "user", "content": text})
@@ -1789,43 +1899,39 @@ async def _osint_pipeline(
     target: str, model: str, effort: str, opsec: str, scope: str, max_hops: int,
     critic: bool, critic_model: str | None,
 ) -> None:
-    import ipaddress as _ipaddr
+    """Zero-key deterministic OSINT fallback when QWM_API_KEY is unset."""
     from .osint import OPSEC_RANK, OsintGraph
     from .osint.collect import collect
     from .osint.correlate import critique_all
     from .osint.dossier import export_all
     from .triage import default_critic_model
 
-    raw_t = target.strip()
     scope = (scope or os.getenv("QWM_SCOPE", "")).strip()
     os.environ["QWM_OPSEC"] = opsec
+    kind, norm, raw_t, slug = _detect_osint_target(target)
+    _init_osint_case(raw_t, opsec=opsec, scope=scope, max_hops=max_hops)
 
-    kind, collectors = "username", ["github", "gitlab", "pgp"]
-    try:
-        _ipaddr.ip_address(raw_t)
-        kind = "ip"
+    collectors: list[str]
+    if kind == "ip":
         collectors = ["rdap"] if OPSEC_RANK[opsec] >= OPSEC_RANK["semi-passive"] else []
-    except ValueError:
-        if "@" in raw_t and "." in raw_t.split("@", 1)[-1] and not raw_t.startswith("@"):
-            kind, collectors = "email", ["pgp", "gravatar"]
-        elif Path(raw_t).expanduser().is_dir() and (Path(raw_t).expanduser() / ".git").exists():
-            kind, collectors = "repo", ["git_local"]
-        elif "." in raw_t and not raw_t.startswith("@") and "/" not in raw_t:
-            kind = "domain"
-            collectors = ["crtsh", "wayback"]
-            if OPSEC_RANK[opsec] >= OPSEC_RANK["semi-passive"]:
-                collectors += ["rdap", "dns"]
-            if opsec == "active":
-                collectors += ["http_trackers"]
+    elif kind == "email":
+        collectors = ["pgp", "gravatar"]
+    elif kind == "repo":
+        collectors = ["git_local"]
+    elif kind == "domain":
+        collectors = ["crtsh", "wayback"]
+        if OPSEC_RANK[opsec] >= OPSEC_RANK["semi-passive"]:
+            collectors += ["rdap", "dns"]
+        if opsec == "active":
+            collectors += ["http_trackers"]
+    else:
+        collectors = ["handle_variants", "username_enum", "github", "gitlab", "pgp"]
 
-    with OsintGraph() as graph:
-        graph.set_meta("target", raw_t)
-        graph.set_meta("scope", scope)
-        graph.set_meta("opsec_mode", opsec)
-        graph.set_meta("max_hops", str(max_hops))
+    with OsintGraph(case=slug) as graph:
         async with aiohttp.ClientSession(trust_env=True) as session:
             for col in collectors:
-                res = await collect(col, raw_t, graph, session, opsec=opsec, scope=scope, max_hops=max_hops)
+                col_target = norm if col != "handle_variants" else raw_t
+                res = await collect(col, col_target, graph, session, opsec=opsec, scope=scope, max_hops=max_hops, case=slug)
                 print(res["summary"])
             if not collectors:
                 print(f"osint: no {opsec} collectors for {kind}:{raw_t}; try --opsec semi-passive")
@@ -1833,11 +1939,13 @@ async def _osint_pipeline(
                 cm = critic_model or default_critic_model(model)
                 crevs = await critique_all(session, graph, cm, effort)
                 print(f"critic({cm}): reviewed {len(crevs)} relations")
-        exp = export_all(graph, Path.cwd() / "reports")
+        exp = export_all(graph, Path.cwd() / "reports", slug=slug)
     print(
         f"dossier: {exp['md']} (verified={exp['verified']}, hypotheses={exp['hypotheses']}, "
         f"leads={exp['leads']}, refuted={exp['refuted']}, evidence_ok={exp['evidence_ok']})"
     )
+    if not os.getenv("QWM_API_KEY", "").strip():
+        print("tip: set QWM_API_KEY (or /provider) to run the autonomous LLM pivoting loop")
 
 
 async def _scan_pipeline(
@@ -1923,6 +2031,16 @@ def main() -> None:
     if effort and effort not in EFFORTS:
         raise SystemExit(f"qwm: invalid effort {raw!r}; use {', '.join(EFFORTS)} or off")
     if args.osint is not None:
+        if os.getenv("QWM_API_KEY", "").strip():
+            try:
+                asyncio.run(loop(
+                    args.model, args.yes, effort, args.scope or "",
+                    profile="osint", opsec=args.opsec, max_hops=args.max_hops,
+                    initial_target=args.osint,
+                ))
+            except KeyboardInterrupt:
+                pass
+            return
         asyncio.run(_osint_pipeline(
             args.osint, args.model, effort, args.opsec, args.scope or "", args.max_hops,
             args.critic, args.critic_model,

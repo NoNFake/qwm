@@ -29,12 +29,15 @@ OSINT_SCHEMAS = [
                     "collector": {
                         "type": "string",
                         "enum": [
+                            "handle_variants", "username_enum", "web_search", "fetch_page",
                             "crtsh", "wayback", "github", "gitlab", "pgp",
                             "git_local", "gravatar", "rdap", "dns", "http_trackers",
                         ],
                     },
-                    "target": {"type": "string", "description": "domain, IP, email, username, repo path, or URL"},
+                    "target": {"type": "string", "description": "handle, domain, IP, email, search query, repo path, or URL"},
                     "kind": {"type": "string", "enum": ["user", "org"], "description": "for github collector"},
+                    "platforms": {"type": "array", "items": {"type": "string"}, "description": "optional platform subset for username_enum"},
+                    "max_results": {"type": "integer", "description": "max search results for web_search (default 10)"},
                 },
                 "required": ["collector", "target"],
             },
@@ -58,7 +61,7 @@ OSINT_SCHEMAS = [
                     "src_value": {"type": "string"},
                     "dst_kind": {"type": "string"},
                     "dst_value": {"type": "string"},
-                    "rel_type": {"type": "string"},
+                    "rel_type": {"type": "string", "description": "relation label, e.g. same_actor, alias_of, uses_email, owns_repo, subdomain_of"},
                     "status": {"type": "string"},
                     "source_family": {"type": "string"},
                     "tier": {"type": "string", "enum": ["primary", "secondary"]},
@@ -120,6 +123,7 @@ async def run_osint_tool(
     opsec_mode: str = "passive",
     scope: str = "",
     max_hops: int = DEFAULT_MAX_HOPS,
+    case: str | None = None,
     session=None,
     model: str = "",
     effort: str = "",
@@ -128,17 +132,19 @@ async def run_osint_tool(
     fetch_fn=None,
     stream_fn=None,
 ) -> str:
-    """Execute one OSINT tool against .qwm/graph.db with OPSEC enforcement and audit logging."""
+    """Execute one OSINT tool against isolated case `.qwm/osint/<slug>/graph.db` with OPSEC enforcement."""
     _ = confirm
     if not isinstance(args, dict):
         return "error: tool arguments must be a JSON object"
     base = (root or Path.cwd()).resolve()
     try:
-        with OsintGraph(root=base) as graph:
+        with OsintGraph(root=base, case=case) as graph:
             if name == "osint_collect":
                 collector = str(args.get("collector") or "").strip()
                 target = str(args.get("target") or "").strip()
                 kind = str(args.get("kind") or "user").strip() or "user"
+                platforms = args.get("platforms") if isinstance(args.get("platforms"), list) else None
+                max_results = int(args.get("max_results") or 10)
                 if not collector or not target:
                     return "error: 'collector' and 'target' are required"
                 res = await collect(
@@ -147,16 +153,21 @@ async def run_osint_tool(
                     graph,
                     session,
                     kind=kind,
+                    platforms=platforms,
+                    max_results=max_results,
                     opsec=opsec_mode,
                     scope=scope,
                     max_hops=max_hops,
                     root=base,
+                    case=case,
                     fetch_fn=fetch_fn,
                 )
                 out = res["summary"]
                 if res.get("evidence_sha256"):
                     out += f" · sha256={res['evidence_sha256'][:12]}"
-                _audit(name, {"collector": collector, "target": target, "opsec": opsec_mode}, out)
+                if res.get("detail"):
+                    out += "\n" + str(res["detail"])
+                _audit(name, {"collector": collector, "target": target, "opsec": opsec_mode, "case": graph.case}, res["summary"])
                 return out
 
             if name == "osint_graph":
@@ -202,7 +213,7 @@ async def run_osint_tool(
                         tier = str(args.get("tier") or "secondary")
                         url = str(args.get("url") or "manual://observation")
                         summ = str(args.get("summary") or f"{sk}:{sv} {rt} {dk}:{dv}")
-                        ev_meta = save_evidence(summ, source_family=fam, tier=tier, url=url, ext="txt", root=base)
+                        ev_meta = save_evidence(summ, source_family=fam, tier=tier, url=url, ext="txt", root=base, case=case)
                     rid = graph.add_relation(sid_e, did_e, rt, evidence_meta=ev_meta, summary=str(args.get("summary") or ""))
                     res = f"relation #{rid} recorded"
                 else:
@@ -240,7 +251,7 @@ async def run_osint_tool(
                 out_dir = (base / raw_dir).resolve()
                 if not out_dir.is_relative_to(base):
                     return "error: out_dir must stay inside working directory"
-                exp = export_all(graph, out_dir, root=base)
+                exp = export_all(graph, out_dir, root=base, slug=case or graph.case)
                 res = (
                     f"exported dossier -> {exp['md']} (verified={exp['verified']}, "
                     f"hypotheses={exp['hypotheses']}, leads={exp['leads']}, refuted={exp['refuted']}, "
