@@ -283,6 +283,58 @@ def selftest() -> None:
             assert "temperature" in s.sent[0] and "temperature" not in s.sent[1], s.sent
         finally:
             os.environ.pop("QWM_TEMP", None) if old_temp is None else os.environ.__setitem__("QWM_TEMP", old_temp)
+
+        # response.incomplete (max_output_tokens) preserves usage and retries once with doubled output budget
+        class _RespInc:
+            status = 200
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            @property
+            def content(self):
+                async def gen():
+                    ev = {
+                        "type": "response.incomplete",
+                        "response": {
+                            "incomplete_details": {"reason": "max_output_tokens"},
+                            "usage": {"input_tokens": 10, "output_tokens": 16384, "output_tokens_details": {"reasoning_tokens": 16384}},
+                        },
+                    }
+                    yield ("data: " + json.dumps(ev) + "\n\n").encode()
+                    yield b"data: [DONE]\n\n"
+                return gen()
+
+        class _RespDone:
+            status = 200
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            @property
+            def content(self):
+                async def gen():
+                    yield b'data: {"type":"response.output_text.delta","delta":"final"}\n\n'
+                    yield b'data: {"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":5}}}\n\n'
+                    yield b"data: [DONE]\n\n"
+                return gen()
+
+        class _IncSess:
+            def __init__(self, both_incomplete=False):
+                self.n, self.sent, self.both = 0, [], both_incomplete
+            def post(self, *a, **k):
+                self.n += 1
+                self.sent.append(dict(k.get("json")))
+                return _RespInc() if (self.n == 1 or self.both) else _RespDone()
+
+        old_resp = os.environ.get("QWM_RESPONSES")
+        os.environ["QWM_RESPONSES"] = "1"
+        try:
+            inc_s = _IncSess()
+            r_inc = asyncio.run(stream(inc_s, [{"role": "user", "content": "hi"}], sid="s", emit=lambda *a: None))
+            assert inc_s.n == 2 and r_inc.text == "final", (inc_s.n, r_inc.text)
+            assert inc_s.sent[0]["max_output_tokens"] == 16384 and inc_s.sent[1]["max_output_tokens"] == 32768, inc_s.sent
+            both_s = _IncSess(both_incomplete=True)
+            r_both = asyncio.run(stream(both_s, [{"role": "user", "content": "hi"}], sid="s", emit=lambda *a: None))
+            assert both_s.n == 2 and r_both.incomplete == "max_output_tokens" and r_both.usage["completion_tokens"] == 16384, r_both
+        finally:
+            os.environ.pop("QWM_RESPONSES", None) if old_resp is None else os.environ.__setitem__("QWM_RESPONSES", old_resp)
     finally:
         asyncio.sleep = old_sleep
         if old_key is None:

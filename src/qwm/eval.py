@@ -130,13 +130,14 @@ async def _eval_side(
         cands = [c for c in sl.scan(root, reachable_only=True) if c["kind"] == "sink"]
         t_stats = {"cost": 0.0}
         p_stats = {"cost": 0.0}
+        p_diag: dict = {}
         kept = await triage.run(
             cands, model, effort, out_path=None, session=session, repo=root,
             prompt_mode=prompt_mode, critic=critic, critic_model=critic_model, stats=t_stats,
         )
         proved = await poc.run(
             kept, root, model, effort, out_path=None, session=session,
-            approve=None, max_tries=max_tries, stats=p_stats,
+            approve=None, max_tries=max_tries, stats=p_stats, diag=p_diag,
         ) if kept else []
         return {
             "cands": len(cands),
@@ -145,6 +146,7 @@ async def _eval_side(
             "sink_hit": any(r.get("sink_hit") for r in proved),
             "triage_cost": t_stats["cost"],
             "poc_cost": p_stats["cost"],
+            "poc_diag": p_diag,
             "cost": t_stats["cost"] + p_stats["cost"],
         }
 

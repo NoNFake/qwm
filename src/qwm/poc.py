@@ -26,12 +26,12 @@ The script runs alone in an empty temp directory; the repository root is on sys.
 Prove the vulnerability by making the vulnerable code produce a canary value that only you know.
 Rules:
 - One self-contained Python script. No network. Do not start servers or daemons. Do not write outside the current directory. Do not modify the repository.
-- Build the malicious input yourself and pass it through the vulnerable code: import the target and call the function, or load the target file by path. If the input arrives through a framework object (request, session), set it up on the imported module or install your own stub module in sys.modules before importing the target.
+- Build the malicious input yourself and pass it through the vulnerable code: import the target and call the function, or load the target file by path. Call Flask/FastAPI route handlers directly as Python functions (e.g. stubbing `flask.request` via `setattr` / `types.SimpleNamespace` on the imported module) instead of starting an HTTP server.
 - Missing third-party packages import as MagicMock. A mocked decorator called with one function returns that function; everything else is a plain mock.
 - The canary must come out of the sink: command output, evaluated value, file content, or the argument the sink received. Printing it without going through the sink is not a proof.
 - On success print exactly one final line: CANARY=<canary>. On failure exit with a non-zero status.
 - If previous_attempt is present in the JSON input, inspect failure_kind, repair_hint, and stderr to fix missing stubs/mocks, imports, or schema fields (422) before retrying.
-- Reply with the script only. No markdown, no explanation."""
+- Keep reasoning brief and reply with the script only. No markdown, no explanation."""
 
 JS_SYSTEM = """You write one proof-of-concept script for a JavaScript vulnerability that triage kept as a candidate.
 The script runs alone with node in an empty temp directory; the repository absolute path is in "repo".
@@ -378,6 +378,7 @@ async def verify(
     approve=None,
     *,
     max_tries: int = MAX_TRIES,
+    diag: dict | None = None,
 ) -> dict | None:
     """Proof for one candidate, or None when no try prints the canary."""
     lang = cand.get("lang", "python")
@@ -398,7 +399,8 @@ async def verify(
         "canary": canary,
     }
     need_sink = lang == "python" and python is None and cand["rule"].startswith(_HOOKED_PREFIXES)
-    last = {}
+    last: dict[str, object] = {}
+    last_incomplete = ""
     tries = max(1, max_tries)
     for attempt in range(1, tries + 1):
         user = json.dumps({**payload, "previous_attempt": last} if last else payload, ensure_ascii=False)
@@ -410,7 +412,19 @@ async def verify(
         )
         if stats is not None:
             stats["cost"] += _usage_cost(reply.usage, reply.model)[0]
+        last_incomplete = getattr(reply, "incomplete", "") or ""
         script = _script(reply.text)
+        if not script.strip():
+            last = {
+                "attempt": attempt,
+                "exit_code": None,
+                "failure_kind": "empty_reply",
+                "repair_hint": "Previous response produced no code (likely exhausted output tokens in reasoning); output only the minimal Python script.",
+                "stderr": "",
+                "stdout": "",
+                "script": "",
+            }
+            continue
         if approve is not None and not await approve(cand["id"], script):
             print(f"declined {cand['id']}: not run")
             return None
@@ -436,6 +450,14 @@ async def verify(
             "stdout": clean_out[-1_000:],
             "script": script,
         }
+    if diag is not None:
+        diag[cand["id"]] = {
+            "failure_kind": last.get("failure_kind", ""),
+            "exit_code": last.get("exit_code"),
+            "attempts": tries,
+            "stderr": str(last.get("stderr", ""))[-400:],
+            "incomplete": last_incomplete,
+        }
     return None
 
 
@@ -452,6 +474,7 @@ async def run(
     *,
     max_tries: int = MAX_TRIES,
     stats: dict | None = None,
+    diag: dict | None = None,
 ) -> list[dict]:
     own = session is None
     if own:
@@ -489,14 +512,14 @@ async def run(
                 try:
                     proof = await verify(
                         session, cand, repo, model, effort, python, stream_fn, stats, approve_fn,
-                        max_tries=max_tries,
+                        max_tries=max_tries, diag=diag,
                     )
                 except Exception as e:  # one failed call must not throw away the whole run
                     failed += 1
                     progress.line(f"error {cand.get('id', '?')}: {e}")
                     return
                 if proof is None:
-                    progress.line(f"discarded {cand['id']}: no canary after {MAX_TRIES} tries")
+                    progress.line(f"discarded {cand['id']}: no canary after {max(1, max_tries)} tries")
                     return
                 results[i] = {**cand, **proof}
                 if out_path is not None:  # after each proof, so a kill keeps the finished ones
@@ -752,6 +775,25 @@ def selftest() -> None:
         assert rep_proof and rep_proof["attempts"] == 2 and rep_proof["sink_hit"] == "eval", rep_proof
         assert seen_prev and seen_prev[0]["failure_kind"] == "import_error" and "ImportError" in seen_prev[0]["stderr"], seen_prev
         assert _diagnose_failure("", "HTTP 422 Unprocessable Entity", 1, "", "x")[0] == "http_validation"
+
+        # empty reply skips subprocess execution, records empty_reply in diag/previous_attempt, and retries
+        empty_prev: list[dict] = []
+        empty_q = ["", 'import target\nprint("CANARY=" + target.run(repr(%s)))']
+
+        async def empty_stream(session, messages, **kw):
+            req = json.loads(messages[1]["content"])
+            if "previous_attempt" in req:
+                empty_prev.append(req["previous_attempt"])
+            body = empty_q.pop(0)
+            if "%s" in body:
+                body = body % json.dumps(req["canary"])
+            return Reply(body, [], None, 0.0, 0.0, incomplete="max_output_tokens" if not body else "")
+
+        d_map: dict = {}
+        assert asyncio.run(verify(object(), cand, repo, "fake-model", "", stream_fn=lambda *a, **k: asyncio.sleep(0, result=Reply("", [], None, 0.0, 0.0, incomplete="max_output_tokens")), max_tries=1, diag=d_map)) is None
+        assert d_map[cand["id"]]["failure_kind"] == "empty_reply" and d_map[cand["id"]]["incomplete"] == "max_output_tokens", d_map
+        ok_empty = asyncio.run(verify(object(), cand, repo, "fake-model", "", stream_fn=empty_stream, max_tries=2))
+        assert ok_empty and ok_empty["attempts"] == 2 and empty_prev and empty_prev[0]["failure_kind"] == "empty_reply", (ok_empty, empty_prev)
     print("selftest ok")
 
 

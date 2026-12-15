@@ -126,6 +126,7 @@ class Reply:
     ttft: float
     model: str = ""
     effort: str = ""
+    incomplete: str = ""
 
 
 
@@ -439,7 +440,7 @@ async def stream(
     responses = _use_responses()
     eff = effort if effort is not None else EFFORT
     t = os.getenv("QWM_TEMP") if temp is None else temp
-    max_tok = int(_num_env("QWM_MAX_TOKENS", 4096) or 4096)
+    max_tok = int(_num_env("QWM_MAX_TOKENS", 16384) or 16384)
 
     if responses:
         instr, inp, r_tools = _to_responses(messages, tools)
@@ -479,6 +480,7 @@ async def stream(
 
     t0 = time.monotonic()
     attempts = 0
+    empty_retries = 0
     spin = asyncio.create_task(_spin(t0)) if emit is _print else None
     spin_done = False
     wrap = _Wrap(w, lambda s: print(s, end="", flush=True)) if emit is _print and (w := _text_width()) else None
@@ -501,7 +503,7 @@ async def stream(
         while True:
             a0 = time.monotonic()
             ttft = 0.0
-            text, think, calls, usage = [], [], {}, None
+            text, think, calls, usage, incomplete = [], [], {}, None, ""
             try:
                 async with session.post(
                     endpoint,
@@ -544,8 +546,11 @@ async def stream(
                             raise RuntimeError(f"{err.get('code') or err.get('type') or typ}: {err.get('message') or chunk}")
                         if chunk.get("usage"):
                             usage = chunk["usage"]
-                        elif typ == "response.completed":
-                            usage = _norm_usage((chunk.get("response") or {}).get("usage"))
+                        elif typ in ("response.completed", "response.incomplete"):
+                            resp_obj = chunk.get("response") or {}
+                            usage = _norm_usage(resp_obj.get("usage"))
+                            if typ == "response.incomplete":
+                                incomplete = str((resp_obj.get("incomplete_details") or {}).get("reason") or "incomplete")
                         if ttft == 0.0 and (
                             (chunk.get("choices") or [{}])[0].get("delta")
                             or typ in (
@@ -558,6 +563,15 @@ async def stream(
                         ):
                             ttft = time.monotonic() - a0
                         feed(chunk, text, think, calls, on_emit)
+                if not text and not calls and empty_retries == 0:
+                    empty_retries += 1
+                    if incomplete == "max_output_tokens":
+                        for tok_k in ("max_output_tokens", "max_tokens"):
+                            if tok_k in payload:
+                                payload[tok_k] = min(32768, int(payload[tok_k]) * 2)
+                    else:
+                        await asyncio.sleep(1)
+                    continue
                 break
             except (aiohttp.ClientError, TimeoutError) as e:
                 stop_spin()
@@ -588,6 +602,7 @@ async def stream(
         ttft=ttft,
         model=payload["model"],
         effort=eff if eff and eff != "off" else "",
+        incomplete=incomplete,
     )
 
 
