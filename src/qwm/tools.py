@@ -27,16 +27,18 @@ _NET_TOOL = re.compile(
     r"nslookup|host|whois|curl|wget|openssl|ssh|scp|sftp|nc|ncat|netcat|telnet|ping|traceroute|"
     r"mtr|smbclient|rpcclient|enum4linux|ldapsearch|redis-cli|mysql|psql|mongo|socat|rsync|sshpass)\b"
 )
-# curl -x http://proxy:3128 / curl --proxy=... : a proxy is a hop, not a target
-_PROXY_ARG = re.compile(
-    r"(?<![\w-])(?:-x|--proxy|--proxy-server|--socks5(?:-hostname)?|--https-proxy)(?:\s+|=)\S+",
-    re.I,
-)
 _FILE_EXT = {
-    "txt", "xml", "json", "jsonl", "csv", "log", "py", "sh", "js", "ts", "html", "htm", "md", "out",
-    "yaml", "yml", "conf", "cfg", "ini", "list", "lst", "tmp", "db", "sqlite", "zip", "tar", "gz",
-    "pem", "crt", "key", "csr", "nmap", "gnmap", "har", "png", "jpg", "jpeg", "pdf", "toml", "lock",
+    "txt", "xml", "json", "jsonl", "csv", "log", "js", "ts", "html", "htm", "out",
+    "yaml", "yml", "conf", "cfg", "ini", "list", "lst", "tmp", "db", "sqlite", "tar", "gz",
+    "pem", "crt", "csr", "nmap", "gnmap", "har", "png", "jpg", "jpeg", "pdf", "toml", "lock",
 }
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def sanitize_terminal(text: str) -> str:
+    """Escape terminal control/ANSI sequences so confirmation prompts cannot be spoofed."""
+    return repr(text) if (_ANSI_RE.search(text) or _CTRL_RE.search(text)) else text
 
 
 def out_of_scope(cmd: str) -> list[str]:
@@ -54,11 +56,10 @@ def out_of_scope(cmd: str) -> list[str]:
             nets.append(ipaddress.ip_network(tok, strict=False))
     host_scope = re.sub(r"[0-9a-fA-F:.]+/\d{1,3}", " ", scope.lower())
     pats = re.findall(r"(?:\*\.)?(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+", host_scope)
-    cmd = _PROXY_ARG.sub(" ", cmd)
     hosts = {h.strip(".,;'\"").strip("[]") for h in re.findall(r"://(?:[^/\s@]+@)?(\[[0-9a-fA-F:]+\]|\w[^/\s:@]*)", cmd)}
     if _NET_TOOL.search(cmd.lower()):
         hosts |= {
-            h for h in re.findall(r"(?<![\w.@])(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+\b", cmd)
+            h for h in re.findall(r"(?<![\w.@/])(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+\b", cmd)
             if h.rsplit(".", 1)[-1].lower() not in _FILE_EXT
         }
         # ssh/scp/rsync name the host as user@host; the lookbehind above skips it for dig @8.8.8.8
@@ -69,13 +70,13 @@ def out_of_scope(cmd: str) -> list[str]:
 
     def _allowed(h: str) -> bool:
         low = h.lower()
-        if low in ("localhost", "::1", "0.0.0.0") or low.startswith("127."):
+        if low in ("localhost", "0.0.0.0"):
             return True
         if any(fnmatch(low, p) for p in pats):
             return True
         try:
             ip = ipaddress.ip_address(h)
-            return any(ip in net for net in nets)
+            return ip.is_loopback or any(ip in net for net in nets)
         except ValueError:
             return False
 
@@ -220,6 +221,19 @@ def _search_files(root: Path, base: Path, rx: re.Pattern, glob_pat: str, cap: in
         return "no matches"
     return "\n".join(hits) + (f"\n[{cap} matches, stopped]" if len(hits) >= cap else "")
 
+def _open_private(path: Path, append: bool = False):
+    """Open path with 0o600 permissions atomically and without following symlinks."""
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        with contextlib.suppress(OSError):
+            os.fchmod(fd, 0o600)
+        return os.fdopen(fd, "a" if append else "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _audit(tool: str, args: dict, outcome: str, full: str | None = None) -> None:
     qwm_dir = Path.cwd() / ".qwm"
     p = qwm_dir / "audit.jsonl"
@@ -230,15 +244,12 @@ def _audit(tool: str, args: dict, outcome: str, full: str | None = None) -> None
             ev_dir.mkdir(parents=True, exist_ok=True)
             digest = hashlib.sha1(full.encode("utf-8", errors="replace")).hexdigest()[:8]
             ev = ev_dir / f"{rec['ts']}_{digest}.log"
-            ev.write_text(full, encoding="utf-8")
-            with contextlib.suppress(OSError):
-                ev.chmod(0o600)
+            with _open_private(ev) as ef:
+                ef.write(full)
             rec["evidence"] = f".qwm/evidence/{ev.name}"
         p.parent.mkdir(parents=True, exist_ok=True)
-        with p.open("a", encoding="utf-8") as f:
+        with _open_private(p, append=True) as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        with contextlib.suppress(OSError):
-            p.chmod(0o600)  # the log may name client hosts; keep it owner-only
     except OSError:
         pass
 
@@ -378,7 +389,7 @@ async def run(
                 shown = path.relative_to(base)
             except ValueError:
                 shown = path
-            if not await confirm(f"replace 1 occurrence in {shown}?"):
+            if not await confirm(f"replace 1 occurrence in {sanitize_terminal(str(shown))}?"):
                 _audit(name, {"path": args["path"]}, "denied")
                 return "denied by user"
             path.write_text(changed, encoding="utf-8")
@@ -406,7 +417,7 @@ async def run(
                         res += f" (+{added} -{removed} lines)"
             else:
                 res += " (new file)"
-            if not await confirm(f"write {shown}?"):
+            if not await confirm(f"write {sanitize_terminal(str(shown))}?"):
                 _audit(name, {"path": args["path"]}, "denied")
                 return "denied by user"
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -423,7 +434,7 @@ async def run(
                 res = f"blocked: {', '.join(bad)} is outside the authorized scope; widen it with /scope"
                 _audit(name, {"cmd": cmd}, res)
                 return res
-            if not await confirm(f"run: {cmd}?"):
+            if not await confirm(f"run: {sanitize_terminal(cmd)}?"):
                 _audit(name, {"cmd": cmd}, "denied")
                 return "denied by user"
             proc = await asyncio.create_subprocess_shell(
