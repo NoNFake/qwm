@@ -12,7 +12,7 @@ import aiohttp
 
 from . import confirm
 from .chat import EFFORT, MODEL, Reply, _conc, _effort, _usage_cost, stream
-from .tools import MAX_OUT, _kill_group, _num_env
+from .tools import MAX_OUT, _kill_group, _num_env, sanitize_terminal
 from .progress import Progress, quiet
 from .triage import _cap, _valid_cand, _write
 
@@ -157,60 +157,113 @@ def _script(text: str) -> str:
     return (m.group(1) if m else text).strip()
 
 
-def _sandbox(d: Path, repo: Path, python: str | None = None) -> list[str] | None:
-    """Wrapper that cuts the network, hides $HOME, and mounts the repository read-only.
+def _sandbox(
+    d: Path,
+    repo: Path,
+    python: str | None = None,
+    *,
+    unattended: bool = False,
+    extra_bins: tuple[str | None, ...] = (),
+) -> list[str] | None:
+    """Wrapper that cuts the network, hides $HOME and /tmp, and mounts the repository read-only.
 
     QWM_SANDBOX=auto|bwrap|unshare|require|off; require fails closed when no sandbox tool exists.
     """
+    global _warned
     mode = os.getenv("QWM_SANDBOX", "auto").strip().lower()
     if mode in ("off", "0", "no", "false"):
         return None
     required = mode in ("require", "strict")
     if mode in ("auto", "bwrap", "require", "strict") and (bwrap := shutil.which("bwrap")):
         home = Path.home().resolve()
+        tmp_root = Path("/tmp").resolve()
+        hidden = {home, Path("/tmp"), tmp_root}
+        shared_roots = {home, home.resolve(), home / ".local", (home / ".local").resolve(), Path("/")}
         repo_res = repo.resolve()
+        d_res = d.resolve()
         args = [bwrap, "--unshare-net", "--unshare-pid", "--die-with-parent",
                 "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-                "--tmpfs", str(home)]
+                "--tmpfs", "/tmp", "--tmpfs", str(home)]
         ro_binds: list[tuple[Path, Path]] = [(repo_res, repo_res)]
         for p in (Path(sys.prefix), Path(sys.base_prefix)):
-            ro_binds.append((p.resolve(), p))
-        for raw in (python, sys.executable, shutil.which("node")):
+            if p.resolve() not in shared_roots:
+                ro_binds.append((p.resolve(), p))
+                ro_binds.append((p.resolve(), p.resolve()))
+        for raw in (python, sys.executable, shutil.which("node"), *extra_bins):
             if not raw:
                 continue
             cur = Path(raw)
             for _ in range(8):
-                root = cur.parent.parent if cur.parent.name == "bin" else cur.parent
-                ro_binds.append((root.resolve(), root))
-                ro_binds.append((root.resolve(), root.resolve()))
+                cand_root = cur.parent.parent if cur.parent.name == "bin" else cur.parent
+                if cand_root.resolve() in shared_roots:
+                    # Do not expose all of $HOME or ~/.local; bind only the binary and its lib/ dir.
+                    ro_binds.append((cur.resolve(), cur))
+                    ro_binds.append((cur.resolve(), cur.resolve()))
+                    if (lib_dir := cand_root / "lib").is_dir():
+                        ro_binds.append((lib_dir.resolve(), lib_dir))
+                        ro_binds.append((lib_dir.resolve(), lib_dir.resolve()))
+                else:
+                    ro_binds.append((cand_root.resolve(), cand_root))
+                    ro_binds.append((cand_root.resolve(), cand_root.resolve()))
                 if not cur.is_symlink():
                     break
                 nxt = cur.readlink()
                 cur = Path(os.path.normpath(nxt if nxt.is_absolute() else cur.parent / nxt))
         seen: list[Path] = []
-        for src, dst in sorted({(s, d) for s, d in ro_binds if s.exists()}, key=lambda pair: len(pair[1].parts)):
-            if dst.is_relative_to(home) and dst != home and not any(dst.is_relative_to(s) for s in seen):
+        for src, dst in sorted({(s, d_p) for s, d_p in ro_binds if s.exists()}, key=lambda pair: len(pair[1].parts)):
+            if any(dst.is_relative_to(h) and dst != h for h in hidden) and not any(dst.is_relative_to(s) for s in seen):
                 seen.append(dst)
                 args += ["--ro-bind", str(src), str(dst)]
         args += ["--bind", str(d), str(d), "--chdir", str(d)]
-        for env_file in (Path(os.getenv("QWM_CONFIG") or home / ".config" / "qwm" / ".env"), repo_res / ".env"):
-            if env_file.is_file() and (not env_file.resolve().is_relative_to(home) or env_file.resolve().is_relative_to(repo_res)):
+        env_files = [
+            Path(os.getenv("QWM_CONFIG") or home / ".config" / "qwm" / ".env"),
+            repo_res / ".env",
+        ]
+        if d_res != repo_res:
+            env_files.append(d_res / ".env")
+        for env_file in env_files:
+            if not env_file.is_file():
+                continue
+            ef_res = env_file.resolve()
+            if not any(ef_res.is_relative_to(h) for h in hidden) or any(
+                ef_res.is_relative_to(s) for s in (*seen, d_res)
+            ):
+                args += ["--ro-bind", "/dev/null", str(ef_res)]
+            if env_file != ef_res and env_file.parent.exists() and (
+                not any(env_file.is_relative_to(h) for h in hidden)
+                or any(env_file.is_relative_to(s) for s in (*seen, d_res))
+            ):
                 args += ["--ro-bind", "/dev/null", str(env_file)]
         return [*args, "--"]
     # shortcut: unshare isolates only the network, the filesystem stays the user's -> bwrap for both
     if mode in ("auto", "unshare", "require", "strict") and (unshare := shutil.which("unshare")):
+        if mode == "auto" and unattended:
+            raise RuntimeError(
+                "bwrap is not installed; refusing unattended run without filesystem sandbox "
+                "(install bwrap or set QWM_SANDBOX=unshare|off)"
+            )
+        if mode == "auto" and not _warned:
+            print("qwm: bwrap not found; falling back to unshare (network isolated, filesystem NOT isolated)")
+            _warned = True
         return [unshare, "-Urn", "--"]
-    if required:
+    if required or (mode == "auto" and unattended):
         raise RuntimeError(f"QWM_SANDBOX={mode} but neither bwrap nor unshare is installed")
     if mode in ("auto", "bwrap", "unshare"):
-        global _warned
         if not _warned:
             print(f"qwm: no sandbox tool found (QWM_SANDBOX={mode}); the PoC runs with your file and network rights")
             _warned = True
     return None
 
 
-async def _run(script: str, repo: Path, python: str | None, lang: str = "python", canary: str = "") -> tuple[str, int]:
+async def _run(
+    script: str,
+    repo: Path,
+    python: str | None,
+    lang: str = "python",
+    canary: str = "",
+    *,
+    unattended: bool = False,
+) -> tuple[str, int]:
     """Run the script in an empty temp dir; return (output, exit code)."""
     env = {k: os.environ[k] for k in _POC_ENV if k in os.environ}
     env["PYTHONPATH"] = env["NODE_PATH"] = str(repo)
@@ -226,7 +279,7 @@ async def _run(script: str, repo: Path, python: str | None, lang: str = "python"
             else:
                 (Path(d) / "runner.py").write_text(RUNNER, encoding="utf-8")
                 cmd = [sys.executable, "runner.py", str(repo), "poc.py", *([canary] if canary else [])]
-        if sandbox := _sandbox(Path(d), repo, python=python):
+        if sandbox := _sandbox(Path(d), repo, python=python, unattended=unattended):
             env["HOME"] = env["TMPDIR"] = d  # nothing may write to the real home or /tmp
             cmd = [*sandbox, *cmd]
         else:
@@ -262,8 +315,9 @@ async def _run(script: str, repo: Path, python: str | None, lang: str = "python"
 
 
 async def _approve(cand_id: str, script: str) -> bool:
-    print(f"\n--- PoC for {cand_id} ---\n{script}\n---")
-    return await confirm(f"run this PoC for {cand_id}?")
+    safe_id = sanitize_terminal(cand_id)
+    print(f"\n--- PoC for {safe_id} ---\n{script}\n---")
+    return await confirm(f"run this PoC for {safe_id}?")
 
 
 _HOOKED_PREFIXES = (
@@ -307,7 +361,7 @@ async def verify(session, cand: dict, repo: Path, model: str, effort: str, pytho
         if approve is not None and not await approve(cand["id"], script):
             print(f"declined {cand['id']}: not run")
             return None
-        out, code = await _run(script, repo, python, lang, canary=canary)
+        out, code = await _run(script, repo, python, lang, canary=canary, unattended=(approve is None))
         sink_hit = ""
         kept_lines = []
         for ln in out.splitlines():

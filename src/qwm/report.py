@@ -12,9 +12,11 @@ import aiohttp
 
 from . import poc
 from .chat import EFFORT, MODEL, Reply, _conc, _effort, _usage_cost, stream
-from .progress import Progress
+from .progress import Progress, quiet
 from .triage import _cap, _valid_cand
 from .tools import _SECRET_ENV
+
+_GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
 
 SEVERITIES = ("Critical", "High", "Medium", "Low")
 LEVEL = {"Critical": "error", "High": "error", "Medium": "warning", "Low": "note"}
@@ -36,7 +38,7 @@ def _json(text: str) -> dict:
 
 
 def _slug(vuln_type: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]+", "_", vuln_type).strip("_") or "finding"
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", vuln_type).strip("._") or "finding"
 
 
 CVSS = {
@@ -75,12 +77,17 @@ def _applies(patch: str, repo: Path) -> bool | None:
     """Whether git can apply the patch to the repository; None when git is not installed."""
     if not shutil.which("git"):
         return None
-    r = subprocess.run(
-        ["git", "apply", "--check", "--recount", "-C1", "-"],
-        # git rejects a patch without its final newline, and one with CRLF line ends
-        input=patch.replace("\r\n", "\n").strip() + "\n", cwd=repo, capture_output=True, text=True,
-    )
-    return r.returncode == 0
+    try:
+        r = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "apply", "--check", "--recount", "-C1", "-"],
+            # git rejects a patch without its final newline, and one with CRLF line ends
+            input=patch.replace("\r\n", "\n").strip() + "\n",
+            cwd=repo, capture_output=True, text=True,
+            env={**os.environ, **_GIT_ENV}, timeout=30,
+        )
+        return r.returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
 
 
 def _patched(repo: Path, patch: str, d: Path) -> Path | None:
@@ -93,36 +100,67 @@ def _patched(repo: Path, patch: str, d: Path) -> Path | None:
         ".git", ".venv", "venv", "node_modules", "__pycache__", ".qwm", "reports"))
     if (nm := repo / "node_modules").is_dir() and not (dst / "node_modules").exists():
         (dst / "node_modules").symlink_to(nm)
-    r = subprocess.run(
-        ["git", "apply", "--recount", "-C1", "-"],
-        input=patch.replace("\r\n", "\n").strip() + "\n", cwd=dst, capture_output=True, text=True,
-    )
-    return dst if r.returncode == 0 else None
+    try:
+        r = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "apply", "--recount", "-C1", "-"],
+            input=patch.replace("\r\n", "\n").strip() + "\n",
+            cwd=dst, capture_output=True, text=True,
+            env={**os.environ, **_GIT_ENV}, timeout=30,
+        )
+        return dst if r.returncode == 0 else None
+    except subprocess.TimeoutExpired:
+        return None
 
 
-def _tests(cmd: str, cwd: Path) -> int:
+def _tests(
+    cmd: str,
+    cwd: Path,
+    repo: Path | None = None,
+    python: str | None = None,
+    *,
+    unattended: bool = False,
+) -> int:
     """Exit code of the user's test command in the patched copy; 124 timeout, 127 not runnable."""
-    # shortcut: the test command runs without the PoC sandbox (the API keys are still removed)
     env = {k: v for k, v in os.environ.items() if k not in _SECRET_ENV}
     try:
-        return subprocess.run(shlex.split(cmd), cwd=cwd, capture_output=True, text=True, env=env,
-                              timeout=int(os.getenv("QWM_TEST_TIMEOUT", "300"))).returncode
+        argv = shlex.split(cmd)
+        if not argv:
+            return 127
+        extra = (shutil.which(argv[0]),)
+        if sandbox := poc._sandbox(cwd, repo or cwd, python=python, unattended=unattended, extra_bins=extra):
+            env["HOME"] = env["TMPDIR"] = str(cwd)
+            argv = [*sandbox, *argv]
+        return subprocess.run(
+            argv, cwd=cwd, capture_output=True, text=True, env=env,
+            timeout=int(os.getenv("QWM_TEST_TIMEOUT", "300")),
+        ).returncode
     except subprocess.TimeoutExpired:
         return 124
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return 127
 
 
 _BROKEN_RX = re.compile(r"\b(?:SyntaxError|IndentationError|TabError|ModuleNotFoundError|Cannot find module)\b")
 
 
-async def _verify_patch(cand: dict, patch: str, repo: Path, python: str | None, test_cmd: str | None) -> dict:
+async def _verify_patch(
+    cand: dict,
+    patch: str,
+    repo: Path,
+    python: str | None,
+    test_cmd: str | None,
+    approve=None,
+) -> dict:
     """Apply the patch to a copy and re-run the PoC there: closed means the canary is gone."""
     check: dict[str, object] = {"closed": None, "exit": None, "tests": None}
+    if approve is not None and not await approve(cand["id"], cand["poc"]):
+        check["closed"] = "declined"
+        return check
+    unattended = approve is None
     with tempfile.TemporaryDirectory() as d:
         if (dst := await asyncio.to_thread(_patched, repo, patch, Path(d))) is None:
             return check
-        out, code = await poc._run(cand["poc"], dst, python, cand.get("lang", "python"))
+        out, code = await poc._run(cand["poc"], dst, python, cand.get("lang", "python"), unattended=unattended)
         check["exit"] = code
         if f"CANARY={cand['canary']}" in out:
             check["closed"] = False
@@ -132,7 +170,7 @@ async def _verify_patch(cand: dict, patch: str, repo: Path, python: str | None, 
             check["closed"] = True
         if test_cmd:
             # the test command can run for minutes: keep the event loop free for the other reports
-            check["tests"] = await asyncio.to_thread(_tests, test_cmd, dst)
+            check["tests"] = await asyncio.to_thread(_tests, test_cmd, dst, repo, python, unattended=unattended)
     return check
 
 
@@ -172,6 +210,7 @@ def _markdown(cand: dict, r: dict, applies: bool | None, cvss: tuple[str, float]
             True: f"canary no longer printed{ex} (a broken build also passes this)",
             False: f"canary still printed{ex}",
             "broken": f"inconclusive: patched target failed to load/parse{ex}",
+            "declined": "skipped (declined by user)",
             None: "not run, the patch did not apply",
         }[check["closed"]]
         tests = "not run" if check["tests"] is None else f"exit {check['tests']}"
@@ -244,7 +283,7 @@ async def _assess(session, cand: dict, model: str, effort: str, stream_fn=stream
 
 async def run(cands: list[dict], repo: Path, model: str, effort: str, out_dir: Path,
               verify: bool = False, test_cmd: str | None = None, python: str | None = None,
-              session=None, stream_fn=stream) -> list[Path]:
+              session=None, stream_fn=stream, approve=None) -> list[Path]:
     own = session is None
     if own:
         session_cm = aiohttp.ClientSession(trust_env=True)
@@ -265,6 +304,17 @@ async def run(cands: list[dict], repo: Path, model: str, effort: str, out_dir: P
     results: list[tuple[Path, dict] | None] = [None] * len(cands)
     progress = Progress("report", len(cands))
     sem = asyncio.Semaphore(_conc())
+    lock = asyncio.Lock()
+    approve_fn = None
+    if approve is not None:
+        async def approve_fn(cand_id, script):
+            async with lock:
+                progress.close()
+                quiet(True)
+                try:
+                    return await approve(cand_id, script)
+                finally:
+                    quiet(False)
 
     async def one(i: int, cand: dict) -> None:
         nonlocal failed
@@ -282,10 +332,12 @@ async def run(cands: list[dict], repo: Path, model: str, effort: str, out_dir: P
                     check = None
                     if verify and applies and cand.get("poc") and cand.get("canary"):
                         try:
-                            check = await _verify_patch(cand, r["patch"], repo, python, test_cmd)
+                            check = await _verify_patch(cand, r["patch"], repo, python, test_cmd, approve=approve_fn)
                         except Exception as e:  # a failed copy or PoC run must not end the report run
                             progress.line(f"verify error {cand['id']}: {e}")
-                    path = out_dir / f"{cand['id']}_{_slug(cand['vuln_type'])}.md"
+                    path = out_dir / f"{_slug(cand['id'])}_{_slug(cand['vuln_type'])}.md"
+                    if not path.resolve().is_relative_to(out_dir.resolve()):
+                        raise ValueError(f"report path escapes output directory: {path}")
                     path.write_text(_markdown(cand, r, applies, cvss, check), encoding="utf-8")
                     results[i] = (path, {"rule": cand["rule"], "severity": r["severity"], "summary": r["summary"],
                                          "file": cand["file"], "line": cand["line"], "cvss": cvss[0] if cvss else ""})
@@ -293,6 +345,7 @@ async def run(cands: list[dict], repo: Path, model: str, effort: str, out_dir: P
                         "" if check is None
                         else " · closed" if check["closed"] is True
                         else " · broken" if check["closed"] == "broken"
+                        else " · verify skipped" if check["closed"] == "declined"
                         else " · still open"
                     )
                     progress.line(f"report {path} · {r['severity']} · patch {'applies' if applies else 'not verified'}{closed}")
@@ -426,7 +479,8 @@ async def _amain(args) -> None:
         raise SystemExit("qwm: QWM_API_KEY is not set; put it in ~/.config/qwm/.env or export it")
     cands = _cap(json.loads(Path(args.input).read_text(encoding="utf-8")))
     await run(cands, Path(args.repo).resolve(), args.model, _effort(args.effort), Path(args.out),
-              verify=args.verify_patch, test_cmd=args.test_cmd, python=args.python)
+              verify=args.verify_patch, test_cmd=args.test_cmd, python=args.python,
+              approve=None if args.yes else poc._approve)
 
 
 def main() -> None:
@@ -440,6 +494,7 @@ def main() -> None:
                     help="apply each patch to a copy of the repository and re-run its PoC there")
     ap.add_argument("--test-cmd", default=None, help="test command to run in the patched copy, e.g. 'pytest -q'")
     ap.add_argument("--python", default=None, help="interpreter with the target's dependencies for the patched-copy run")
+    ap.add_argument("--yes", action="store_true", help="skip confirmation before running PoCs/tests during --verify-patch")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
     if args.selftest:
