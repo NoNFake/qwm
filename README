@@ -10,7 +10,8 @@ commands and reads, searches or writes files in your working tree. Writes, repla
 commands ask for confirmation first; read_file and search never do. A scope string keeps shell
 commands on targets you are allowed to touch (an accident guard, not a boundary - see Scope),
 and executed writes and commands are appended to a local audit log. On top of that it carries
-a four-stage white-box scanner: slicer, triage, PoC gate, reports.
+a four-stage white-box scanner (slicer, triage, PoC gate, reports) and an OPSEC-gated OSINT
+investigation profile (--mode osint).
 
 Privacy: model calls send your prompt, every file the model reads with read_file/search and
 every tool output to QWM_BASE_URL (the default is opencode.ai). The endpoint is printed at
@@ -43,11 +44,16 @@ Run
   qwm --model <name>             override default model
   qwm --effort <level>           set reasoning effort (low|medium|high|xhigh|max|off)
   qwm --scope "<text>"           set the authorized target scope for this session
-  qwm --scan [path]              run all 4 white-box scanner stages on path (supports --sarif, --external, --verify-patch, --test-cmd, --python, -y)
+  qwm --scan [path]              run all 4 white-box scanner stages on path (supports --sarif, --external, --all-sinks, --critic, --critic-model, --verify-patch, --test-cmd, --python, -y)
+  qwm --mode osint               start interactive OSINT analyst mode (default mode: sast)
+  qwm --opsec <tier>             set OSINT OPSEC tier (passive|semi-passive|active; default: passive)
+  qwm --max-hops <n>             set OSINT graph pivot hop budget (default: 2)
+  qwm --osint <target>           run headless OSINT collection and export dossier/JSON/GraphML
+  qwm --osint-guide              print built-in OSINT workflow guide, examples, and result viewers
   qwm --version                  print version
-  qwm --clean                    remove generated .qwm scan and eval files; sessions and audit stay
+  qwm --clean                    remove generated .qwm scan, cache, and eval files; sessions, audit, graph.db, and evidence/ stay
   uv run qwm --selftest          run built-in self-checks
-  uv run qwm --eval m1,m2        run evals.json against one or more models
+  uv run qwm --eval m1,m2        run evals.json against one or more models (add --ab for paired 3-config A/B)
   python -m qwm                  same as the qwm command when qwm is installed in the env
 
 The prompt shows the active model and effort, e.g. `deepseek-v4.1-flash [high]>`.
@@ -83,13 +89,16 @@ Run them through the env that has qwm installed (`uv run` in the repo):
   uv run python -m qwm.poc --repo .  stage 3: run a model-written PoC per candidate -> .qwm/verified.json
   uv run python -m qwm.report --repo .  stage 4: one markdown report per verified finding -> reports/<id>_<vuln_type>.md, plus reports/report.sarif
 
-Stage 1 parses Python with ast (including import aliases, SSRF/SSTI/XXE/deser, and Django path params),
+Stage 1 parses Python with ast (including import aliases, reachability slicing, SSRF/SSTI/XXE/deser,
+and Django path params; pass --all-sinks to include unreachable functions),
 scans JS/TS regexes, and can ingest SARIF 2.1.0 (--sarif) or installed semgrep/gitleaks (--external). Files larger
 than 2 MB and the usual build dirs are skipped. A SQL call is a sink when the query is built at
 runtime (f-string, % or +, .format, or a local name bound to one); a parameterised query with a
 literal is not flagged. Authz candidates come from route decorators and Django URL patterns, so routes declared in an
-OpenAPI spec are invisible to stage 1. Stage 2 (with --repo) allows up to 3 read_file/search lookups; Stage 3 calls the model with temperature 0 and no
-tools. QWM_MAX_CANDIDATES caps the number of candidates a stage processes (0 = no cap).
+OpenAPI spec are invisible to stage 1. Stage 2 (with --repo) allows up to 3 read_file/search lookups and supports
+--critic / --critic-model for a second-pass adversarial refutation check; Stage 3 calls the model with
+temperature 0 and no tools, retrying harness setup errors (ImportError/NameError/SyntaxError) up to 3 times.
+QWM_MAX_CANDIDATES caps the number of candidates a stage processes (0 = no cap).
 Artifacts are written atomically and updated after every decision, so a killed run keeps what
 was already decided.
 
@@ -110,8 +119,36 @@ severity and CVSS metrics come from the same model that wrote the PoC. With --ve
 applies each patch to a copy of the repository (symlinking `node_modules` if present) and re-runs
 the PoC there: syntax/import crashes are marked inconclusive rather than closed, and a finding is
 closed when its canary no longer appears (other non-syntax breaks can still pass that check).
-Add --test-cmd 'pytest -q' to also run the project's tests in the patched copy (unsandboxed;
-the API keys are removed from the environment). Each module has --selftest.
+Add --test-cmd 'pytest -q' to also run the project's tests in the patched copy (sandboxed with
+bwrap when available, network disabled, and API keys stripped). Each module has --selftest.
+
+OSINT mode
+----------
+  qwm --osint-guide                                       print copy-pasteable guide and viewers
+  qwm --osint NoNFake --opsec passive                     headless passive check (no API key without --critic)
+  qwm --osint example.com --opsec semi-passive --scope "*.example.com" --critic
+  qwm --mode osint --opsec passive --scope "*.example.com" --max-hops 2
+
+OSINT mode follows the Intelligence Cycle and Berkeley Protocol standards with three enforced
+OPSEC tiers:
+
+  passive        zero direct target contact (crtsh, wayback, github, gitlab, pgp, git_local, gravatar)
+  semi-passive   adds standard public lookups (rdap, dns)
+  active         adds direct HTTP inspection (http_trackers) and enables bash, strictly inside --scope
+
+In passive and semi-passive modes, `bash`, `write_file`, and `replace` are removed from the
+model's tool schemas altogether (only OSINT tools plus read-only `read_file`/`search` remain), and
+`QWM_OPSEC=passive` also blocks non-passive network hosts in `tools.run`.
+
+Every collector stores raw immutable artifacts in `.qwm/evidence/<sha256>.*` (0o600), records
+entities/relations in SQLite WAL (`.qwm/graph.db`) within `--max-hops`, filters CDN/shared-infra/
+public-mail/noreply noise (`detect_noise`), and returns only compact summaries to the model.
+Relation status is computed deterministically by distinct `source_family`:
+`LEAD` (1 source), `HYPOTHESIS` (2 sources), `VERIFIED` (critic `PROMOTE` + 3 primary sources
+for infrastructure, or 2 primary + 1 secondary for accounts/people), or `REFUTED`.
+
+Deliverables are written to `reports/osint_dossier.md` (with SHA-256 Chain-of-Custody checks),
+`reports/osint_graph.json`, and `reports/osint_graph.graphml` (for Gephi/Maltego/Obsidian).
 
 Config files
 ------------
@@ -159,10 +196,13 @@ Chat commands
 -------------
   /                   show command list
   /help [command]     show all commands or detailed usage for one
-  /model [n|name]     pick or switch model; bare /model opens the list
+  /model [n|name]     pick or switch model (shows active provider host and + Add/change provider); bare /model opens the list
   /provider [url] [key]  set a custom provider; bare /provider asks for url and key
   /effort [level]     pick or set effort; bare /effort opens the list
   /scope [text]       show or set scope; /scope - clears it
+  /opsec [mode]       show or switch OSINT OPSEC tier (passive | semi-passive | active)
+  /dossier [dir]      export OSINT dossier, JSON, and GraphML (default: reports)
+  /osint-guide        print OSINT usage guide, examples, and result viewers
   /findings [note|clear]  show, append to, or clear .qwm/findings.md
   /orch               pick the main model, then the sub-agent; /orch off disables
   /session [n|id]     pick or load a session; its history is reprinted
@@ -266,12 +306,15 @@ so treat it as a local record, not a tamper-proof ledger.
 Prompts & state
 ---------------
   prompt/*            top-level non-hidden files loaded into system prompt (system first)
-  prompt/modes/*      optional mode prompts activated on demand (e.g. /fuck)
+  prompt/modes/*      optional mode prompts activated on demand (e.g. /fuck, --mode osint)
   .qwm/audit.jsonl    write_file, replace and bash audit log
-  .qwm/evidence/      full stdout logs (>500 chars) from bash runs, linked from audit.jsonl
+  .qwm/evidence/      full stdout logs (>500 chars) and SHA-256 OSINT evidence artifacts (kept by --clean)
+  .qwm/graph.db       SQLite WAL OSINT entity/relation graph (kept by --clean)
+  .qwm/osint_cache/   cached passive/semi-passive HTTP responses (removed by --clean)
   .qwm/findings.md    engagement notes kept across /compact and /handoff
   .qwm/sessions/      saved chat sessions
   .qwm/eval_*.json    evaluation reports; qwm --clean removes them with the scan files
+  reports/osint_*     exported Markdown dossier, JSON snapshot, and GraphML graph
   ~/.cache/qwm/       models.dev, rating and update-check cache; not project state
 
 Limits
@@ -291,6 +334,7 @@ Limits
 Development
 -----------
   uv run qwm --selftest
+  uv run python -m qwm.osint --selftest
   uv run python -m qwm.slice --selftest
   uv run python -m qwm.triage --selftest
   uv run python -m qwm.poc --selftest
@@ -299,7 +343,7 @@ Development
 
 Every module ships its own selftest; none of them call the network. The poc selftest also runs
 the whole slice -> triage -> poc -> report pipeline with a fake model. CI
-(.github/workflows/ci.yml) runs the five selftests on Linux (3.13, 3.14) and macOS (3.13),
+(.github/workflows/ci.yml) runs the six selftests on Linux (3.13, 3.14) and macOS (3.13),
 lints with ruff, then builds the wheel, checks that prompt/ is inside it and runs qwm from the
 installed wheel. Release notes are in CHANGELOG.
 

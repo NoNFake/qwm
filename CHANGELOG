@@ -1,6 +1,25 @@
 Changelog
 =========
 
+0.3.2 - 2026-12-16
+------------------
+added
+  - OSINT profile (--mode osint, --osint <target>, --opsec passive|semi-passive|active, --max-hops, --osint-guide, /opsec, /dossier, /osint-guide) with prompt/modes/osint
+  - SQLite WAL entity/relation graph (.qwm/graph.db) with hop budget, CDN/shared-infra/public-mail/noreply noise filtering, and deterministic Berkeley Protocol status machine (LEAD / HYPOTHESIS / VERIFIED / REFUTED, including 2 primary + 1 secondary for accounts/people)
+  - Chain-of-Custody evidence store (.qwm/evidence/<sha256>.*, 0o600, symlink-safe) with SHA-256 verification on export
+  - 10 zero-key OSINT collectors (crtsh, wayback, github, gitlab, pgp, git_local, gravatar, rdap, dns, http_trackers), adversarial OSINT critic (osint_critic), and Markdown/JSON/GraphML dossier export (osint_dossier)
+  - white-box scanner upgrades: AST reachability slicing (--all-sinks to include unreachable), hypothesis-driven strict-JSON triage with adversarial --critic / --critic-model, PoC harness repair retries, and paired (vul, fix) 3-config A/B evaluation (--ab --eval)
+  - /model picker provider header (model · <host>) and inline "+ Add / change provider & API key..." option
+fixed
+  - CWE-22 session ID path traversal (_SID_RE validation in _list_sessions, _save_session, load_session)
+  - confirmation prompt ANSI/control spoofing (sanitize_terminal), 127.* loopback and proxy/TLD out_of_scope bypasses
+  - PoC bwrap sandbox hardening: scoped interpreter bind mounts, unconditional QWM_CONFIG masking, --tmpfs /tmp isolation, fail-closed degradation gating, and sandboxed --verify-patch --test-cmd
+  - semgrep -- argument separator + --metrics=off, gitleaks --source=<root>, _repo_slug validation, hardened git invocations (core.fsmonitor=false, GIT_CONFIG_NOSYSTEM=1), and atomic 0o600 / symlink-safe .qwm writes
+  - DSML tag stripping in chat/PoC scripts, pickle.dumps compatibility on hooked builtins, open()/Path.read_text()/urlopen() canary hooks, and underscore DNS/SPF labels
+changed
+  - qwm --clean cleans .qwm/osint_cache/ alongside scan/eval artifacts while preserving .qwm/graph.db and .qwm/evidence/
+  - triage and OSINT critic default to QWM_CRITIC_MODEL or the primary model (deepseek-v4.1-flash)
+
 0.3.1 - 2026-12-14
 ------------------
 added

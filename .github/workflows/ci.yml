@@ -28,6 +28,7 @@ jobs:
       - name: selftests
         run: |
           uv run qwm --selftest
+          uv run python -m qwm.osint --selftest
           uv run python -m qwm.slice --selftest
           uv run python -m qwm.triage --selftest
           uv run python -m qwm.poc --selftest
