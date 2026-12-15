@@ -10,7 +10,7 @@ import subprocess
 import time
 from fnmatch import fnmatch
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import aiohttp
 
@@ -22,6 +22,8 @@ COLLECTOR_OPSEC: dict[str, str] = {
     "crtsh": "passive",
     "wayback": "passive",
     "github": "passive",
+    "gitlab": "passive",
+    "pgp": "passive",
     "git_local": "passive",
     "gravatar": "passive",
     "rdap": "semi-passive",
@@ -30,7 +32,15 @@ COLLECTOR_OPSEC: dict[str, str] = {
 }
 
 PASSIVE_PROVIDER_HOSTS = frozenset(
-    {"crt.sh", "web.archive.org", "api.github.com", "gravatar.com", "www.gravatar.com"}
+    {
+        "crt.sh",
+        "web.archive.org",
+        "api.github.com",
+        "gitlab.com",
+        "keys.openpgp.org",
+        "gravatar.com",
+        "www.gravatar.com",
+    }
 )
 SEMI_PASSIVE_PROVIDER_HOSTS = PASSIVE_PROVIDER_HOSTS | frozenset(
     {"rdap.org", "dns.google", "cloudflare-dns.com"}
@@ -946,6 +956,206 @@ async def collect_http_trackers(
     )
 
 
+async def collect_pgp(
+    query: str,
+    graph: OsintGraph,
+    session,
+    *,
+    opsec: str = "passive",
+    scope: str = "",
+    max_hops: int = DEFAULT_MAX_HOPS,
+    root: Path | None = None,
+    fetch_fn=None,
+) -> dict:
+    """Query keys.openpgp.org HKP machine-readable index for PGP keys and UID emails."""
+    if err := check_opsec("pgp", opsec, target=query, scope=scope):
+        return _fail(err, err)
+    q = query.strip()
+    if not q:
+        return _fail("empty PGP query")
+    seed_kind = "email" if _EMAIL_RE.fullmatch(q) else "username"
+    seed_id, seed_hop, perr = _seed_and_check(graph, seed_kind, q, max_hops)
+    if seed_id is None:
+        return _fail(perr, perr)
+
+    url = f"https://keys.openpgp.org/pks/lookup?op=index&options=mr&search={quote(q)}"
+    try:
+        raw, status, _ = await _cached_fetch(url, session, fetch_fn=fetch_fn, cache_dir=_cache_dir(root))
+    except (aiohttp.ClientError, TimeoutError, OSError) as e:
+        return _fail(f"pgp network error: {e}")
+    if status == 404:
+        return _ok(f"pgp({q}): no key found (404)", 0, 0, "")
+    if status >= 400:
+        return _fail(f"pgp HTTP {status}")
+
+    ev = save_evidence(raw, source_family="pgp_keyserver", tier="primary", url=url, ext="txt", root=root)
+    text = raw.decode("utf-8", errors="replace")
+
+    keys: list[str] = []
+    emails: set[str] = set()
+    cur_key_id: int | None = None
+    added_e = added_r = 0
+
+    for line in text.splitlines():
+        parts = line.split(":")
+        tag = parts[0].strip().lower()
+        if tag == "pub" and len(parts) >= 2 and parts[1].strip():
+            keyid = parts[1].strip().upper()
+            flags = parts[6].strip().lower() if len(parts) > 6 else ""
+            keys.append(keyid)
+            kid, created = graph.add_entity(
+                "pgp_key",
+                keyid,
+                hop=seed_hop + 1,
+                attrs={"algo": parts[2] if len(parts) > 2 else "", "bits": parts[3] if len(parts) > 3 else "", "flags": flags},
+            )
+            added_e += int(created)
+            cur_key_id = kid
+            graph.add_relation(
+                seed_id,
+                kid,
+                "has_pgp_key",
+                attrs={"flags": flags},
+                evidence_meta=ev,
+                summary=f"OpenPGP key {keyid[:16]}",
+            )
+            added_r += 1
+        elif tag == "uid" and len(parts) >= 2 and parts[1].strip():
+            uid_text = unquote(parts[1])
+            for em in _EMAIL_RE.findall(uid_text):
+                em_low = em.lower()
+                emails.add(em_low)
+                eid, created = graph.add_entity("email", em_low, hop=seed_hop + 1, attrs={"pgp_uid": uid_text[:160]})
+                added_e += int(created)
+                anchor = cur_key_id if cur_key_id is not None else seed_id
+                graph.add_relation(
+                    anchor,
+                    eid,
+                    "pgp_uid_email",
+                    evidence_meta=ev,
+                    summary=f"OpenPGP UID {uid_text[:120]}",
+                )
+                added_r += 1
+                if seed_kind == "username":
+                    graph.add_relation(
+                        seed_id,
+                        eid,
+                        "uses_email",
+                        evidence_meta=ev,
+                        summary=f"OpenPGP UID email {em_low}",
+                    )
+                    added_r += 1
+
+    return _ok(
+        f"pgp({q}): {len(keys)} key(s), {len(emails)} UID email(s) (+{added_e} entities)",
+        added_e,
+        added_r,
+        ev["sha256"],
+    )
+
+
+async def collect_gitlab(
+    query: str,
+    graph: OsintGraph,
+    session,
+    *,
+    opsec: str = "passive",
+    scope: str = "",
+    max_hops: int = DEFAULT_MAX_HOPS,
+    root: Path | None = None,
+    fetch_fn=None,
+) -> dict:
+    """Query GitLab public REST API v4 passively for user profile, org, email, domain, and repos."""
+    if err := check_opsec("gitlab", opsec, target=query, scope=scope):
+        return _fail(err, err)
+    q = query.strip().lstrip("@")
+    if not q or "/" in q:
+        return _fail(f"invalid GitLab handle: {query!r}")
+    seed_id, seed_hop, perr = _seed_and_check(graph, "username", q, max_hops)
+    if seed_id is None:
+        return _fail(perr, perr)
+
+    user_url = f"https://gitlab.com/api/v4/users?username={quote(q)}"
+    try:
+        u_raw, u_st, _ = await _cached_fetch(user_url, session, fetch_fn=fetch_fn, cache_dir=_cache_dir(root))
+        if u_st >= 400:
+            return _fail(f"gitlab user HTTP {u_st}")
+        users = json.loads(u_raw.decode("utf-8", errors="replace"))
+    except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as e:
+        return _fail(f"gitlab error: {e}")
+
+    if not isinstance(users, list) or not users:
+        return _ok(f"gitlab({q}): user not found", 0, 0, "")
+    user = next((u for u in users if isinstance(u, dict) and str(u.get("username") or "").lower() == q.lower()), users[0])
+    if not isinstance(user, dict) or not user.get("id"):
+        return _ok(f"gitlab({q}): user not found", 0, 0, "")
+
+    uid = int(user["id"])
+    proj_url = f"https://gitlab.com/api/v4/users/{uid}/projects?per_page=20&order_by=updated_at"
+    projects: list = []
+    with contextlib.suppress(aiohttp.ClientError, TimeoutError, OSError, ValueError):
+        p_raw, p_st, _ = await _cached_fetch(proj_url, session, fetch_fn=fetch_fn, cache_dir=_cache_dir(root))
+        if p_st < 400:
+            parsed_p = json.loads(p_raw.decode("utf-8", errors="replace"))
+            if isinstance(parsed_p, list):
+                projects = parsed_p
+
+    combined = json.dumps({"user": user, "projects": projects}, ensure_ascii=False)
+    ev = save_evidence(combined, source_family="gitlab", tier="primary", url=user_url, ext="json", root=root)
+
+    graph.add_entity(
+        "username",
+        q,
+        hop=seed_hop,
+        attrs={
+            "gitlab_id": uid,
+            "name": user.get("name") or "",
+            "web_url": user.get("web_url") or "",
+            "organization": user.get("organization") or "",
+            "website_url": user.get("website_url") or "",
+        },
+    )
+
+    added_e = added_r = 0
+    if web := str(user.get("website_url") or "").strip():
+        wdom = _clean_domain(urlsplit(web if "://" in web else f"https://{web}").hostname or "")
+        if wdom:
+            did, created = graph.add_entity("domain", wdom, hop=seed_hop + 1)
+            added_e += int(created)
+            graph.add_relation(seed_id, did, "links_to_domain", evidence_meta=ev, summary=f"GitLab website {wdom}")
+            added_r += 1
+
+    if pem := str(user.get("public_email") or "").strip().lower():
+        if _EMAIL_RE.fullmatch(pem):
+            eid, created = graph.add_entity("email", pem, hop=seed_hop + 1)
+            added_e += int(created)
+            graph.add_relation(seed_id, eid, "uses_email", evidence_meta=ev, summary=f"GitLab public_email {pem}")
+            added_r += 1
+
+    if org := str(user.get("organization") or "").strip().lstrip("@"):
+        oid, created = graph.add_entity("org", org, hop=seed_hop + 1)
+        added_e += int(created)
+        graph.add_relation(seed_id, oid, "affiliated_with", evidence_meta=ev, summary=f"GitLab organization {org}")
+        added_r += 1
+
+    proj_names: list[str] = []
+    for pr in projects[:15]:
+        if isinstance(pr, dict) and isinstance(pr.get("path_with_namespace"), str):
+            pwn = pr["path_with_namespace"].strip()
+            proj_names.append(pwn)
+            rid, created = graph.add_entity("repo", pwn, hop=seed_hop + 1, attrs={"url": pr.get("web_url") or ""})
+            added_e += int(created)
+            graph.add_relation(seed_id, rid, "owns_repo", evidence_meta=ev, summary=f"GitLab project {pwn}")
+            added_r += 1
+
+    return _ok(
+        f"gitlab({q}): {len(proj_names)} repos, +{added_e} entities, +{added_r} links",
+        added_e,
+        added_r,
+        ev["sha256"],
+    )
+
+
 async def collect(
     collector: str,
     target: str,
@@ -967,6 +1177,10 @@ async def collect(
         return await collect_wayback(target, graph, session, fetch_fn=fetch_fn, **common)
     if collector == "github":
         return await collect_github(target, graph, session, kind=kind, fetch_fn=fetch_fn, **common)
+    if collector == "gitlab":
+        return await collect_gitlab(target, graph, session, fetch_fn=fetch_fn, **common)
+    if collector == "pgp":
+        return await collect_pgp(target, graph, session, fetch_fn=fetch_fn, **common)
     if collector == "git_local":
         return collect_git_local(target, graph, **common)
     if collector == "gravatar":

@@ -681,6 +681,7 @@ COMMANDS = {
     "/scope": "show or set authorized scope (<text>)",
     "/opsec": "show or set OSINT OPSEC mode (passive|semi-passive|active)",
     "/dossier": "export OSINT Markdown/JSON/GraphML dossier",
+    "/osint-guide": "print OSINT usage guide, workflow, and result viewers",
     "/findings": "show, add, or clear engagement findings",
     "/orch": "pick the orchestrator and sub-agent models",
     "/session": "pick or load a saved session",
@@ -704,6 +705,7 @@ USAGE = {
     "/scope": "/scope <text>        set authorized scope; /scope - clears it",
     "/opsec": "/opsec [mode]        set passive | semi-passive | active OPSEC mode",
     "/dossier": "/dossier [dir]       export OSINT dossier, JSON, and GraphML (default: reports)",
+    "/osint-guide": "/osint-guide        print OSINT usage guide, workflow, and result viewers",
     "/findings": "/findings [note|clear]  show, append to, or clear .qwm/findings.md",
     "/orch": "/orch                pick the main model, then the sub-agent; /orch off disables",
     "/session": "/session [n|id]    load a saved session; bare /session opens the picker",
@@ -1516,6 +1518,10 @@ async def loop(
             res = await run_osint_tool("osint_dossier", {"out_dir": arg}, ask)
             print(res)
             return ""
+        if text in ("/osint-guide", "/osint-help"):
+            from .osint.guide import format_osint_guide
+            print(format_osint_guide())
+            return ""
         if text == "/fuck" or text.startswith("/fuck "):
             arg = text[5:].strip().lower()
             default_mode = "osint" if stats["profile"] == "osint" else ""
@@ -1794,14 +1800,14 @@ async def _osint_pipeline(
     scope = (scope or os.getenv("QWM_SCOPE", "")).strip()
     os.environ["QWM_OPSEC"] = opsec
 
-    kind, collectors = "username", ["github"]
+    kind, collectors = "username", ["github", "gitlab", "pgp"]
     try:
         _ipaddr.ip_address(raw_t)
         kind = "ip"
         collectors = ["rdap"] if OPSEC_RANK[opsec] >= OPSEC_RANK["semi-passive"] else []
     except ValueError:
         if "@" in raw_t and "." in raw_t.split("@", 1)[-1] and not raw_t.startswith("@"):
-            kind, collectors = "email", ["gravatar"]
+            kind, collectors = "email", ["pgp", "gravatar"]
         elif Path(raw_t).expanduser().is_dir() and (Path(raw_t).expanduser() / ".git").exists():
             kind, collectors = "repo", ["git_local"]
         elif "." in raw_t and not raw_t.startswith("@") and "/" not in raw_t:
@@ -1874,6 +1880,7 @@ def main() -> None:
     ap.add_argument("--opsec", choices=OPSEC_MODES, default="passive", help="OSINT OPSEC tier: passive|semi-passive|active")
     ap.add_argument("--max-hops", type=int, default=DEFAULT_MAX_HOPS, help="OSINT graph pivot hop budget")
     ap.add_argument("--osint", default=None, metavar="TARGET", help="run headless OSINT collection and export dossier for TARGET")
+    ap.add_argument("--osint-guide", action="store_true", help="print OSINT mode usage guide, examples, and how to view results")
     ap.add_argument("--scope", default=None, help="authorized target scope for this session")
     ap.add_argument("-y", "--yes", action="store_true", help="auto-approve tools")
     ap.add_argument("--scan", nargs="?", const=".", default=None, metavar="PATH", help="run white-box scanner pipeline on PATH")
@@ -1898,6 +1905,10 @@ def main() -> None:
     if args.clean:
         n, mb = _clean()
         print(f"cleaned {n} files, {mb:.1f} MB from {Path.cwd() / '.qwm'}")
+        return
+    if args.osint_guide:
+        from .osint.guide import format_osint_guide
+        print(format_osint_guide())
         return
     if not os.getenv("QWM_API_KEY", "").strip():
         need_key = args.eval is not None or args.scan is not None or (args.osint is not None and args.critic) or not sys.stdin.isatty()

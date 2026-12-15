@@ -1,6 +1,7 @@
 """Standalone offline selftest for qwm.osint (`python -m qwm.osint --selftest`)."""
 import argparse
 import asyncio
+import contextlib
 import json
 import subprocess
 import tempfile
@@ -13,6 +14,7 @@ from . import DEFAULT_MAX_HOPS, OsintGraph, detect_noise, save_evidence, verify_
 from .collect import check_opsec, collect
 from .correlate import critique_relation
 from .dossier import export_all
+from .guide import format_osint_guide
 from .tools import osint_tool_schemas, run_osint_tool
 
 
@@ -90,6 +92,25 @@ def selftest() -> None:
             assert g.record_critic(rel_id, "PROMOTE", "3 independent primary sources") == "VERIFIED"
             # Critic REFUTE moves relation to REFUTED
             assert g.record_critic(rel_id, "REFUTE", "shared alias") == "REFUTED"
+
+            # Account/person rule: 2 primary + 1 secondary + PROMOTE -> VERIFIED
+            u_id, _ = g.add_entity("username", "octodev", hop=0)
+            e_id, _ = g.add_entity("email", "octo@acme.example", hop=1)
+            ev_p1 = save_evidence(b"gh", source_family="code_host", tier="primary", url="https://api.github.com/users/octodev", root=root)
+            ev_p2 = save_evidence(b"gl", source_family="gitlab", tier="primary", url="https://gitlab.com/api/v4/users?username=octodev", root=root)
+            ev_s1 = save_evidence(b"gv", source_family="gravatar", tier="secondary", url="https://gravatar.com/x.json", root=root)
+            u_rel = g.add_relation(u_id, e_id, "uses_email", evidence_meta=ev_p1, summary="gh")
+            g.add_evidence(ev_p2, relation_id=u_rel, summary="gl")
+            g.add_evidence(ev_s1, relation_id=u_rel, summary="gv")
+            assert g.record_critic(u_rel, "PROMOTE", "2 primary + 1 secondary corroboration") == "VERIFIED"
+
+            # Domain/infra relation with 2 primary + 1 secondary + PROMOTE stays HYPOTHESIS
+            d1_id, _ = g.add_entity("domain", "sub2.acme.example", hop=1)
+            d2_id, _ = g.add_entity("domain", "acme.example", hop=0)
+            dom_rel = g.add_relation(d1_id, d2_id, "subdomain_of", evidence_meta=ev1, summary="ct")
+            g.add_evidence(ev2, relation_id=dom_rel, summary="wb")
+            g.add_evidence(ev_s1, relation_id=dom_rel, summary="secondary")
+            assert g.record_critic(dom_rel, "PROMOTE", "only 2 primary") == "HYPOTHESIS"
 
         # 4. OPSEC enforcement & passive_block in tools.run
         assert check_opsec("crtsh", "passive") is None
@@ -194,6 +215,26 @@ def selftest() -> None:
                 {},
             ),
             "https://dns.google/resolve?name=acme.example&type=CNAME": (b"{}", 200, {}),
+            "https://keys.openpgp.org/pks/lookup?op=index&options=mr&search=octodev": (
+                b"info:1:1\npub:ABCD1234ABCD1234ABCD1234ABCD1234ABCD1234:1:4096:1700000000::\n"
+                b"uid:Octo%20Dev%20%3Cocto%40acme.example%3E:1700000000::\n",
+                200,
+                {},
+            ),
+            "https://gitlab.com/api/v4/users?username=octodev": (
+                json.dumps([{
+                    "id": 42, "username": "octodev", "name": "Octo Dev",
+                    "web_url": "https://gitlab.com/octodev", "organization": "AcmeCorp",
+                    "website_url": "https://acme.example", "public_email": "octo@acme.example",
+                }]).encode(),
+                200,
+                {},
+            ),
+            "https://gitlab.com/api/v4/users/42/projects?per_page=20&order_by=updated_at": (
+                json.dumps([{"path_with_namespace": "octodev/infra", "web_url": "https://gitlab.com/octodev/infra"}]).encode(),
+                200,
+                {},
+            ),
             "https://dev.acme.example": (
                 b"<html><script>gtag('config','G-ABCD123456');ym(98765432,'init');</script></html>",
                 200,
@@ -236,12 +277,14 @@ def selftest() -> None:
                 r_crt = await collect("crtsh", "acme.example", g2, None, opsec="passive", root=root2, fetch_fn=mock_fetch)
                 r_wb = await collect("wayback", "acme.example", g2, None, opsec="passive", root=root2, fetch_fn=mock_fetch)
                 r_gh = await collect("github", "octodev", g2, None, opsec="passive", root=root2, fetch_fn=mock_fetch)
+                r_gl = await collect("gitlab", "octodev", g2, None, opsec="passive", root=root2, fetch_fn=mock_fetch)
+                r_pg = await collect("pgp", "octodev", g2, None, opsec="passive", root=root2, fetch_fn=mock_fetch)
                 r_git = await collect("git_local", str(git_repo), g2, None, opsec="passive", root=root2)
                 r_gv = await collect("gravatar", "octo@acme.example", g2, None, opsec="passive", root=root2, fetch_fn=mock_fetch)
                 r_rd = await collect("rdap", "acme.example", g2, None, opsec="semi-passive", root=root2, fetch_fn=mock_fetch)
                 r_dn = await collect("dns", "acme.example", g2, None, opsec="semi-passive", root=root2, fetch_fn=mock_fetch)
                 r_ht = await collect("http_trackers", "https://dev.acme.example", g2, None, opsec="active", scope="*.acme.example", root=root2, fetch_fn=mock_fetch)
-                return r_crt, r_wb, r_gh, r_git, r_gv, r_rd, r_dn, r_ht
+                return r_crt, r_wb, r_gh, r_gl, r_pg, r_git, r_gv, r_rd, r_dn, r_ht
 
             results = asyncio.run(_run_collectors())
             for r in results:
@@ -257,6 +300,8 @@ def selftest() -> None:
             assert dom_ent and "_spf.acme.example" in dom_ent["attrs"].get("spf_includes", []), dom_ent
             assert g2.get_entity("tracker_id", "G-ABCD123456") is not None
             assert g2.get_entity("tracker_id", "ym:98765432") is not None
+            assert g2.get_entity("pgp_key", "ABCD1234ABCD1234ABCD1234ABCD1234ABCD1234") is not None
+            assert g2.get_entity("repo", "octodev/infra") is not None
 
             # Add 3rd primary source to dev.acme.example -> acme.example (via run_osint_tool manual/add or direct ev)
             ev_rdap_sub = save_evidence(b'{"sub":"dev.acme.example"}', source_family="rdap", tier="primary", url="https://rdap.org/domain/dev.acme.example", root=root2)
@@ -323,6 +368,28 @@ def selftest() -> None:
 
         orch_names = {t["function"]["name"] for t in osint_tool_schemas("passive", orchestrator=True)}
         assert orch_names == {"read_file", "osint_graph", "delegate"}
+
+        # 8. qwm._clean preserves graph.db & evidence/ while cleaning cache/scan artifacts
+        from .. import _clean
+        clean_dir = root / "clean_ws"
+        (clean_dir / ".qwm" / "osint_cache").mkdir(parents=True)
+        (clean_dir / ".qwm" / "evidence").mkdir(parents=True)
+        (clean_dir / ".qwm" / "candidates.json").write_text("[]", encoding="utf-8")
+        (clean_dir / ".qwm" / "osint_cache" / "a.json").write_text("{}", encoding="utf-8")
+        (clean_dir / ".qwm" / "graph.db").write_text("sqlite", encoding="utf-8")
+        (clean_dir / ".qwm" / "evidence" / "abc.json").write_text("{}", encoding="utf-8")
+        with contextlib.chdir(clean_dir):
+            n_del, _ = _clean()
+        assert n_del == 2
+        assert not (clean_dir / ".qwm" / "candidates.json").exists()
+        assert not (clean_dir / ".qwm" / "osint_cache" / "a.json").exists()
+        assert (clean_dir / ".qwm" / "graph.db").is_file()
+        assert (clean_dir / ".qwm" / "evidence" / "abc.json").is_file()
+
+        # 9. OSINT guide sanity
+        guide = format_osint_guide()
+        for needle in ("--mode osint", "--osint", "osint_dossier.md", "osint_graph.graphml", "Gephi", "LEAD", "VERIFIED", "qwm --clean"):
+            assert needle in guide, needle
 
     print("osint selftest ok")
 

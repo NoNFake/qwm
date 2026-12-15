@@ -28,7 +28,10 @@ OSINT_SCHEMAS = [
                 "properties": {
                     "collector": {
                         "type": "string",
-                        "enum": ["crtsh", "wayback", "github", "git_local", "gravatar", "rdap", "dns", "http_trackers"],
+                        "enum": [
+                            "crtsh", "wayback", "github", "gitlab", "pgp",
+                            "git_local", "gravatar", "rdap", "dns", "http_trackers",
+                        ],
                     },
                     "target": {"type": "string", "description": "domain, IP, email, username, repo path, or URL"},
                     "kind": {"type": "string", "enum": ["user", "org"], "description": "for github collector"},

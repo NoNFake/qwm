@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_MAX_HOPS = 2
+_PERSON_KINDS = frozenset({"username", "email", "person", "pgp_key"})
 
 _PUBLIC_DNS = frozenset({"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9"})
 _CLOUDFLARE_NETS = tuple(
@@ -342,7 +343,13 @@ class OsintGraph:
 
     def recompute_status(self, rel_id: int) -> str:
         rel = self.conn.execute(
-            "SELECT critic_decision, confidence FROM relations WHERE id=?",
+            """
+            SELECT r.critic_decision, r.confidence, s.kind AS src_kind, d.kind AS dst_kind
+            FROM relations r
+            JOIN entities s ON s.id = r.src_id
+            JOIN entities d ON d.id = r.dst_id
+            WHERE r.id=?
+            """,
             (rel_id,),
         ).fetchone()
         if rel is None:
@@ -353,13 +360,16 @@ class OsintGraph:
         ).fetchall()
         distinct_total = len({str(r["source_family"]) for r in rows})
         distinct_primary = len({str(r["source_family"]) for r in rows if r["tier"] == "primary"})
+        is_person_rel = str(rel["src_kind"]) in _PERSON_KINDS or str(rel["dst_kind"]) in _PERSON_KINDS
         critic = str(rel["critic_decision"] or "")
         conf = float(rel["confidence"] or 0.0)
 
         if critic == "REFUTE":
             status = "REFUTED"
             conf = min(conf, 0.1) if conf > 0 else 0.1
-        elif distinct_primary >= 3 and critic == "PROMOTE":
+        elif critic == "PROMOTE" and (
+            distinct_primary >= 3 or (is_person_rel and distinct_primary >= 2 and distinct_total >= 3)
+        ):
             status = "VERIFIED"
             conf = max(conf, 0.9)
         elif distinct_total >= 2:

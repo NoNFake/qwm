@@ -41,7 +41,12 @@ def sanitize_terminal(text: str) -> str:
     return repr(text) if (_ANSI_RE.search(text) or _CTRL_RE.search(text)) else text
 
 
-_PASSIVE_ALLOW = frozenset({"crt.sh", "web.archive.org", "api.github.com", "gravatar.com", "www.gravatar.com", "localhost", "0.0.0.0"})
+_PASSIVE_ALLOW = frozenset(
+    {
+        "crt.sh", "web.archive.org", "api.github.com", "gitlab.com", "keys.openpgp.org",
+        "gravatar.com", "www.gravatar.com", "localhost", "0.0.0.0",
+    }
+)
 
 
 def _extract_hosts(cmd: str) -> set[str]:
