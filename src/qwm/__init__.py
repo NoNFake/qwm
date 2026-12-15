@@ -89,8 +89,7 @@ PROMPT_DIR = next(
     (p for p in (Path(__file__).with_name("prompt"), Path(__file__).resolve().parents[2] / "prompt") if p.is_dir()),
     None,
 )
-_raw_rounds = os.getenv("QWM_MAX_ROUNDS", "").strip().lower()
-MAX_ROUNDS = 0 if _raw_rounds in ("0", "off", "none", "false") else int(_num_env("QWM_MAX_ROUNDS", 16) or 16)  # 0 = no limit
+MAX_ROUNDS = max(0, int(_num_env("QWM_MAX_ROUNDS", 0) or 0))  # 0 = no limit
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _FUCK_HEX = "#af5f5f"
 _FUCK_ANSI = "\033[38;5;131m"

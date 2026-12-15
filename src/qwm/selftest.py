@@ -997,6 +997,9 @@ def selftest() -> None:
     assert "DSML" not in buf.getvalue() and "tool call not run" in buf.getvalue(), buf.getvalue()
     assert "Thinking." in buf.getvalue() and msgs[-1]["content"] == "Thinking.", msgs[-1]
 
+    # MAX_ROUNDS defaults to 0 (no cap) when QWM_MAX_ROUNDS is unset
+    if not os.getenv("QWM_MAX_ROUNDS"):
+        assert old_rounds == 0, old_rounds
     # MAX_ROUNDS=0 means no cap: the first round is a normal one, with tools offered
     seen_tools = []
 
