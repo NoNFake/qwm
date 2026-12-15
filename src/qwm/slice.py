@@ -343,6 +343,7 @@ def from_sarif(sarif_path: Path, root: Path) -> list[dict]:
 
 def run_external(root: Path) -> list[dict]:
     """Run installed external SAST/secret scanners (semgrep, gitleaks) into SARIF and convert."""
+    root = root.resolve()
     out: list[dict] = []
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
@@ -350,7 +351,7 @@ def run_external(root: Path) -> list[dict]:
             sf = tmp / "semgrep.sarif"
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 subprocess.run(
-                    [semgrep, "--config", "auto", "--sarif", "--quiet", "-o", str(sf), str(root)],
+                    [semgrep, "--config", "auto", "--metrics=off", "--sarif", "--quiet", "-o", str(sf), "--", str(root)],
                     capture_output=True, text=True, timeout=120,
                 )
             if sf.is_file():
@@ -359,7 +360,7 @@ def run_external(root: Path) -> list[dict]:
             gf = tmp / "gitleaks.sarif"
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 subprocess.run(
-                    [gitleaks, "detect", "--source", str(root), "--no-git", "--report-format", "sarif", "--report-path", str(gf)],
+                    [gitleaks, "detect", f"--source={root}", "--no-git", "--report-format", "sarif", "--report-path", str(gf)],
                     capture_output=True, text=True, timeout=120,
                 )
             if gf.is_file():
