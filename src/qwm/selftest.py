@@ -12,7 +12,7 @@ def selftest() -> None:
         _cached_ctx, _clean, _complete_matches, _ctx_from_md, _diff_text,
         _drop_oldest, _dsml, _esc_hits, _full_context, _home_config,
         _list_sessions, _load_mode, _load_prefs, _load_system, _mascot, _merge_usage, _parse_env,
-        _pct, _pick_move, _qwm_ignored, _repo_slug, _reset_usage, _save_env,
+        _pct, _pick_move, _provider_title, _qwm_ignored, _repo_slug, _reset_usage, _save_env,
         _save_prefs, _save_session, _summary, _tok, _toolbar_text, _typed, _update_diff,
         _usage_panel, _ver, confirm, loop,
     )
@@ -764,7 +764,7 @@ def selftest() -> None:
     for needle in (
         "/model [n|name]", "unknown command: /nope\n", "auto: on", "auto: off", "cleared", "new chat",
         "set with /scope <text>, clear with /scope -", "scope: cleared", "effort: high", "effort: invalid 'bogus'", "no saved sessions",
-        "session not found: 1", "[  1] m1", "model: no [9]", "model: other", "orchestrator: off",
+        "session not found: 1", "provider: https://x.example/v1\n", "[  1] m1", "model: no [9]", "model: other", "orchestrator: off",
         "updated, restart qwm", "unknown command: /nope",
         "compact: nothing to compact", "handoff: nothing to hand off",
         "fuck: on", "fuck: off",
@@ -773,6 +773,8 @@ def selftest() -> None:
         "provider: https://x.example/v1 · saved to", "provider: https://x.example/v1 · key set",
     ):
         assert needle in out, (needle, out)
+    assert _provider_title("https://opencode.ai/inference/go/openai/v1") == "opencode.ai"
+    assert _provider_title("http://localhost:11434/v1") == "localhost:11434"
     assert not turns, turns
 
     # /compact summarizes in place; /handoff starts a fresh session and resets totals

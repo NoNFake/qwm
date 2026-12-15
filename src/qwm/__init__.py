@@ -1,6 +1,7 @@
 import os, random, re, sys, uuid, json, asyncio, argparse, contextlib, difflib, select, shutil, subprocess, termios, time, tty
 from importlib.metadata import PackageNotFoundError, metadata, version as pkg_version
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -855,6 +856,11 @@ def _print_history(messages: list[dict], cap: int = 4000) -> None:
     print("\033[2m--- end history ---\033[0m")
 
 
+def _provider_title(base_url: str) -> str:
+    """Short provider label for UI headers (host[:port] or full URL)."""
+    return urlsplit(base_url).netloc or base_url
+
+
 def _model_label(m: dict) -> str:
     aa = f"AA {m['aa']:>4.1f}" if m["aa"] is not None else "AA   - "
     pin = f"${m['in']:.2f}" if m["in"] is not None else "  -  "
@@ -1483,14 +1489,7 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
                 sync_system()
                 print("findings: saved")
             return ""
-        if text == "/provider" or text.startswith("/provider "):
-            args = text.split()[1:]
-            if not args and not sys.stdin.isatty():
-                key_set = "set" if os.getenv("QWM_API_KEY", "").strip() else "missing"
-                print(f"provider: {_chat.BASE} · key {key_set} · set with /provider <url> <key>")
-                return ""
-            url = args[0] if args else ""
-            key = args[1] if len(args) > 1 else ""
+        async def _configure_provider(url: str = "", key: str = "") -> bool:
             if ps is not None:
                 if not url:
                     url = (await ps.prompt_async(f"base URL [{_chat.BASE}]: ")).strip()
@@ -1500,14 +1499,24 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
             key = key or os.getenv("QWM_API_KEY", "").strip()
             if not url.startswith(("http://", "https://")):
                 print(f"provider: invalid URL {url!r}; use http(s)://host/v1")
-            elif not key:
+                return False
+            if not key:
                 print("provider: no API key; use /provider <url> <key>")
-            else:
-                os.environ["QWM_BASE_URL"], os.environ["QWM_API_KEY"] = url, key
-                _chat.BASE = url  # stream() reads the module global
-                models_cache.clear()
-                stats["ctx"] = _cached_ctx(model) or _ctx_env()  # the new endpoint's models are unknown yet
-                print(f"provider: {url} · saved to {_save_env({'QWM_BASE_URL': url, 'QWM_API_KEY': key})}")
+                return False
+            os.environ["QWM_BASE_URL"], os.environ["QWM_API_KEY"] = url, key
+            _chat.BASE = url  # stream() reads the module global
+            models_cache.clear()
+            stats["ctx"] = _cached_ctx(model) or _ctx_env()  # the new endpoint's models are unknown yet
+            print(f"provider: {url} · saved to {_save_env({'QWM_BASE_URL': url, 'QWM_API_KEY': key})}")
+            return True
+
+        if text == "/provider" or text.startswith("/provider "):
+            args = text.split()[1:]
+            if not args and not sys.stdin.isatty():
+                key_set = "set" if os.getenv("QWM_API_KEY", "").strip() else "missing"
+                print(f"provider: {_chat.BASE} · key {key_set} · set with /provider <url> <key>")
+                return ""
+            await _configure_provider(args[0] if args else "", args[1] if len(args) > 1 else "")
             return ""
         if text == "/orch":
             await pick_orch()
@@ -1522,26 +1531,34 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
             print("model: orchestrator mode is on; /orch picks the main and the sub-agent model")
             return ""
         if text == "/model":
-            if not models_cache:
-                models_cache = await list_models(session)
-            if not models_cache:
-                print("model: no models available; check QWM_BASE_URL or network")
-                return ""
-            if not sys.stdin.isatty():
-                for i, m in enumerate(models_cache, 1):
-                    print(f"[{i:>3}] {m['id']}")
-                return ""
-            start = next((i for i, m in enumerate(models_cache) if m["id"] == model), 0)
-            labels = [f"{'*' if m['id'] == model else ' '} {_model_label(m)}" for m in models_cache]
-            picked = _pick(labels, "model", start)
-            if picked is None:
+            while True:
+                if not models_cache:
+                    models_cache = await list_models(session)
+                if not sys.stdin.isatty():
+                    if not models_cache:
+                        print("model: no models available; check QWM_BASE_URL or network")
+                        return ""
+                    print(f"provider: {_chat.BASE}")
+                    for i, m in enumerate(models_cache, 1):
+                        print(f"[{i:>3}] {m['id']}")
+                    return ""
+                start = next((i for i, m in enumerate(models_cache) if m["id"] == model), 0)
+                labels = [f"{'*' if m['id'] == model else ' '} {_model_label(m)}" for m in models_cache]
+                add_idx = len(labels)
+                labels.append("+ Add / change provider & API key...")
+                picked = _pick(labels, f"model · {_provider_title(_chat.BASE)}", start)
+                if picked is None:
+                    print(f"model: {model} · effort {stats['effort'] or 'default'}")
+                    return ""
+                if picked == add_idx:
+                    if not await _configure_provider():
+                        return ""
+                    continue
+                m = models_cache[picked]
+                model = m["id"]
+                stats["ctx"] = m.get("ctx", 0)
                 print(f"model: {model} · effort {stats['effort'] or 'default'}")
                 return ""
-            m = models_cache[picked]
-            model = m["id"]
-            stats["ctx"] = m.get("ctx", 0)
-            print(f"model: {model} · effort {stats['effort'] or 'default'}")
-            return ""
         if text.startswith("/model "):
             arg = text[7:].strip()
             if arg.isdigit():
