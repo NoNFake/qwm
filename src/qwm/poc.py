@@ -47,7 +47,7 @@ Rules:
 # shortcut: missing packages become mocks and a mocked decorator keeps the function, which covers
 # the common "handler behind a framework decorator" case -> install real dependencies with --python
 RUNNER = '''\
-import atexit, builtins, importlib.abc, importlib.util, marshal, os, pathlib, pickle, runpy, subprocess, sys, tarfile, urllib.request, xml.etree.ElementTree as _ET, zipfile
+import atexit, builtins, functools, importlib.abc, importlib.util, marshal, os, pathlib, pickle, runpy, subprocess, sys, tarfile, urllib.request, xml.etree.ElementTree as _ET, zipfile
 from unittest.mock import MagicMock
 
 repo, script = sys.argv[1], sys.argv[2]
@@ -58,6 +58,28 @@ _HIT = ""
 _IN_HOOK = False
 
 
+def _val_has_canary(v):
+    if isinstance(v, bytes):
+        return canary in v.decode(errors="replace")
+    if isinstance(v, str):
+        return canary in v
+    return canary in repr(v)
+
+
+def _check_val(name, val):
+    global _HIT, _IN_HOOK
+    if _HIT or _IN_HOOK or not canary:
+        return
+    _IN_HOOK = True
+    try:
+        if _val_has_canary(val):
+            _HIT = name
+    except Exception:
+        pass
+    finally:
+        _IN_HOOK = False
+
+
 def _hit(name, args, kwargs):
     global _HIT, _IN_HOOK
     if _HIT or _IN_HOOK or not canary:
@@ -65,11 +87,7 @@ def _hit(name, args, kwargs):
     _IN_HOOK = True
     try:
         for v in (*args, *kwargs.values()):
-            if isinstance(v, bytes):
-                if canary in v.decode(errors="replace"):
-                    _HIT = name
-                    return
-            elif canary in repr(v):
+            if _val_has_canary(v):
                 _HIT = name
                 return
     except Exception:
@@ -78,23 +96,64 @@ def _hit(name, args, kwargs):
         _IN_HOOK = False
 
 
-def _wrap(obj, attr, label, pred=None):
+class _FileProxy:
+    def __init__(self, inner, label):
+        self._inner = inner
+        self._label = label
+
+    def __getattr__(self, name):
+        attr = getattr(self._inner, name)
+        if name in ("read", "readline", "readlines"):
+            def _r(*a, **k):
+                res = attr(*a, **k)
+                _check_val(self._label, res)
+                return res
+            return _r
+        if name in ("write", "writelines"):
+            def _w(*a, **k):
+                _hit(self._label, a, k)
+                return attr(*a, **k)
+            return _w
+        return attr
+
+    def __iter__(self):
+        for line in self._inner:
+            _check_val(self._label, line)
+            yield line
+
+    def __enter__(self):
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, *a):
+        return self._inner.__exit__(*a)
+
+
+def _wrap(obj, attr, label, pred=None, check_ret=False, wrap_file=False):
     orig = getattr(obj, attr, None)
     if orig is None:
         return
 
+    @functools.wraps(orig)
     def wrapped(*a, **k):
         if pred is None or pred(a, k):
             _hit(label, a, k)
-        return orig(*a, **k)
+        res = orig(*a, **k)
+        if check_ret:
+            _check_val(label, res)
+        if wrap_file and res is not None:
+            return _FileProxy(res, label)
+        return res
 
+    if isinstance(obj, type(sys)) and hasattr(obj, "__name__"):
+        wrapped.__module__ = obj.__name__
     setattr(obj, attr, wrapped)
 
 
 if canary:
     _wrap(builtins, "eval", "eval", lambda a, _: bool(a) and isinstance(a[0], (str, bytes)))
     _wrap(builtins, "exec", "exec", lambda a, _: bool(a) and isinstance(a[0], (str, bytes)))
-    _wrap(builtins, "open", "open")
+    _wrap(builtins, "open", "open", wrap_file=True)
     _wrap(os, "system", "os.system")
     _wrap(os, "popen", "os.popen")
     _wrap(subprocess, "Popen", "subprocess")
@@ -103,9 +162,15 @@ if canary:
     _wrap(tarfile.TarFile, "extractall", "tarfile.extractall")
     _wrap(zipfile.ZipFile, "extractall", "zipfile.extractall")
     _wrap(_ET, "fromstring", "xml.etree.ElementTree.fromstring")
-    _wrap(urllib.request, "urlopen", "urllib.request.urlopen")
+    _wrap(urllib.request, "urlopen", "urllib.request.urlopen", wrap_file=True)
     for _m in ("read_text", "write_text", "read_bytes", "write_bytes", "open"):
-        _wrap(pathlib.Path, _m, f"Path.{_m}")
+        _wrap(
+            pathlib.Path,
+            _m,
+            f"Path.{_m}",
+            check_ret=_m in ("read_text", "read_bytes"),
+            wrap_file=_m == "open",
+        )
     try:
         import yaml as _yaml
         _wrap(_yaml, "load", "yaml.load")
@@ -159,8 +224,12 @@ runpy.run_path(script, run_name="__main__")
 
 def _script(text: str) -> str:
     """The script in the reply: inside a code fence when there is one, the whole text otherwise."""
-    m = re.search(r"```(?:python|javascript|js)?\n(.*?)```", text, re.S)
-    return (m.group(1) if m else text).strip()
+    cleaned = re.sub(r"<[|｜]DSML[|｜]\s*(?:tool_)?calls\b.*?(?:</[|｜]DSML[|｜]\s*(?:tool_)?calls\s*>|$)", "", text, flags=re.S)
+    cleaned = re.sub(r"</?[|｜]DSML[|｜][^>]*>", "", cleaned)
+    m = re.search(r"```(?:python|javascript|js)?\n(.*?)```", cleaned, re.S)
+    out = (m.group(1) if m else cleaned).strip()
+    out = re.sub(r"<[|｜]DSML[|｜]\s*(?:tool_)?calls\b.*?(?:</[|｜]DSML[|｜]\s*(?:tool_)?calls\s*>|$)", "", out, flags=re.S)
+    return re.sub(r"</?[|｜]DSML[|｜][^>]*>", "", out).strip()
 
 
 def _sandbox(
@@ -794,6 +863,28 @@ def selftest() -> None:
         assert d_map[cand["id"]]["failure_kind"] == "empty_reply" and d_map[cand["id"]]["incomplete"] == "max_output_tokens", d_map
         ok_empty = asyncio.run(verify(object(), cand, repo, "fake-model", "", stream_fn=empty_stream, max_tries=2))
         assert ok_empty and ok_empty["attempts"] == 2 and empty_prev and empty_prev[0]["failure_kind"] == "empty_reply", (ok_empty, empty_prev)
+
+        # _script strips leaked DSML tags (including <｜DSML｜ calls>)
+        assert _script('<｜DSML｜ calls><｜DSML｜ invoke name="x"></｜DSML｜ invoke></｜DSML｜ calls>') == ""
+        assert _script("```python\nprint(1)\n```\n<｜DSML｜ calls>\n</｜DSML｜ parameter>") == "print(1)"
+
+        # RUNNER preserves pickling of wrapped functions and detects canary in open().read() / Path.read_text()
+        secret = repo / "secret.txt"
+        secret.write_text("token=QWM_CANARY_READ_123", encoding="utf-8")
+        p_out, p_err, p_rc = asyncio.run(_run_detailed(
+            f"import pickle\npickle.dumps(open)\ndata = open({str(secret)!r}).read()\nprint('CANARY=' + data)",
+            repo,
+            None,
+            canary="QWM_CANARY_READ_123",
+        ))
+        assert p_rc == 0 and "QWM_SINK_HIT=open" in p_out, (p_rc, p_out, p_err)
+        p_out2, p_err2, p_rc2 = asyncio.run(_run_detailed(
+            f"import pathlib\nprint('CANARY=' + pathlib.Path({str(secret)!r}).read_text())",
+            repo,
+            None,
+            canary="QWM_CANARY_READ_123",
+        ))
+        assert p_rc2 == 0 and "QWM_SINK_HIT=Path." in p_out2, (p_rc2, p_out2, p_err2)
     print("selftest ok")
 
 

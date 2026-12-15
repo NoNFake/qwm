@@ -618,6 +618,11 @@ def selftest() -> None:
           '</｜DSML｜ invoke></｜DSML｜tool_calls>')
     text, calls = _dsml(fw)
     assert text == "" and json.loads(calls[0]["function"]["arguments"]) == {"cmd": "id"}, (text, calls)
+    fw_calls = ('<｜DSML｜ calls><｜DSML｜ invoke name="bash">'
+                '<｜DSML｜ parameter name="cmd">pwd</｜DSML｜ parameter>'
+                '</｜DSML｜ invoke></｜DSML｜ calls></｜DSML｜ parameter>')
+    text, calls = _dsml(fw_calls)
+    assert text == "" and json.loads(calls[0]["function"]["arguments"]) == {"cmd": "pwd"}, (text, calls)
 
     # write_file shows a diff before the confirmation and counts the changed lines
     async def yes(_):

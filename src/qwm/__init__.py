@@ -232,10 +232,11 @@ def _summary(name: str, result: str) -> str:
     return first[:300]
 
 
-_DSML_OPEN = r"<[|｜]DSML[|｜]\s*tool_calls\s*>"
+_DSML_OPEN = r"<[|｜]DSML[|｜]\s*(?:tool_)?calls\s*>"
 _DSML_TAIL = r"<[|｜]DSML[|｜]\s*invoke\b.*?(?:</[|｜]DSML[|｜]\s*invoke\s*>|$)"
 _DSML_INVOKE = r"<[|｜]DSML[|｜]\s*invoke\s+name=\"([^\"]+)\"[^>]*>(.*?)</[|｜]DSML[|｜]\s*invoke\s*>"
 _DSML_PARAM = r"<[|｜]DSML[|｜]\s*parameter\s+name=\"([^\"]+)\">(.*?)</[|｜]DSML[|｜]\s*parameter\s*>"
+_DSML_STRAY = r"</?[|｜]DSML[|｜][^>]*>"
 
 
 def _dsml(text: str) -> tuple[str, list[dict]]:
@@ -254,8 +255,9 @@ def _dsml(text: str) -> tuple[str, list[dict]]:
         }
         for i, m in enumerate(re.finditer(_DSML_INVOKE, text, re.S))
     ]
-    clean = re.sub(_DSML_OPEN + r".*?(?:</[|｜]DSML[|｜]\s*tool_calls\s*>|$)", "", text, flags=re.S)
+    clean = re.sub(_DSML_OPEN + r".*?(?:</[|｜]DSML[|｜]\s*(?:tool_)?calls\s*>|$)", "", text, flags=re.S)
     clean = re.sub(_DSML_TAIL, "", clean, flags=re.S)
+    clean = re.sub(_DSML_STRAY, "", clean)
     return clean.strip(), calls
 
 
