@@ -1,6 +1,11 @@
 """OSINT tool schemas and dispatcher for qwm agent turns."""
+import contextlib
+import os
 from pathlib import Path
 
+import aiohttp
+
+from .. import chat as _chat
 from ..tools import DELEGATE, SCHEMAS, _audit
 from ..triage import default_critic_model
 from . import DEFAULT_MAX_HOPS
@@ -9,6 +14,29 @@ from .correlate import critique_all, critique_relation
 from .dossier import export_all
 from .evidence import save_evidence
 from .graph import OsintGraph
+
+
+def _ensure_home_env() -> None:
+    """Populate missing QWM_API_KEY / QWM_BASE_URL from $QWM_CONFIG or ~/.config/qwm/.env."""
+    if os.getenv("QWM_API_KEY", "").strip():
+        return
+    if cfg := os.getenv("QWM_CONFIG", "").strip():
+        p = Path(cfg).expanduser()
+    else:
+        p = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "qwm" / ".env"
+    if not p.is_file() or p.is_symlink():
+        return
+    with contextlib.suppress(OSError):
+        for raw in p.read_text(encoding="utf-8").splitlines():
+            line = raw.removeprefix("export ").strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            if k:
+                os.environ.setdefault(k, v.strip().strip("'\""))
+    if base := os.getenv("QWM_BASE_URL", "").strip():
+        _chat.BASE = base
 
 OSINT_LABELS = {
     "osint_collect": "OSINT",
@@ -128,6 +156,7 @@ async def run_osint_tool(
     model: str = "",
     effort: str = "",
     critic_model: str | None = None,
+    stats: dict | None = None,
     root: Path | None = None,
     fetch_fn=None,
     stream_fn=None,
@@ -222,27 +251,37 @@ async def run_osint_tool(
                 return res
 
             if name == "osint_critic":
-                if session is None and stream_fn is None:
-                    return "error: LLM session required for osint_critic"
-                cm = critic_model or default_critic_model(model)
-                kw = {"stream_fn": stream_fn} if stream_fn is not None else {}
+                _ensure_home_env()
+                cm = critic_model or default_critic_model(model or os.getenv("QWM_MODEL", ""))
+                if stream_fn is None and not os.getenv("QWM_API_KEY", "").strip():
+                    return "error: QWM_API_KEY is not set; set it in ~/.config/qwm/.env or via /provider"
+                kw: dict = {"stats": stats}
+                if stream_fn is not None:
+                    kw["stream_fn"] = stream_fn
                 rid = args.get("relation_id")
-                if rid is not None and int(rid) > 0:
-                    one = await critique_relation(session, graph, int(rid), cm, effort, **kw)
-                    res = (
-                        f"relation #{one['relation_id']}: {one['decision']} -> {one['new_status']} ({one['reason']})"
-                        if one
-                        else f"relation #{rid}: not found or invalid critic reply"
-                    )
-                else:
-                    many = await critique_all(session, graph, cm, effort, **kw)
-                    res = (
+
+                async def _run_critic(active_session) -> str:
+                    if rid is not None and int(rid) > 0:
+                        one = await critique_relation(active_session, graph, int(rid), cm, effort, **kw)
+                        return (
+                            f"relation #{one['relation_id']}: {one['decision']} -> {one['new_status']} ({one['reason']})"
+                            if one
+                            else f"relation #{rid}: not found or invalid critic reply"
+                        )
+                    many = await critique_all(active_session, graph, cm, effort, **kw)
+                    return (
                         "\n".join(
                             f"relation #{r['relation_id']}: {r['decision']} -> {r['new_status']} ({r['reason']})"
                             for r in many
                         )
                         or "no >=2-source unreviewed relations to critique"
                     )
+
+                if session is None and stream_fn is None:
+                    async with aiohttp.ClientSession(trust_env=True) as own_session:
+                        res = await _run_critic(own_session)
+                else:
+                    res = await _run_critic(session)
                 _audit(name, {"relation_id": rid}, res)
                 return res
 

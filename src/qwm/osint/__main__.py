@@ -13,11 +13,11 @@ from pathlib import Path
 from ..chat import Reply
 from ..tools import passive_block, run as run_core_tool
 from . import DEFAULT_MAX_HOPS, OsintGraph, case_dir, case_slug, detect_noise, save_evidence, verify_evidence
-from .collect import check_opsec, collect, generate_handle_variants
+from .collect import _parse_platform_hit, check_opsec, collect, generate_handle_variants
 from .correlate import critique_relation
 from .dossier import export_all
 from .guide import format_osint_guide
-from .tools import osint_tool_schemas, run_osint_tool
+from .tools import _ensure_home_env, osint_tool_schemas, run_osint_tool
 
 
 def selftest() -> None:
@@ -246,6 +246,21 @@ def selftest() -> None:
                 200,
                 {},
             ),
+            "https://medium.com/@shadd_di": (
+                b"<html><head><title>Just a moment...</title></head><body>Checking your browser...</body></html>",
+                200,
+                {},
+            ),
+            "https://pypi.org/user/shadd_di/": (
+                b"<html><head><title>Client Challenge</title></head><body>Client Challenge</body></html>",
+                200,
+                {},
+            ),
+            "https://habr.com/en/users/shadd_di/": (
+                b"<html><head><title>Habr</title></head><body>User not found</body></html>",
+                200,
+                {},
+            ),
             "https://html.duckduckgo.com/html/?q=Shadd_Di": (
                 b'<html><body><div class="result">'
                 b'<a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Ft.me%2Fs%2Fshadd_di">Shadd Notes on Telegram</a>'
@@ -355,6 +370,14 @@ def selftest() -> None:
             r_hv, r_en, r_ws, r_fp_tg, r_fp_blk, r_fp_act, r_fp_ssrf, *rest = out
             assert r_hv["ok"] and "shadd_d" in r_hv["detail"]
             assert r_en["ok"] and "[telegram]" in r_en["detail"] and "[reddit]" in r_en["detail"], r_en
+            for dead_plat in ("medium", "pypi", "habr"):
+                assert f"[{dead_plat}]" not in r_en["detail"], r_en["detail"]
+                assert g2.get_entity("profile", f"{dead_plat}:shadd_di") is None
+            assert _parse_platform_hit(
+                "medium", "https://medium.com/@nobody", "html", 200,
+                b"<html><title>404</title><body>Out of nothing, something. Page not found</body></html>",
+                "nobody",
+            ) is None
             assert r_ws["ok"] and "https://t.me/s/shadd_di" in r_ws["detail"], r_ws
             assert r_fp_tg["ok"] and "Hello from Berlin" in r_fp_tg["detail"] and "evil()" not in r_fp_tg["detail"], r_fp_tg
             assert not r_fp_blk["ok"] and "OPSEC mode (passive)" in r_fp_blk["summary"], r_fp_blk
@@ -434,7 +457,35 @@ def selftest() -> None:
             tool_out = asyncio.run(run_osint_tool("osint_graph", {"action": "summary"}, root=root2, case=case_name))
             assert "entities=" in tool_out and "VERIFIED" in tool_out, tool_out
 
-        # 8. Interactive `/osint @Shadd_Di` autonomous REPL investigation loop
+            # Verify osint_critic works via run_osint_tool even when session=None
+            critic_out = asyncio.run(
+                run_osint_tool(
+                    "osint_critic",
+                    {"relation_id": sub_rel["id"]},
+                    root=root2,
+                    case=case_name,
+                    session=None,
+                    stream_fn=fake_critic,
+                )
+            )
+            assert "LLM session required" not in critic_out and "VERIFIED" in critic_out, critic_out
+
+        # Verify _ensure_home_env loads missing QWM_API_KEY from QWM_CONFIG
+        env_cfg = root / "osint_test.env"
+        env_cfg.write_text("QWM_API_KEY=from-home-env\n", encoding="utf-8")
+        keep_key = os.environ.pop("QWM_API_KEY", None)
+        keep_cfg = os.environ.get("QWM_CONFIG")
+        os.environ["QWM_CONFIG"] = str(env_cfg)
+        try:
+            _ensure_home_env()
+            assert os.environ.get("QWM_API_KEY") == "from-home-env"
+        finally:
+            os.environ.pop("QWM_API_KEY", None)
+            if keep_key is not None:
+                os.environ["QWM_API_KEY"] = keep_key
+            os.environ.pop("QWM_CONFIG", None) if keep_cfg is None else os.environ.__setitem__("QWM_CONFIG", keep_cfg)
+
+        # 8. Interactive `/osint @Shadd_Di` autonomous REPL investigation loop (including osint_critic)
         import qwm as _qwm
         repl_dir = root / "repl_case"
         repl_dir.mkdir()
@@ -454,6 +505,11 @@ def selftest() -> None:
                 }], None, 0.0, 0.0)
             if len(step_calls) == 2:
                 return Reply("", [{
+                    "id": "call_critic", "type": "function",
+                    "function": {"name": "osint_critic", "arguments": "{}"},
+                }], None, 0.0, 0.0)
+            if len(step_calls) == 3:
+                return Reply("", [{
                     "id": "call2", "type": "function",
                     "function": {"name": "osint_dossier", "arguments": json.dumps({"out_dir": "reports"})},
                 }], None, 0.0, 0.0)
@@ -466,16 +522,31 @@ def selftest() -> None:
         _qwm.stream = fake_loop_stream
         old_stdin = real_sys.stdin
         real_sys.stdin = fake_stdin
+        keep_loop_key = os.environ.get("QWM_API_KEY")
+        os.environ["QWM_API_KEY"] = "test-key-for-critic"
+        loop_buf = io.StringIO()
         try:
-            with contextlib.chdir(repl_dir):
+            with contextlib.chdir(repl_dir), contextlib.redirect_stdout(loop_buf):
                 asyncio.run(_qwm.loop("deepseek-v4.1-flash", auto=True, effort=""))
         finally:
             _qwm.stream = real_stream
             real_sys.stdin = old_stdin
+            if keep_loop_key is None:
+                os.environ.pop("QWM_API_KEY", None)
+            else:
+                os.environ["QWM_API_KEY"] = keep_loop_key
 
-        assert len(step_calls) == 3, step_calls
+        assert "LLM session required" not in loop_buf.getvalue(), loop_buf.getvalue()
+        assert len(step_calls) == 4, step_calls
         assert (repl_dir / ".qwm" / "osint" / "shadd_di" / "graph.db").is_file()
         assert (repl_dir / "reports" / "osint_dossier_shadd_di.md").is_file()
+
+        # Verify tools.run forwards osint_* cleanly
+        with contextlib.chdir(repl_dir):
+            async def _allow_all(_q: str) -> bool:
+                return True
+            fwd_out = asyncio.run(run_core_tool("osint_graph", {"action": "summary"}, _allow_all, case="shadd_di"))
+            assert "entities=" in fwd_out, fwd_out
 
         # 9. Tool schema, _clean preservation across isolated cases, and OSINT guide
         passive_names = {t["function"]["name"] for t in osint_tool_schemas("passive")}
