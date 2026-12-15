@@ -645,6 +645,7 @@ async def _summarize(session, messages: list[dict], sid: str, model: str, stats:
 
 
 SESSIONS_DIR = Path.cwd() / ".qwm" / "sessions"
+_SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 COMMANDS = {
     "/model": "pick a model or switch to <n|name>",
     "/provider": "set a custom base URL and API key",
@@ -1048,12 +1049,16 @@ def _qwm_ignored() -> bool:
 
 
 def _save_session(sid: str, model: str, messages: list, has_sys: bool, root: Path = SESSIONS_DIR) -> None:
+    if not isinstance(sid, str) or not _SID_RE.fullmatch(sid):
+        raise ValueError(f"invalid session id: {sid!r}")
     root.mkdir(parents=True, exist_ok=True)
+    target = root / f"{sid}.json"
+    if target.resolve().parent != root.resolve():
+        raise ValueError(f"session path escapes sessions directory: {target}")
     body = messages[1:] if has_sys else messages
-    (root / f"{sid}.json").write_text(
-        json.dumps({"sid": sid, "model": model, "ts": int(time.time()), "messages": body}, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    payload = json.dumps({"sid": sid, "model": model, "ts": int(time.time()), "messages": body}, ensure_ascii=False)
+    with _open_private(target) as f:
+        f.write(payload)
 
 
 def _list_sessions(root: Path = SESSIONS_DIR) -> list[dict]:
@@ -1061,11 +1066,13 @@ def _list_sessions(root: Path = SESSIONS_DIR) -> list[dict]:
         return []
     items = []
     for p in root.glob("*.json"):
+        if p.is_symlink():
+            continue
         try:
             rec = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if isinstance(rec, dict) and isinstance(rec.get("sid"), str):
+        if isinstance(rec, dict) and isinstance(rec.get("sid"), str) and _SID_RE.fullmatch(rec["sid"]):
             msgs = rec.get("messages")
             rec["messages"] = [m for m in msgs if isinstance(m, dict)] if isinstance(msgs, list) else []
             ts = rec.get("ts", 0)
@@ -1189,7 +1196,10 @@ async def loop(model: str, auto: bool = False, effort: str = EFFORT, scope: str 
 
     def load_session(s: dict) -> None:
         nonlocal sid, model, messages
-        sid = s["sid"]
+        raw_sid = s.get("sid")
+        if not isinstance(raw_sid, str) or not _SID_RE.fullmatch(raw_sid):
+            raise ValueError(f"invalid session id: {raw_sid!r}")
+        sid = raw_sid
         model = s.get("model", model) if isinstance(s.get("model"), str) else model
         saved = [m for m in s.get("messages", []) if isinstance(m, dict)]
         messages = list(base) + saved

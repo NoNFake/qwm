@@ -13,7 +13,7 @@ def selftest() -> None:
         _drop_oldest, _dsml, _esc_hits, _full_context, _home_config,
         _list_sessions, _load_mode, _load_prefs, _load_system, _mascot, _merge_usage, _parse_env,
         _pct, _pick_move, _qwm_ignored, _repo_slug, _reset_usage, _save_env,
-        _save_prefs, _summary, _tok, _toolbar_text, _typed, _update_diff,
+        _save_prefs, _save_session, _summary, _tok, _toolbar_text, _typed, _update_diff,
         _usage_panel, _ver, confirm, loop,
     )
     from qwm import chat as _chat
@@ -467,14 +467,27 @@ def selftest() -> None:
     assert "QWM_MODEL" in _SAFE_CWD_KEYS and "AA_API_KEY" in _SAFE_CWD_KEYS
     for k in ("QWM_BASE_URL", "QWM_REPO", "HTTP_PROXY", "HTTPS_PROXY", "SSL_CERT_FILE"):
         assert k not in _SAFE_CWD_KEYS, k
-    # corrupt session files are skipped, not fatal
+    # corrupt session files are skipped, not fatal; invalid/traversal sids are ignored and rejected
     with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
+        root = Path(d) / "sessions"
+        root.mkdir()
         (root / "a.json").write_text("[1, 2]", encoding="utf-8")
         (root / "b.json").write_text('{"sid": "s", "ts": "x", "messages": "no"}', encoding="utf-8")
         (root / "c.json").write_text('{"sid": "ok", "ts": 1, "messages": [{"role": "user", "content": null}, "x"]}', encoding="utf-8")
+        (root / "trav.json").write_text('{"sid": "../../outside", "ts": 2, "messages": []}', encoding="utf-8")
+        (root / "abs.json").write_text('{"sid": "/tmp/pwned", "ts": 3, "messages": []}', encoding="utf-8")
         got = _list_sessions(root)
-    assert {s["sid"] for s in got} == {"ok", "s"}, got
+        assert {s["sid"] for s in got} == {"ok", "s"}, got
+        for bad_sid in ("../../outside", "/tmp/pwned", "..", "a/b", ""):
+            try:
+                _save_session(bad_sid, "m", [], False, root=root)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"_save_session accepted invalid sid: {bad_sid!r}")
+        assert not (Path(d) / "outside.json").exists()
+        _save_session("valid_1-a", "m", [], False, root=root)
+        assert ((root / "valid_1-a.json").stat().st_mode & 0o777) == 0o600
     by_sid = {s["sid"]: s for s in got}
     assert by_sid["ok"]["messages"] == [{"role": "user", "content": None}], got
     assert by_sid["s"]["messages"] == [], got
