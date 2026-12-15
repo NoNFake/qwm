@@ -30,6 +30,7 @@ Rules:
 - Missing third-party packages import as MagicMock. A mocked decorator called with one function returns that function; everything else is a plain mock.
 - The canary must come out of the sink: command output, evaluated value, file content, or the argument the sink received. Printing it without going through the sink is not a proof.
 - On success print exactly one final line: CANARY=<canary>. On failure exit with a non-zero status.
+- If previous_attempt is present in the JSON input, inspect failure_kind, repair_hint, and stderr to fix missing stubs/mocks, imports, or schema fields (422) before retrying.
 - Reply with the script only. No markdown, no explanation."""
 
 JS_SYSTEM = """You write one proof-of-concept script for a JavaScript vulnerability that triage kept as a candidate.
@@ -40,12 +41,13 @@ Rules:
 - Require the target by absolute path, e.g. require("<repo>/src/file.js"). Build the malicious input yourself and pass it through the vulnerable code; stub framework objects if needed.
 - The canary must come out of the sink. Printing it without going through the sink is not a proof.
 - On success print exactly one final line: CANARY=<canary>. On failure exit with a non-zero status.
+- If previous_attempt is present in the JSON input, inspect failure_kind, repair_hint, and stderr to fix missing stubs/mocks, imports, or schema fields (422) before retrying.
 - Reply with the script only. No markdown, no explanation."""
 
 # shortcut: missing packages become mocks and a mocked decorator keeps the function, which covers
 # the common "handler behind a framework decorator" case -> install real dependencies with --python
 RUNNER = '''\
-import atexit, builtins, importlib.abc, importlib.util, os, pathlib, pickle, runpy, subprocess, sys, urllib.request
+import atexit, builtins, importlib.abc, importlib.util, marshal, os, pathlib, pickle, runpy, subprocess, sys, tarfile, urllib.request, xml.etree.ElementTree as _ET, zipfile
 from unittest.mock import MagicMock
 
 repo, script = sys.argv[1], sys.argv[2]
@@ -97,6 +99,10 @@ if canary:
     _wrap(os, "popen", "os.popen")
     _wrap(subprocess, "Popen", "subprocess")
     _wrap(pickle, "loads", "pickle.loads")
+    _wrap(marshal, "loads", "marshal.loads")
+    _wrap(tarfile.TarFile, "extractall", "tarfile.extractall")
+    _wrap(zipfile.ZipFile, "extractall", "zipfile.extractall")
+    _wrap(_ET, "fromstring", "xml.etree.ElementTree.fromstring")
     _wrap(urllib.request, "urlopen", "urllib.request.urlopen")
     for _m in ("read_text", "write_text", "read_bytes", "write_bytes", "open"):
         _wrap(pathlib.Path, _m, f"Path.{_m}")
@@ -255,7 +261,7 @@ def _sandbox(
     return None
 
 
-async def _run(
+async def _run_detailed(
     script: str,
     repo: Path,
     python: str | None,
@@ -263,8 +269,8 @@ async def _run(
     canary: str = "",
     *,
     unattended: bool = False,
-) -> tuple[str, int]:
-    """Run the script in an empty temp dir; return (output, exit code)."""
+) -> tuple[str, str, int]:
+    """Run the script in an empty temp dir; return (stdout, stderr, exit code)."""
     env = {k: os.environ[k] for k in _POC_ENV if k in os.environ}
     env["PYTHONPATH"] = env["NODE_PATH"] = str(repo)
     env["PYTHONDONTWRITEBYTECODE"] = "1"  # the repository must stay untouched
@@ -290,28 +296,61 @@ async def _run(
             *cmd,
             cwd=d,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
+            stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
             env=env,
         )
 
-        async def read() -> bytes:
+        async def _drain(pipe) -> bytes:
             chunks, total = [], 0
-            while total < MAX_OUT and (chunk := await proc.stdout.read(4096)):
+            while pipe is not None and total < MAX_OUT and (chunk := await pipe.read(4096)):
                 chunks.append(chunk)
                 total += len(chunk)
             return b"".join(chunks)
 
         try:
-            out = await asyncio.wait_for(read(), timeout=TIMEOUT)
+            out_b, err_b = await asyncio.wait_for(asyncio.gather(_drain(proc.stdout), _drain(proc.stderr)), timeout=TIMEOUT)
             await asyncio.wait_for(proc.wait(), timeout=5)
             code = proc.returncode
         except asyncio.TimeoutError:
             _kill_group(proc)
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(proc.wait(), timeout=2)
-            out, code = f"timeout after {TIMEOUT:g}s".encode(), 1
-    return out.decode(errors="replace"), code
+            out_b, err_b, code = b"", f"timeout after {TIMEOUT:g}s".encode(), 1
+    return out_b.decode(errors="replace"), err_b.decode(errors="replace"), code
+
+
+async def _run(
+    script: str,
+    repo: Path,
+    python: str | None,
+    lang: str = "python",
+    canary: str = "",
+    *,
+    unattended: bool = False,
+) -> tuple[str, int]:
+    """Run the script in an empty temp dir; return (combined output, exit code)."""
+    out, err, code = await _run_detailed(script, repo, python, lang, canary=canary, unattended=unattended)
+    combined = out if not err else (err if not out else f"{out.rstrip()}\n{err}")
+    return combined, code
+
+
+def _diagnose_failure(stdout: str, stderr: str, exit_code: int, sink_hit: str, canary: str) -> tuple[str, str]:
+    """Classify a failed PoC run and return (failure_kind, repair_hint) for harness repair."""
+    combined = f"{stderr}\n{stdout}"
+    if "timeout after" in stderr:
+        return "timeout", "Execution timed out; ensure no network requests or blocking loops run."
+    if "ImportError" in combined or "ModuleNotFoundError" in combined:
+        return "import_error", "Stub the missing dependency in sys.modules before importing the target, or load the target module cleanly."
+    if "422" in combined or "ValidationError" in combined or "Unprocessable Entity" in combined:
+        return "http_validation", "Request/schema validation failed (422); match required query/body/header field names and types."
+    if any(tok in combined for tok in ("OperationalError", "IntegrityError", "AttributeError", "TypeError", "KeyError")):
+        return "db_or_mock_error", "Pre-sink harness/DB setup failed; initialize an in-memory DB/table or stub the missing attribute/key."
+    if any(tok in combined for tok in ("SyntaxError", "IndentationError", "NameError")):
+        return "syntax_error", "Fix the Python/JS syntax or undefined identifier in the PoC script."
+    if exit_code == 0 and f"CANARY={canary}" in stdout and not sink_hit:
+        return "no_sink_hit", "CANARY printed without passing through the target sink; route the canary into the vulnerable sink."
+    return "runtime_error", "Inspect stderr/stdout and adjust the harness or payload so the canary reaches the target sink."
 
 
 async def _approve(cand_id: str, script: str) -> bool:
@@ -322,11 +361,24 @@ async def _approve(cand_id: str, script: str) -> bool:
 
 _HOOKED_PREFIXES = (
     "eval", "exec", "os.system", "subprocess.", "open", "pickle.loads",
-    "yaml.load", "Path.read_", "Path.write_", "requests.", "httpx.", "urllib.",
+    "marshal.", "tarfile.", "zipfile.", "extractall", "xml.",
+    "yaml.load", "Path.read_", "Path.write_", "pathlib.Path.read_", "pathlib.Path.write_", "requests.", "httpx.", "urllib.",
 )
 
 
-async def verify(session, cand: dict, repo: Path, model: str, effort: str, python: str | None = None, stream_fn=stream, stats=None, approve=None) -> dict | None:
+async def verify(
+    session,
+    cand: dict,
+    repo: Path,
+    model: str,
+    effort: str,
+    python: str | None = None,
+    stream_fn=stream,
+    stats=None,
+    approve=None,
+    *,
+    max_tries: int = MAX_TRIES,
+) -> dict | None:
     """Proof for one candidate, or None when no try prints the canary."""
     lang = cand.get("lang", "python")
     if lang == "javascript" and not shutil.which("node"):
@@ -347,7 +399,8 @@ async def verify(session, cand: dict, repo: Path, model: str, effort: str, pytho
     }
     need_sink = lang == "python" and python is None and cand["rule"].startswith(_HOOKED_PREFIXES)
     last = {}
-    for attempt in range(1, MAX_TRIES + 1):
+    tries = max(1, max_tries)
+    for attempt in range(1, tries + 1):
         user = json.dumps({**payload, "previous_attempt": last} if last else payload, ensure_ascii=False)
         reply = await stream_fn(
             session,
@@ -361,33 +414,54 @@ async def verify(session, cand: dict, repo: Path, model: str, effort: str, pytho
         if approve is not None and not await approve(cand["id"], script):
             print(f"declined {cand['id']}: not run")
             return None
-        out, code = await _run(script, repo, python, lang, canary=canary, unattended=(approve is None))
+        stdout, stderr, code = await _run_detailed(script, repo, python, lang, canary=canary, unattended=(approve is None))
         sink_hit = ""
         kept_lines = []
-        for ln in out.splitlines():
+        for ln in stdout.splitlines():
             if ln.startswith("QWM_SINK_HIT="):
                 sink_hit = ln.split("=", 1)[1].strip()
             else:
                 kept_lines.append(ln)
-        clean_out = "\n".join(kept_lines) + ("\n" if out.endswith("\n") and kept_lines else "")
-        if code == 0 and f"CANARY={canary}" in clean_out:
-            if not need_sink or sink_hit:
-                return {"poc": script, "canary": canary, "attempts": attempt, "output": clean_out, "sink_hit": sink_hit}
-            last = {
-                "script": script, "exit_code": code,
-                "output": "error: canary printed without passing through the target sink\n" + clean_out[-1_500:],
-            }
-            continue
-        last = {"script": script, "exit_code": code, "output": clean_out[-2_000:]}
+        clean_out = "\n".join(kept_lines) + ("\n" if stdout.endswith("\n") and kept_lines else "")
+        if code == 0 and f"CANARY={canary}" in clean_out and (not need_sink or sink_hit):
+            full_out = clean_out if not stderr else f"{clean_out.rstrip()}\n{stderr}"
+            return {"poc": script, "canary": canary, "attempts": attempt, "output": full_out, "sink_hit": sink_hit}
+        kind, hint = _diagnose_failure(clean_out, stderr, code, sink_hit, canary)
+        last = {
+            "attempt": attempt,
+            "exit_code": code,
+            "failure_kind": kind,
+            "repair_hint": hint,
+            "stderr": stderr[-1_500:],
+            "stdout": clean_out[-1_000:],
+            "script": script,
+        }
     return None
 
 
-async def run(cands: list[dict], repo: Path, model: str, effort: str, out_path: Path | None = None, python: str | None = None, session=None, stream_fn=stream, approve=None) -> list[dict]:
+async def run(
+    cands: list[dict],
+    repo: Path,
+    model: str,
+    effort: str,
+    out_path: Path | None = None,
+    python: str | None = None,
+    session=None,
+    stream_fn=stream,
+    approve=None,
+    *,
+    max_tries: int = MAX_TRIES,
+    stats: dict | None = None,
+) -> list[dict]:
     own = session is None
     if own:
         session_cm = aiohttp.ClientSession(trust_env=True)
         session = await session_cm.__aenter__()
-    failed, stats = 0, {"cost": 0.0}
+    failed = 0
+    if stats is None:
+        stats = {"cost": 0.0}
+    else:
+        stats.setdefault("cost", 0.0)
     results: list[dict | None] = [None] * len(cands)
     progress = Progress("poc", len(cands))
     sem = asyncio.Semaphore(_conc())
@@ -413,7 +487,10 @@ async def run(cands: list[dict], repo: Path, model: str, effort: str, out_path: 
                     progress.line(f"error {cand.get('id', '?') if isinstance(cand, dict) else '?'}: malformed candidate")
                     return
                 try:
-                    proof = await verify(session, cand, repo, model, effort, python, stream_fn, stats, approve_fn)
+                    proof = await verify(
+                        session, cand, repo, model, effort, python, stream_fn, stats, approve_fn,
+                        max_tries=max_tries,
+                    )
                 except Exception as e:  # one failed call must not throw away the whole run
                     failed += 1
                     progress.line(f"error {cand.get('id', '?')}: {e}")
@@ -654,15 +731,36 @@ def selftest() -> None:
             reports = asyncio.run(report_run(proved, er, "fake", "", Path(d2) / "reports", session=object(), stream_fn=pipeline))
             assert len(reports) == 1 and "target.py" in reports[0].read_text(encoding="utf-8"), reports
             assert (Path(d2) / "reports" / "report.sarif").is_file()
+
+        # harness repair loop: ImportError / 422 on stderr triggers retry with structured failure_kind & repair_hint
+        seen_prev: list[dict] = []
+        repair_q = [
+            "import sys\nsys.stderr.write('ImportError: cannot import name db\\n')\nraise SystemExit(1)",
+            'import target\nprint("CANARY=" + target.run(repr(%s)))',
+        ]
+
+        async def repair_stream(session, messages, **kw):
+            req = json.loads(messages[1]["content"])
+            if "previous_attempt" in req:
+                seen_prev.append(req["previous_attempt"])
+            body = repair_q.pop(0)
+            if "%s" in body:
+                body = body % json.dumps(req["canary"])
+            return Reply("```python\n" + body + "\n```", [], None, 0.0, 0.0)
+
+        rep_proof = asyncio.run(verify(object(), cand, repo, "fake-model", "", stream_fn=repair_stream, max_tries=2))
+        assert rep_proof and rep_proof["attempts"] == 2 and rep_proof["sink_hit"] == "eval", rep_proof
+        assert seen_prev and seen_prev[0]["failure_kind"] == "import_error" and "ImportError" in seen_prev[0]["stderr"], seen_prev
+        assert _diagnose_failure("", "HTTP 422 Unprocessable Entity", 1, "", "x")[0] == "http_validation"
     print("selftest ok")
 
 
 async def _amain(args) -> None:
     if not os.getenv("QWM_API_KEY", "").strip():
         raise SystemExit("qwm: QWM_API_KEY is not set; put it in ~/.config/qwm/.env or export it")
-    cands = _cap([c for c in json.loads(Path(args.input).read_text(encoding="utf-8")) if c.get("verdict") == "CANDIDATE"])
+    cands = _cap([c for c in json.loads(Path(args.input).read_text(encoding="utf-8")) if c.get("verdict") in ("CANDIDATE", "VULNERABLE")])
     await run(cands, Path(args.repo).resolve(), args.model, _effort(args.effort), Path(args.output), args.python,
-              approve=None if args.yes else _approve)
+              approve=None if args.yes else _approve, max_tries=args.max_tries)
 
 
 def main() -> None:
@@ -673,6 +771,7 @@ def main() -> None:
     ap.add_argument("--output", default=".qwm/verified.json")
     ap.add_argument("--repo", default=".", help="repository root the candidates were found in")
     ap.add_argument("--python", default=None, help="interpreter with the target's dependencies; default mocks missing imports")
+    ap.add_argument("--max-tries", type=int, default=MAX_TRIES, help="max harness-repair attempts per candidate")
     ap.add_argument("--yes", action="store_true", help="run every script without asking; review the scripts yourself")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()

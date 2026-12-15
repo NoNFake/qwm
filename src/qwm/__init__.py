@@ -1678,6 +1678,7 @@ async def _scan_pipeline(
     repo: Path, model: str, effort: str, yes: bool,
     verify_patch: bool, test_cmd: str | None, python: str | None,
     sarif: list[str], external: bool,
+    *, all_sinks: bool = False, critic: bool = False, critic_model: str | None = None,
 ) -> None:
     from . import poc, report, slice as sl, triage
     repo = repo.resolve()
@@ -1685,12 +1686,15 @@ async def _scan_pipeline(
     extra = [sl.from_sarif(Path(p), repo) for p in sarif]
     if external:
         extra.append(sl.run_external(repo))
-    cands = sl.merge_cands(sl.scan(repo), *extra)
+    cands = sl.merge_cands(sl.scan(repo, reachable_only=not all_sinks), *extra)
     sl.write(cands, qwm_dir / "candidates.json")
     print(f"slice: {len(cands)} candidates -> {qwm_dir / 'candidates.json'}")
     cands = triage._cap(cands)
     async with aiohttp.ClientSession(trust_env=True) as session:
-        kept = await triage.run(cands, model, effort, qwm_dir / "triage.json", session=session, repo=repo)
+        kept = await triage.run(
+            cands, model, effort, qwm_dir / "triage.json", session=session, repo=repo,
+            critic=critic, critic_model=critic_model,
+        )
         proved = await poc.run(
             kept, repo, model, effort, qwm_dir / "verified.json", python=python, session=session,
             approve=None if yes else poc._approve,
@@ -1714,7 +1718,11 @@ def main() -> None:
     ap.add_argument("--python", default=None, help="interpreter with target dependencies for PoC stage")
     ap.add_argument("--sarif", action="append", default=[], help="ingest SARIF file(s) into --scan")
     ap.add_argument("--external", action="store_true", help="run installed semgrep/gitleaks during --scan")
+    ap.add_argument("--all-sinks", action="store_true", help="include unreachable functions during --scan")
+    ap.add_argument("--critic", action="store_true", help="run cross-family adversarial critic during triage")
+    ap.add_argument("--critic-model", default=None, help="model ID for the triage critic (default: auto cross-family)")
     ap.add_argument("--eval", nargs="*", metavar="MODELS")
+    ap.add_argument("--ab", action="store_true", help="run paired (vul, fix) 3-config A/B eval on evals.json")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--clean", action="store_true", help="remove generated .qwm scan and eval files, keep sessions and the audit log")
     ap.add_argument("--version", action="version", version=f"qwm {VER}")
@@ -1741,12 +1749,16 @@ def main() -> None:
         asyncio.run(_scan_pipeline(
             Path(args.scan), args.model, effort, args.yes,
             args.verify_patch, args.test_cmd, args.python, args.sarif, args.external,
+            all_sinks=args.all_sinks, critic=args.critic, critic_model=args.critic_model,
         ))
         return
     if args.eval is not None:
-        from .eval import run_eval
+        from .eval import run_ab_eval, run_eval
         raw = " ".join(args.eval).strip("[]")
         models = [m.strip(" ,[]") for m in raw.replace(",", " ").split() if m.strip(" ,[]")] or [args.model]
+        if args.ab:
+            asyncio.run(run_ab_eval(models[0], critic_model=args.critic_model, effort=effort))
+            return
         scope = (args.scope or os.getenv("QWM_SCOPE", "")).strip()
         asyncio.run(run_eval(_system(scope), models, effort))
         return

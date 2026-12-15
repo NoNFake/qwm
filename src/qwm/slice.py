@@ -10,7 +10,9 @@ from pathlib import Path
 SKIP = {".venv", "venv", ".git", "__pycache__", "tests", "node_modules"}
 MAX_SCAN_FILE = 2_000_000  # bytes; a generated file this big is noise, not a hand-written sink
 MAX_SLICE_CHARS = 8_000
-ROUTES = {"get", "post", "put", "patch", "delete", "route"}
+ROUTES = {"get", "post", "put", "patch", "delete", "route", "api_route", "websocket", "head", "options", "webhook"}
+ENTRY_DECORATORS = {"command", "task", "shared_task", "consumer", "subscribe", "on_message", "handler", "endpoint", "action", "view"}
+HTTP_METHODS = {"do_GET", "do_POST", "do_PUT", "do_DELETE", "do_PATCH", "do_HEAD"}
 FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
 SQL_CALLS = ("execute", "executemany", "executescript")
 
@@ -134,7 +136,7 @@ def _rule(call: ast.Call, assigns: dict | None = None, aliases: dict[str, str] |
         return fn
     # shortcut: Path.read_*/write_* is matched only on a direct Path(...) chain
     # -> p.read_text() where p is a variable needs local type inference
-    if fn.startswith(("Path.read_", "Path.write_")):
+    if fn.startswith(("Path.read_", "Path.write_", "pathlib.Path.read_", "pathlib.Path.write_")):
         return fn
     return None
 
@@ -160,9 +162,10 @@ def _funcs(tree) -> list:
 
 
 def _src(lines: list[str], fn) -> str:
-    """Source of a function with its decorators."""
-    start = min((d.lineno for d in fn.decorator_list), default=fn.lineno) - 1
-    return "\n".join(lines[start:fn.end_lineno])
+    """Line-numbered source of a function with its decorators."""
+    start = min((d.lineno for d in fn.decorator_list), default=fn.lineno)
+    end = fn.end_lineno or fn.lineno
+    return "\n".join(f"L{n}: {lines[n - 1]}" for n in range(start, end + 1))
 
 
 def _sinks(node, fn, out: list, assigns: dict | None = None, aliases: dict[str, str] | None = None) -> None:
@@ -187,9 +190,49 @@ def _django_routes(tree, aliases: dict[str, str]) -> list[ast.Call]:
     return out
 
 
+def _django_entry_names(tree, aliases: dict[str, str]) -> set[str]:
+    """Callable/view names registered via Django path()/re_path()."""
+    out: set[str] = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call) and _resolve(_name(n.func), aliases).split(".")[-1] in ("path", "re_path"):
+            view = n.args[1] if len(n.args) >= 2 else next((kw.value for kw in n.keywords if kw.arg == "view"), None)
+            if view is None:
+                continue
+            vname = _name(view)
+            parts = [p for p in vname.split(".") if p and p != "as_view"]
+            if parts:
+                out.add(parts[-1])
+    return out
+
+
+def _is_main_guard(node: ast.If) -> bool:
+    test = node.test
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq):
+        return False
+    left, right = test.left, test.comparators[0]
+    vals = {
+        left.id if isinstance(left, ast.Name) else (left.value if isinstance(left, ast.Constant) else None),
+        right.id if isinstance(right, ast.Name) else (right.value if isinstance(right, ast.Constant) else None),
+    }
+    return vals == {"__name__", "__main__"}
+
+
+def _is_cli_entry(fn) -> bool:
+    if fn.name in ("main", "cli"):
+        return True
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Call) and _name(n.func).split(".")[-1] == "ArgumentParser":
+            return True
+        if isinstance(n, ast.Attribute) and _name(n) == "sys.argv":
+            return True
+    return False
+
+
 def _js_slice(lines: list[str], line: int) -> str:
-    """A window around the match: enough context for triage, no JS parser available."""
-    return "\n".join(lines[max(0, line - 21):line + 20])
+    """A line-numbered window around the match: enough context for triage, no JS parser available."""
+    lo = max(1, line - 20)
+    hi = min(len(lines), line + 20)
+    return "\n".join(f"L{n}: {lines[n - 1]}" for n in range(lo, hi + 1))
 
 
 def _js(files: list[tuple[str, str]]) -> list[dict]:
@@ -211,7 +254,7 @@ def _js(files: list[tuple[str, str]]) -> list[dict]:
     return out
 
 
-def scan(root: Path) -> list[dict]:
+def scan(root: Path, *, reachable_only: bool = False) -> list[dict]:
     """Candidates in every Python and JS file under root, sorted by file and line."""
     # shortcut: the skipped directories are a fixed set
     # -> read them from the target's .gitignore or a config
@@ -238,13 +281,69 @@ def scan(root: Path) -> list[dict]:
         files[rel] = (src, tree)
         funcs += [(rel, f) for f in _funcs(tree)]
 
-    # one pass over every function: the callees it calls, so each candidate's callers are a dict lookup
+    # Build caller index, forward call graph, and external entry points for reachability filtering.
     callers_by: dict[str, set[str]] = {}
+    local_fids: dict[str, dict[str, str]] = {}
+    funcs_by_name: dict[str, list[str]] = {}
+    func_obj: dict[str, tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = {}
     for rel, g in funcs:
+        fid = f"{rel}:{g.name}"
+        local_fids.setdefault(rel, {})[g.name] = fid
+        funcs_by_name.setdefault(g.name, []).append(fid)
+        func_obj[fid] = (rel, g)
+
+    callees_of: dict[str, set[str]] = {}
+    for rel, g in funcs:
+        g_fid = f"{rel}:{g.name}"
         for c in ast.walk(g):
             if isinstance(c, ast.Call) and (callee := _name(c.func)):
-                callers_by.setdefault(callee, set()).add(f"{rel}:{g.name}")
+                callers_by.setdefault(callee, set()).add(g_fid)
+                short = callee.split(".")[-1]
+                if short in local_fids.get(rel, {}):
+                    callees_of.setdefault(g_fid, set()).add(local_fids[rel][short])
+                elif short in funcs_by_name:
+                    callees_of.setdefault(g_fid, set()).update(funcs_by_name[short])
+
+    django_views: set[str] = set()
+    main_calls: set[str] = set()
+    for rel, (_, tree) in files.items():
+        aliases = _aliases(tree)
+        django_views |= _django_entry_names(tree, aliases)
+        for stmt in tree.body:
+            if isinstance(stmt, ast.If) and _is_main_guard(stmt):
+                for c in ast.walk(stmt):
+                    if isinstance(c, ast.Call) and (cn := _name(c.func)):
+                        main_calls.add(cn.split(".")[-1])
+
+    entry_points: set[str] = set()
+    entry_tags = ROUTES | ENTRY_DECORATORS
+    for rel, g in funcs:
+        g_fid = f"{rel}:{g.name}"
+        if (
+            any(_name(d).split(".")[-1] in entry_tags for d in g.decorator_list)
+            or g.name in HTTP_METHODS
+            or g.name in django_views
+            or g.name in main_calls
+            or _is_cli_entry(g)
+        ):
+            entry_points.add(g_fid)
+
+    entry_points_of: dict[str, set[str]] = {}
+    for ep in entry_points:
+        seen_ep: set[str] = set()
+        queue = [ep]
+        while queue:
+            cur = queue.pop(0)
+            if cur in seen_ep:
+                continue
+            seen_ep.add(cur)
+            entry_points_of.setdefault(cur, set()).add(ep)
+            for nxt in callees_of.get(cur, ()):
+                if nxt not in seen_ep:
+                    queue.append(nxt)
+
     by_file = {rel: _funcs(tree) for rel, (_, tree) in files.items()}
+    has_entries = bool(entry_points)
 
     out = []
     for rel, (src, tree) in files.items():
@@ -257,17 +356,37 @@ def scan(root: Path) -> list[dict]:
         cands += [(c.lineno, "authz", "authz:url_param", None, c) for c in _django_routes(tree, aliases)]
         for line, kind, rule, fn, node in sorted(cands, key=lambda c: c[0]):
             name = fn.name if fn else "<module>"
+            fid = f"{rel}:{name}" if fn else ""
+            eps = sorted(entry_points_of.get(fid, ())) if fn else ["<module>"]
+            reachable = (
+                True if (kind == "authz" or not fn)
+                else (bool(eps) if has_entries else not fn.name.startswith("_"))
+            )
+            if reachable_only and not reachable:
+                continue
             local = {f.name: f for f in by_file[rel] if f is not fn}
-            helpers = []
+            helpers: list[str] = []
+            cross_helpers: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = []
+            seen_cross: set[str] = set()
             if fn:
                 calls = sorted((c for c in ast.walk(fn) if isinstance(c, ast.Call)), key=lambda c: c.lineno)
                 for c in calls:
                     h = _name(c.func).split(".")[-1]
                     if h in local and h not in helpers:
                         helpers.append(h)
-            parts = [_src(lines, f) for f in [fn, *(local[h] for h in helpers[:2])] if f]
+                    elif h not in local and len(funcs_by_name.get(h, [])) == 1:
+                        tfid = funcs_by_name[h][0]
+                        if tfid != fid and tfid not in seen_cross:
+                            seen_cross.add(tfid)
+                            cross_helpers.append(func_obj[tfid])
+            parts = [_src(lines, f) for f in [fn, *(local[h] for h in helpers[:4])] if f]
+            for orel, ofn in cross_helpers[:2]:
+                olns = files[orel][0].splitlines()
+                parts.append(f"# {orel}\n{_src(olns, ofn)}")
             if not fn:
-                parts = [ast.get_source_segment(src, node) or ""]
+                lo = max(1, node.lineno - 5)
+                hi = min(len(lines), (getattr(node, "end_lineno", None) or node.lineno) + 5)
+                parts = ["\n".join(f"L{n}: {lines[n - 1]}" for n in range(lo, hi + 1))]
             code_slice = "\n\n".join(parts)
             if len(code_slice) > MAX_SLICE_CHARS:
                 code_slice = code_slice[:MAX_SLICE_CHARS] + "\n# ... truncated"
@@ -289,6 +408,8 @@ def scan(root: Path) -> list[dict]:
                 "func_name": name,
                 "code_slice": code_slice,
                 "callers": callers,
+                "entry_points": eps,
+                "reachable": reachable,
                 "lang": "python",
             })
     out += _js(js)
@@ -539,6 +660,36 @@ def selftest() -> None:
         big_cands = scan(Path(d))
     assert len(big_cands) == 1 and len(big_cands[0]["code_slice"]) <= MAX_SLICE_CHARS + 32
     assert big_cands[0]["code_slice"].endswith("# ... truncated")
+
+    # reachability filtering drops dead-code sinks while keeping multi-hop reachable ones and L<n>: line numbers
+    reach_code = (
+        "import subprocess\n"
+        "from fastapi import APIRouter\n"
+        "router = APIRouter()\n\n"
+        "@router.get('/run')\n"
+        "def route(cmd: str):\n"
+        "    return step1(cmd)\n\n"
+        "def step1(c):\n"
+        "    return step2(c)\n\n"
+        "def step2(c):\n"
+        "    return subprocess.run(c, shell=True)\n\n"
+        "def dead_helper(c):\n"
+        "    return subprocess.run(c, shell=True)\n"
+    )
+    with tempfile.TemporaryDirectory() as d:
+        rroot = Path(d)
+        (rroot / "srv.py").write_text(reach_code, encoding="utf-8")
+        (rroot / "sub.py").write_text(
+            "import os\ndef main():\n    helper('x')\n\ndef helper(v):\n    return os.system(v)\n",
+            encoding="utf-8",
+        )
+        all_cands = scan(rroot, reachable_only=False)
+        reach_cands = scan(rroot, reachable_only=True)
+    assert {c["func_name"] for c in all_cands} == {"step2", "dead_helper", "helper"}, all_cands
+    assert {c["func_name"] for c in reach_cands} == {"step2", "helper"}, reach_cands
+    step2_cand = next(c for c in reach_cands if c["func_name"] == "step2")
+    assert step2_cand["entry_points"] == ["srv.py:route"], step2_cand
+    assert "L12: def step2(c):" in step2_cand["code_slice"], step2_cand["code_slice"]
     print("selftest ok")
 
 
@@ -547,6 +698,7 @@ def main() -> None:
     ap.add_argument("path", nargs="?", default=".", help="repository root to scan")
     ap.add_argument("--sarif", action="append", default=[], help="ingest additional SARIF 2.1.0 file(s)")
     ap.add_argument("--external", action="store_true", help="also run installed semgrep/gitleaks if on PATH")
+    ap.add_argument("--all", action="store_true", help="include unreachable functions")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
     if args.selftest:
@@ -556,7 +708,7 @@ def main() -> None:
     extra = [from_sarif(Path(p), root) for p in args.sarif]
     if args.external:
         extra.append(run_external(root))
-    cands = merge_cands(scan(root), *extra)
+    cands = merge_cands(scan(root, reachable_only=not args.all), *extra)
     out = Path.cwd() / ".qwm" / "candidates.json"
     write(cands, out)
     print(f"{len(cands)} candidates -> {out}")
