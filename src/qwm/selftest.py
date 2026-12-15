@@ -1274,4 +1274,7 @@ def selftest() -> None:
         written = asyncio.run(_report.run([trav_cand], Path(d), "m", "", out_dir, session=object(), stream_fn=fake_rep))
         assert len(written) == 1 and written[0].resolve().is_relative_to(out_dir.resolve()), written
         assert not (Path(d) / "escaped_Code_Injection.md").exists()
+
+    from qwm.osint.__main__ import selftest as osint_selftest
+    osint_selftest()
     print("selftest ok")
