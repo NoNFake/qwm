@@ -1,0 +1,501 @@
+"""SQLite WAL entity/relation graph with hop budget, noise filtering, and 3-source proof rules."""
+import contextlib
+import ipaddress
+import json
+import os
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+DEFAULT_MAX_HOPS = 2
+
+_PUBLIC_DNS = frozenset({"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9"})
+_CLOUDFLARE_NETS = tuple(
+    ipaddress.ip_network(c)
+    for c in (
+        "103.21.244.0/22",
+        "103.22.200.0/22",
+        "103.31.4.0/22",
+        "104.16.0.0/13",
+        "104.24.0.0/14",
+        "108.162.192.0/18",
+        "131.0.72.0/22",
+        "141.101.64.0/18",
+        "162.158.0.0/15",
+        "172.64.0.0/13",
+        "173.245.48.0/20",
+        "188.114.96.0/20",
+        "190.93.240.0/20",
+        "197.234.240.0/22",
+        "198.41.128.0/17",
+    )
+)
+_FASTLY_NETS = tuple(ipaddress.ip_network(c) for c in ("151.101.0.0/16", "199.232.0.0/16"))
+_PUBLIC_MAIL_DOMAINS = frozenset(
+    {
+        "gmail.com",
+        "googlemail.com",
+        "yahoo.com",
+        "outlook.com",
+        "hotmail.com",
+        "icloud.com",
+        "proton.me",
+        "protonmail.com",
+        "mail.ru",
+        "yandex.ru",
+    }
+)
+_SHARED_INFRA_DOMAINS = frozenset(
+    {
+        "cloudflare.com",
+        "google.com",
+        "googlemail.com",
+        "amazonaws.com",
+        "cloudfront.net",
+        "fastly.net",
+        "akamaiedge.net",
+        "akamai.net",
+        "azurewebsites.net",
+        "github.io",
+        "googleusercontent.com",
+        "protection.outlook.com",
+        "secureserver.net",
+        "registrar-servers.com",
+    }
+)
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS entities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    value TEXT NOT NULL,
+    hop INTEGER NOT NULL,
+    noise_reason TEXT NOT NULL DEFAULT '',
+    attrs_json TEXT NOT NULL DEFAULT '{}',
+    first_seen_utc TEXT NOT NULL,
+    UNIQUE(kind, value)
+);
+CREATE TABLE IF NOT EXISTS relations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    src_id INTEGER NOT NULL REFERENCES entities(id),
+    dst_id INTEGER NOT NULL REFERENCES entities(id),
+    rel_type TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'LEAD',
+    confidence REAL NOT NULL DEFAULT 0.0,
+    critic_decision TEXT NOT NULL DEFAULT '',
+    critic_reason TEXT NOT NULL DEFAULT '',
+    attrs_json TEXT NOT NULL DEFAULT '{}',
+    UNIQUE(src_id, dst_id, rel_type)
+);
+CREATE TABLE IF NOT EXISTS evidence (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sha256 TEXT NOT NULL,
+    path TEXT NOT NULL,
+    source_family TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    url TEXT NOT NULL,
+    captured_utc TEXT NOT NULL,
+    relation_id INTEGER REFERENCES relations(id),
+    entity_id INTEGER REFERENCES entities(id),
+    summary TEXT NOT NULL DEFAULT ''
+);
+"""
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def detect_noise(kind: str, value: str, attrs: dict | None = None) -> str:
+    """Return a non-empty noise reason when pivoting on this entity would produce false positives."""
+    _ = attrs
+    val = value.strip().lower().rstrip(".")
+    if kind == "ip":
+        try:
+            ip = ipaddress.ip_address(val)
+        except ValueError:
+            return ""
+        if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified:
+            return "non_public_ip"
+        if str(ip) in _PUBLIC_DNS:
+            return "public_dns"
+        if ip.version == 4:
+            if any(ip in net for net in _CLOUDFLARE_NETS):
+                return "cdn:cloudflare"
+            if any(ip in net for net in _FASTLY_NETS):
+                return "cdn:fastly"
+        return ""
+    if kind == "email":
+        if val.endswith(("noreply.github.com", "users.noreply.github.com", "noreply.gitlab.com")):
+            return "noreply_email"
+        return ""
+    if kind == "domain":
+        if any(val == root or val.endswith(f".{root}") for root in _SHARED_INFRA_DOMAINS):
+            return "shared_infra"
+        if val in _PUBLIC_MAIL_DOMAINS:
+            return "public_mail_provider"
+    return ""
+
+
+class OsintGraph:
+    """SQLite WAL graph for OSINT entities, relations, and Chain-of-Custody evidence."""
+
+    def __init__(self, db_path: Path | None = None, root: Path | None = None):
+        base = (root or Path.cwd()).resolve()
+        self.db_path = (db_path or (base / ".qwm" / "graph.db")).resolve()
+        if self.db_path.is_symlink():
+            raise OSError(f"refusing symlink database path: {self.db_path}")
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        created = not self.db_path.exists()
+        self.conn = sqlite3.connect(str(self.db_path))
+        self.conn.row_factory = sqlite3.Row
+        if created:
+            with contextlib.suppress(OSError):
+                os.chmod(self.db_path, 0o600)
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.execute("PRAGMA busy_timeout=5000")
+        self.conn.executescript(_SCHEMA)
+        self.conn.commit()
+
+    def __enter__(self) -> "OsintGraph":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+    def close(self) -> None:
+        with contextlib.suppress(sqlite3.Error):
+            self.conn.close()
+
+    @staticmethod
+    def normalize(kind: str, value: str) -> str:
+        val = value.strip()
+        if kind == "domain":
+            return val.lower().rstrip(".")
+        if kind in ("email", "username", "ip", "asn", "tracker_id", "repo"):
+            return val.lower()
+        return val
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+        self.conn.commit()
+
+    def get_meta(self, key: str, default: str = "") -> str:
+        row = self.conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return str(row["value"]) if row else default
+
+    def all_meta(self) -> dict[str, str]:
+        return {str(r["key"]): str(r["value"]) for r in self.conn.execute("SELECT key, value FROM meta ORDER BY key")}
+
+    @staticmethod
+    def _row_to_entity(row: sqlite3.Row) -> dict:
+        d = dict(row)
+        try:
+            d["attrs"] = json.loads(d.pop("attrs_json") or "{}")
+        except ValueError:
+            d["attrs"] = {}
+        return d
+
+    def get_entity(self, kind: str, value: str) -> dict | None:
+        norm = self.normalize(kind, value)
+        row = self.conn.execute("SELECT * FROM entities WHERE kind=? AND value=?", (kind, norm)).fetchone()
+        return self._row_to_entity(row) if row else None
+
+    def get_entity_by_id(self, entity_id: int) -> dict | None:
+        row = self.conn.execute("SELECT * FROM entities WHERE id=?", (entity_id,)).fetchone()
+        return self._row_to_entity(row) if row else None
+
+    def add_entity(
+        self,
+        kind: str,
+        value: str,
+        hop: int = 0,
+        *,
+        attrs: dict | None = None,
+        noise_reason: str | None = None,
+    ) -> tuple[int, bool]:
+        norm = self.normalize(kind, value)
+        if not norm:
+            raise ValueError(f"empty {kind} entity value")
+        new_attrs = dict(attrs or {})
+        reason = detect_noise(kind, norm, new_attrs) if noise_reason is None else noise_reason
+        existing = self.conn.execute(
+            "SELECT id, hop, noise_reason, attrs_json FROM entities WHERE kind=? AND value=?",
+            (kind, norm),
+        ).fetchone()
+        if existing:
+            try:
+                merged = json.loads(existing["attrs_json"] or "{}")
+            except ValueError:
+                merged = {}
+            if not isinstance(merged, dict):
+                merged = {}
+            merged.update(new_attrs)
+            kept_hop = min(int(existing["hop"]), int(hop))
+            kept_noise = str(existing["noise_reason"] or "") or reason
+            self.conn.execute(
+                "UPDATE entities SET hop=?, noise_reason=?, attrs_json=? WHERE id=?",
+                (kept_hop, kept_noise, json.dumps(merged, ensure_ascii=False), existing["id"]),
+            )
+            self.conn.commit()
+            return int(existing["id"]), False
+
+        cur = self.conn.execute(
+            "INSERT INTO entities(kind, value, hop, noise_reason, attrs_json, first_seen_utc) VALUES(?, ?, ?, ?, ?, ?)",
+            (kind, norm, int(hop), reason, json.dumps(new_attrs, ensure_ascii=False), _utc_now()),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid), True
+
+    def can_pivot(self, kind: str, value: str, max_hops: int = DEFAULT_MAX_HOPS) -> tuple[bool, str]:
+        ent = self.get_entity(kind, value)
+        if ent is None:
+            return True, "seed"
+        if ent["noise_reason"]:
+            return False, f"noise:{ent['noise_reason']}"
+        if int(ent["hop"]) >= int(max_hops):
+            return False, f"hop_budget:{ent['hop']}>={max_hops}"
+        return True, f"hop:{ent['hop']}"
+
+    def add_evidence(
+        self,
+        ev_meta: dict,
+        *,
+        relation_id: int | None = None,
+        entity_id: int | None = None,
+        summary: str = "",
+    ) -> int:
+        row = self.conn.execute(
+            "SELECT id FROM evidence WHERE sha256=? AND relation_id IS ? AND entity_id IS ?",
+            (ev_meta["sha256"], relation_id, entity_id),
+        ).fetchone()
+        if row:
+            return int(row["id"])
+        cur = self.conn.execute(
+            """
+            INSERT INTO evidence(sha256, path, source_family, tier, url, captured_utc, relation_id, entity_id, summary)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ev_meta["sha256"],
+                ev_meta["path"],
+                ev_meta["source_family"],
+                ev_meta["tier"],
+                ev_meta["url"],
+                ev_meta["captured_utc"],
+                relation_id,
+                entity_id,
+                summary,
+            ),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def add_relation(
+        self,
+        src_id: int,
+        dst_id: int,
+        rel_type: str,
+        *,
+        attrs: dict | None = None,
+        evidence_meta: dict | None = None,
+        summary: str = "",
+    ) -> int:
+        new_attrs = dict(attrs or {})
+        existing = self.conn.execute(
+            "SELECT id, attrs_json FROM relations WHERE src_id=? AND dst_id=? AND rel_type=?",
+            (src_id, dst_id, rel_type),
+        ).fetchone()
+        if existing:
+            rel_id = int(existing["id"])
+            if new_attrs:
+                try:
+                    merged = json.loads(existing["attrs_json"] or "{}")
+                except ValueError:
+                    merged = {}
+                if not isinstance(merged, dict):
+                    merged = {}
+                merged.update(new_attrs)
+                self.conn.execute(
+                    "UPDATE relations SET attrs_json=? WHERE id=?",
+                    (json.dumps(merged, ensure_ascii=False), rel_id),
+                )
+        else:
+            cur = self.conn.execute(
+                "INSERT INTO relations(src_id, dst_id, rel_type, attrs_json) VALUES(?, ?, ?, ?)",
+                (src_id, dst_id, rel_type, json.dumps(new_attrs, ensure_ascii=False)),
+            )
+            rel_id = int(cur.lastrowid)
+        self.conn.commit()
+        if evidence_meta:
+            self.add_evidence(evidence_meta, relation_id=rel_id, summary=summary)
+        self.recompute_status(rel_id)
+        return rel_id
+
+    def recompute_status(self, rel_id: int) -> str:
+        rel = self.conn.execute(
+            "SELECT critic_decision, confidence FROM relations WHERE id=?",
+            (rel_id,),
+        ).fetchone()
+        if rel is None:
+            raise ValueError(f"unknown relation id: {rel_id}")
+        rows = self.conn.execute(
+            "SELECT source_family, tier FROM evidence WHERE relation_id=?",
+            (rel_id,),
+        ).fetchall()
+        distinct_total = len({str(r["source_family"]) for r in rows})
+        distinct_primary = len({str(r["source_family"]) for r in rows if r["tier"] == "primary"})
+        critic = str(rel["critic_decision"] or "")
+        conf = float(rel["confidence"] or 0.0)
+
+        if critic == "REFUTE":
+            status = "REFUTED"
+            conf = min(conf, 0.1) if conf > 0 else 0.1
+        elif distinct_primary >= 3 and critic == "PROMOTE":
+            status = "VERIFIED"
+            conf = max(conf, 0.9)
+        elif distinct_total >= 2:
+            status = "HYPOTHESIS"
+            conf = max(conf, 0.6 if distinct_primary >= 2 else 0.45)
+        else:
+            status = "LEAD"
+            conf = max(conf, 0.25 if distinct_total == 1 else 0.1)
+
+        self.conn.execute("UPDATE relations SET status=?, confidence=? WHERE id=?", (status, conf, rel_id))
+        self.conn.commit()
+        return status
+
+    def record_critic(self, rel_id: int, decision: str, reason: str, confidence: float | None = None) -> str:
+        if decision not in ("REFUTE", "PROMOTE"):
+            raise ValueError(f"invalid critic decision: {decision!r}")
+        if confidence is None:
+            self.conn.execute(
+                "UPDATE relations SET critic_decision=?, critic_reason=? WHERE id=?",
+                (decision, reason, rel_id),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE relations SET critic_decision=?, critic_reason=?, confidence=? WHERE id=?",
+                (decision, reason, float(confidence), rel_id),
+            )
+        self.conn.commit()
+        return self.recompute_status(rel_id)
+
+    def get_relation_bundle(self, rel_id: int) -> dict | None:
+        rel = self.conn.execute("SELECT * FROM relations WHERE id=?", (rel_id,)).fetchone()
+        if rel is None:
+            return None
+        d = dict(rel)
+        try:
+            d["attrs"] = json.loads(d.pop("attrs_json") or "{}")
+        except ValueError:
+            d["attrs"] = {}
+        src = self.get_entity_by_id(int(d["src_id"]))
+        dst = self.get_entity_by_id(int(d["dst_id"]))
+        ev = [dict(r) for r in self.conn.execute("SELECT * FROM evidence WHERE relation_id=? ORDER BY id", (rel_id,))]
+        families = sorted({e["source_family"] for e in ev})
+        primary = sorted({e["source_family"] for e in ev if e["tier"] == "primary"})
+        return {
+            "relation": d,
+            "src": src,
+            "dst": dst,
+            "evidence": ev,
+            "distinct_source_families": families,
+            "distinct_primary_families": primary,
+        }
+
+    def list_entities(
+        self,
+        *,
+        kind: str | None = None,
+        max_hop: int | None = None,
+        include_noise: bool = True,
+        limit: int = 100,
+    ) -> list[dict]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if kind:
+            clauses.append("kind=?")
+            params.append(kind)
+        if max_hop is not None:
+            clauses.append("hop<=?")
+            params.append(int(max_hop))
+        if not include_noise:
+            clauses.append("noise_reason=''")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
+        rows = self.conn.execute(f"SELECT * FROM entities {where} ORDER BY hop, id LIMIT ?", params).fetchall()
+        return [self._row_to_entity(r) for r in rows]
+
+    def list_relations(self, *, status: str | None = None, limit: int = 100) -> list[dict]:
+        where = "WHERE r.status=?" if status else ""
+        params: list[object] = [status] if status else []
+        params.append(int(limit))
+        sql = f"""
+            SELECT r.*, s.kind AS src_kind, s.value AS src_value, s.noise_reason AS src_noise,
+                   d.kind AS dst_kind, d.value AS dst_value, d.noise_reason AS dst_noise
+            FROM relations r
+            JOIN entities s ON s.id = r.src_id
+            JOIN entities d ON d.id = r.dst_id
+            {where}
+            ORDER BY r.confidence DESC, r.id
+            LIMIT ?
+        """
+        out: list[dict] = []
+        for row in self.conn.execute(sql, params).fetchall():
+            item = dict(row)
+            try:
+                item["attrs"] = json.loads(item.pop("attrs_json") or "{}")
+            except ValueError:
+                item["attrs"] = {}
+            ev = self.conn.execute("SELECT source_family, tier FROM evidence WHERE relation_id=?", (item["id"],)).fetchall()
+            item["distinct_families"] = len({str(e["source_family"]) for e in ev})
+            item["distinct_primary"] = len({str(e["source_family"]) for e in ev if e["tier"] == "primary"})
+            out.append(item)
+        return out
+
+    def list_evidence(self, *, limit: int = 200) -> list[dict]:
+        rows = self.conn.execute("SELECT * FROM evidence ORDER BY id LIMIT ?", (int(limit),)).fetchall()
+        return [dict(r) for r in rows]
+
+    def unexpanded_pivots(self, max_hops: int = DEFAULT_MAX_HOPS, limit: int = 25) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM entities WHERE noise_reason='' AND hop < ? ORDER BY hop, id LIMIT ?",
+            (int(max_hops), int(limit)),
+        ).fetchall()
+        return [self._row_to_entity(r) for r in rows]
+
+    def summary(self) -> dict:
+        ent_rows = self.conn.execute("SELECT kind, COUNT(*) AS n FROM entities GROUP BY kind ORDER BY kind").fetchall()
+        rel_rows = self.conn.execute("SELECT status, COUNT(*) AS n FROM relations GROUP BY status ORDER BY status").fetchall()
+        noise_n = self.conn.execute("SELECT COUNT(*) AS n FROM entities WHERE noise_reason!=''").fetchone()["n"]
+        ev_n = self.conn.execute("SELECT COUNT(DISTINCT sha256) AS n FROM evidence").fetchone()["n"]
+        return {
+            "entities_total": sum(int(r["n"]) for r in ent_rows),
+            "entities_by_kind": {str(r["kind"]): int(r["n"]) for r in ent_rows},
+            "noise_entities": int(noise_n),
+            "relations_total": sum(int(r["n"]) for r in rel_rows),
+            "relations_by_status": {str(r["status"]): int(r["n"]) for r in rel_rows},
+            "evidence_artifacts": int(ev_n),
+        }
+
+    def format_summary(self, limit: int = 20) -> str:
+        s = self.summary()
+        lines = [
+            f"entities={s['entities_total']} (noise={s['noise_entities']}) {s['entities_by_kind']}",
+            f"relations={s['relations_total']} {s['relations_by_status']} · evidence_files={s['evidence_artifacts']}",
+        ]
+        for r in self.list_relations(limit=limit):
+            lines.append(
+                f"#{r['id']} [{r['status']}] {r['src_kind']}:{r['src_value']} --{r['rel_type']}--> "
+                f"{r['dst_kind']}:{r['dst_value']} (sources={r['distinct_families']}/primary={r['distinct_primary']})"
+            )
+        return "\n".join(lines)
