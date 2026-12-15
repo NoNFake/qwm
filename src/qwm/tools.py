@@ -374,9 +374,35 @@ async def run(
     confirm,
     out=print,
     root: Path | None = None,
+    *,
+    session=None,
+    model: str = "",
+    effort: str = "",
+    opsec_mode: str | None = None,
+    scope: str | None = None,
+    max_hops: int | None = None,
+    case: str | None = None,
+    stats: dict | None = None,
 ) -> str:
     if not isinstance(args, dict):
         return "error: tool arguments must be a JSON object"
+    if name.startswith("osint_"):
+        from .osint import DEFAULT_MAX_HOPS
+        from .osint.tools import run_osint_tool
+        return await run_osint_tool(
+            name,
+            args,
+            confirm,
+            opsec_mode=opsec_mode or os.getenv("QWM_OPSEC", "passive") or "passive",
+            scope=os.getenv("QWM_SCOPE", "") if scope is None else scope,
+            max_hops=DEFAULT_MAX_HOPS if max_hops is None else max_hops,
+            case=case,
+            session=session,
+            model=model,
+            effort=effort,
+            stats=stats,
+            root=root,
+        )
     base = (root or Path.cwd()).resolve()
     try:
         if name == "read_file":

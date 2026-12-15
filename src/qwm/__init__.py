@@ -626,6 +626,7 @@ async def turn(
                             session=session,
                             model=model,
                             effort=str(stats.get("effort") or ""),
+                            stats=stats,
                         )
                     else:
                         result = await run(name, args, confirm_fn, say)

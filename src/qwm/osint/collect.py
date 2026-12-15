@@ -1441,6 +1441,61 @@ _ENUM_PLATFORMS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+_CHALLENGE_MARKERS = (
+    "just a moment...",
+    "just a moment",
+    "client challenge",
+    "attention required! | cloudflare",
+    "checking your browser",
+    "enable javascript and cookies to continue",
+    "cf-browser-verification",
+    "verify you are human",
+    "are you a robot",
+    "ddos-guard",
+    "bot challenge",
+)
+_SOFT_404_TITLE_MARKERS = (
+    "404",
+    "page not found",
+    "not found",
+    "user not found",
+    "profile not found",
+    "doesn't exist",
+    "does not exist",
+)
+_SOFT_404_BODY_MARKERS = (
+    "page not found",
+    "user not found",
+    "profile not found",
+    "account not found",
+    "404 not found",
+    "error 404",
+    "out of nothing, something",
+    "specified profile could not be found",
+    "this account doesn't exist",
+    "this page does not exist",
+    "couldn't find that user",
+    "no such user",
+)
+
+
+def _detect_soft_404_or_challenge(title: str, body_text: str, raw_html_low: str) -> str:
+    """Return matched marker if an HTTP-200 HTML response is a soft-404 or bot challenge."""
+    t_low = title.strip().lower()
+    b_low = body_text[:2500].lower()
+    h_low = raw_html_low[:8000]
+    for marker in _CHALLENGE_MARKERS:
+        if marker in t_low or marker in b_low or marker in h_low:
+            return f"challenge:{marker}"
+    for marker in _SOFT_404_TITLE_MARKERS:
+        if marker in t_low:
+            return f"soft404_title:{marker}"
+    for marker in _SOFT_404_BODY_MARKERS:
+        if marker in b_low:
+            return f"soft404_body:{marker}"
+    return ""
+
+
 def _parse_platform_hit(plat: str, url: str, kind: str, status: int, raw: bytes, handle: str) -> dict | None:
     if status != 200:
         return None
@@ -1525,7 +1580,7 @@ def _parse_platform_hit(plat: str, url: str, kind: str, status: int, raw: bytes,
     with contextlib.suppress(ValueError):
         ext.feed(text)
     title = ext.title.strip() or ext.meta.get("og:title", "")
-    if plat in ("habr", "medium", "pypi") and ("404" in title or "page not found" in title.lower()):
+    if _detect_soft_404_or_challenge(title, ext.text(), low):
         return None
     return {
         "platform": plat,
