@@ -6,6 +6,8 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .graph import case_dir, case_slug
+
 _EXT_RE = re.compile(r"^[a-z0-9]{1,8}$")
 
 
@@ -30,6 +32,7 @@ def save_evidence(
     url: str,
     ext: str = "json",
     root: Path | None = None,
+    case: str | None = None,
 ) -> dict:
     """Persist immutable raw evidence by SHA-256 with 0o600 permissions and UTC metadata."""
     if tier not in ("primary", "secondary"):
@@ -43,8 +46,8 @@ def save_evidence(
     data = raw.encode("utf-8", errors="replace") if isinstance(raw, str) else bytes(raw)
     sha256 = hashlib.sha256(data).hexdigest()
 
-    base = (root or Path.cwd()).resolve()
-    ev_dir = base / ".qwm" / "evidence"
+    slug = case_slug(case) if case else "default"
+    ev_dir = case_dir(slug, root=root) / "evidence"
     ev_dir.mkdir(parents=True, exist_ok=True)
     dest = ev_dir / f"{sha256}.{clean_ext}"
     if dest.is_symlink():
@@ -52,7 +55,7 @@ def save_evidence(
     if not (dest.is_file() and dest.stat().st_size == len(data)):
         with _open_private_bin(dest) as f:
             f.write(data)
-    rel_path = f".qwm/evidence/{sha256}.{clean_ext}"
+    rel_path = f".qwm/osint/{slug}/evidence/{sha256}.{clean_ext}"
     return {
         "sha256": sha256,
         "path": rel_path,

@@ -6,11 +6,13 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 from fnmatch import fnmatch
+from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import aiohttp
 
@@ -26,6 +28,10 @@ COLLECTOR_OPSEC: dict[str, str] = {
     "pgp": "passive",
     "git_local": "passive",
     "gravatar": "passive",
+    "handle_variants": "passive",
+    "username_enum": "passive",
+    "web_search": "passive",
+    "fetch_page": "passive",
     "rdap": "semi-passive",
     "dns": "semi-passive",
     "http_trackers": "active",
@@ -38,12 +44,57 @@ PASSIVE_PROVIDER_HOSTS = frozenset(
         "api.github.com",
         "gitlab.com",
         "keys.openpgp.org",
+        "keyserver.ubuntu.com",
         "gravatar.com",
         "www.gravatar.com",
+        "html.duckduckgo.com",
+        "t.me",
+        "www.reddit.com",
+        "dev.to",
+        "keybase.io",
+        "habr.com",
+        "steamcommunity.com",
+        "medium.com",
+        "pypi.org",
+        "hacker-news.firebaseio.com",
     }
 )
 SEMI_PASSIVE_PROVIDER_HOSTS = PASSIVE_PROVIDER_HOSTS | frozenset(
     {"rdap.org", "dns.google", "cloudflare-dns.com"}
+)
+THIRD_PARTY_READ_HOSTS = frozenset(
+    {
+        "github.com",
+        "gist.github.com",
+        "gitlab.com",
+        "t.me",
+        "reddit.com",
+        "www.reddit.com",
+        "old.reddit.com",
+        "steamcommunity.com",
+        "habr.com",
+        "keybase.io",
+        "medium.com",
+        "dev.to",
+        "news.ycombinator.com",
+        "pypi.org",
+        "web.archive.org",
+        "archive.today",
+        "archive.ph",
+        "pastebin.com",
+        "stackoverflow.com",
+        "vk.com",
+        "youtube.com",
+        "youtu.be",
+        "bsky.app",
+        "mastodon.social",
+        "codeberg.org",
+        "bitbucket.org",
+        "npmjs.com",
+        "crates.io",
+        "gravatar.com",
+        "html.duckduckgo.com",
+    }
 )
 
 _LAST_HIT: dict[str, float] = {}
@@ -108,6 +159,7 @@ def _fail(msg: str, blocked: str = "") -> dict:
     return {
         "ok": False,
         "summary": msg,
+        "detail": "",
         "added_entities": 0,
         "added_relations": 0,
         "evidence_sha256": "",
@@ -115,10 +167,11 @@ def _fail(msg: str, blocked: str = "") -> dict:
     }
 
 
-def _ok(summary: str, added_entities: int, added_relations: int, sha256: str) -> dict:
+def _ok(summary: str, added_entities: int, added_relations: int, sha256: str, *, detail: str = "") -> dict:
     return {
         "ok": True,
         "summary": summary,
+        "detail": detail,
         "added_entities": added_entities,
         "added_relations": added_relations,
         "evidence_sha256": sha256,
@@ -214,6 +267,7 @@ async def collect_crtsh(
     scope: str = "",
     max_hops: int = DEFAULT_MAX_HOPS,
     root: Path | None = None,
+    case: str | None = None,
     fetch_fn=None,
 ) -> dict:
     """Query Certificate Transparency logs (crt.sh) for subdomains and issuer organizations."""
@@ -234,7 +288,7 @@ async def collect_crtsh(
     if status >= 400:
         return _fail(f"crtsh HTTP {status}")
 
-    ev = save_evidence(raw, source_family="ct_log", tier="primary", url=url, ext="json", root=root)
+    ev = save_evidence(raw, source_family="ct_log", tier="primary", url=url, ext="json", root=root, case=case or graph.case)
     try:
         rows = json.loads(raw.decode("utf-8", errors="replace"))
     except ValueError as e:
@@ -290,6 +344,7 @@ async def collect_wayback(
     scope: str = "",
     max_hops: int = DEFAULT_MAX_HOPS,
     root: Path | None = None,
+    case: str | None = None,
     fetch_fn=None,
 ) -> dict:
     """Query Wayback Machine CDX API passively for historical hosts and timestamps."""
@@ -313,7 +368,7 @@ async def collect_wayback(
     if status >= 400:
         return _fail(f"wayback HTTP {status}")
 
-    ev = save_evidence(raw, source_family="web_archive", tier="primary", url=url, ext="json", root=root)
+    ev = save_evidence(raw, source_family="web_archive", tier="primary", url=url, ext="json", root=root, case=case or graph.case)
     try:
         rows = json.loads(raw.decode("utf-8", errors="replace"))
     except ValueError as e:
@@ -374,12 +429,14 @@ async def collect_github(
     scope: str = "",
     max_hops: int = DEFAULT_MAX_HOPS,
     root: Path | None = None,
+    case: str | None = None,
     fetch_fn=None,
 ) -> dict:
     """Query GitHub API passively for user/org profile, repos, commit emails, and UTC activity hours."""
     if err := check_opsec("github", opsec, target=query, scope=scope):
         return _fail(err, err)
-    q = query.strip().lstrip("@")
+    raw_q = query.strip()
+    q = raw_q.lstrip("@")
     if not q or "/" in q:
         return _fail(f"invalid GitHub handle: {query!r}")
     gh_kind = "org" if kind == "org" else "user"
@@ -414,7 +471,7 @@ async def collect_github(
 
     profile = json.loads(p_raw.decode("utf-8", errors="replace"))
     combined = json.dumps({"profile": profile, "repos": repos, "events": events}, ensure_ascii=False)
-    ev = save_evidence(combined, source_family="code_host", tier="primary", url=prof_url, ext="json", root=root)
+    ev = save_evidence(combined, source_family="code_host", tier="primary", url=prof_url, ext="json", root=root, case=case or graph.case)
 
     hour_hist: dict[str, int] = {}
     emails: set[str] = set()
@@ -442,6 +499,8 @@ async def collect_github(
         "blog": profile.get("blog") or "",
         "hour_histogram": hour_hist,
     }
+    if raw_q != q:
+        seed_attrs["aliases"] = [raw_q]
     graph.add_entity(seed_kind, q, hop=seed_hop, attrs=seed_attrs)
 
     added_e = added_r = 0
@@ -494,6 +553,7 @@ def collect_git_local(
     scope: str = "",
     max_hops: int = DEFAULT_MAX_HOPS,
     root: Path | None = None,
+    case: str | None = None,
 ) -> dict:
     """Extract author emails, names, and timezone/hour chronolocation from a local git repository."""
     if err := check_opsec("git_local", opsec, target=repo_path, scope=scope):
@@ -520,6 +580,7 @@ def collect_git_local(
         url=f"git://{rpath.name}",
         ext="txt",
         root=root,
+        case=case or graph.case,
     )
     seed_id, seed_hop, perr = _seed_and_check(graph, "repo", rpath.name, max_hops)
     if seed_id is None:
@@ -582,6 +643,7 @@ async def collect_gravatar(
     scope: str = "",
     max_hops: int = DEFAULT_MAX_HOPS,
     root: Path | None = None,
+    case: str | None = None,
     fetch_fn=None,
 ) -> dict:
     """Query Gravatar profile JSON by email MD5 (secondary source for corroboration/leads)."""
@@ -605,7 +667,7 @@ async def collect_gravatar(
     if status >= 400:
         return _fail(f"gravatar HTTP {status}")
 
-    ev = save_evidence(raw, source_family="gravatar", tier="secondary", url=url, ext="json", root=root)
+    ev = save_evidence(raw, source_family="gravatar", tier="secondary", url=url, ext="json", root=root, case=case or graph.case)
     try:
         data = json.loads(raw.decode("utf-8", errors="replace"))
     except ValueError as e:
@@ -674,6 +736,7 @@ async def collect_rdap(
     scope: str = "",
     max_hops: int = DEFAULT_MAX_HOPS,
     root: Path | None = None,
+    case: str | None = None,
     fetch_fn=None,
 ) -> dict:
     """Query RDAP registry (rdap.org) for domain or IP ownership, org, CIDR, and nameservers."""
@@ -700,7 +763,7 @@ async def collect_rdap(
     if status >= 400:
         return _fail(f"rdap HTTP {status}")
 
-    ev = save_evidence(raw, source_family="rdap", tier="primary", url=url, ext="json", root=root)
+    ev = save_evidence(raw, source_family="rdap", tier="primary", url=url, ext="json", root=root, case=case or graph.case)
     try:
         data = json.loads(raw.decode("utf-8", errors="replace"))
     except ValueError as e:
@@ -770,6 +833,7 @@ async def collect_dns(
     scope: str = "",
     max_hops: int = DEFAULT_MAX_HOPS,
     root: Path | None = None,
+    case: str | None = None,
     fetch_fn=None,
 ) -> dict:
     """Resolve A/AAAA/MX/NS/TXT/CNAME records via dns.google DoH and parse SPF/verification TXT records."""
@@ -803,6 +867,7 @@ async def collect_dns(
         url=ev_url,
         ext="json",
         root=root,
+        case=case or graph.case,
     )
 
     added_e = added_r = 0
@@ -901,6 +966,7 @@ async def collect_http_trackers(
     scope: str = "",
     max_hops: int = DEFAULT_MAX_HOPS,
     root: Path | None = None,
+    case: str | None = None,
     fetch_fn=None,
 ) -> dict:
     """Actively fetch target HTML/headers (requires --opsec active and scope) to extract tracker IDs."""
@@ -922,7 +988,7 @@ async def collect_http_trackers(
     if status >= 500:
         return _fail(f"http_trackers HTTP {status}")
 
-    ev = save_evidence(raw, source_family="http_active", tier="primary", url=url, ext="html", root=root)
+    ev = save_evidence(raw, source_family="http_active", tier="primary", url=url, ext="html", root=root, case=case or graph.case)
     html = raw.decode("utf-8", errors="replace")
     trackers: set[tuple[str, str]] = set()
     for t_kind, rx in _TRACKER_PATTERNS:
@@ -956,6 +1022,9 @@ async def collect_http_trackers(
     )
 
 
+_KEYID_RE = re.compile(r"^(?:0x)?[0-9a-fA-F]{8,40}$")
+
+
 async def collect_pgp(
     query: str,
     graph: OsintGraph,
@@ -965,30 +1034,54 @@ async def collect_pgp(
     scope: str = "",
     max_hops: int = DEFAULT_MAX_HOPS,
     root: Path | None = None,
+    case: str | None = None,
     fetch_fn=None,
 ) -> dict:
-    """Query keys.openpgp.org HKP machine-readable index for PGP keys and UID emails."""
+    """Query OpenPGP HKP keyservers (keys.openpgp.org for email/keyid, keyserver.ubuntu.com for handles)."""
     if err := check_opsec("pgp", opsec, target=query, scope=scope):
         return _fail(err, err)
-    q = query.strip()
+    raw_q = query.strip()
+    q = raw_q.lstrip("@")
     if not q:
         return _fail("empty PGP query")
-    seed_kind = "email" if _EMAIL_RE.fullmatch(q) else "username"
+    is_email = bool(_EMAIL_RE.fullmatch(q))
+    is_keyid = bool(_KEYID_RE.fullmatch(q))
+    seed_kind = "email" if is_email else "username"
     seed_id, seed_hop, perr = _seed_and_check(graph, seed_kind, q, max_hops)
     if seed_id is None:
         return _fail(perr, perr)
 
-    url = f"https://keys.openpgp.org/pks/lookup?op=index&options=mr&search={quote(q)}"
-    try:
-        raw, status, _ = await _cached_fetch(url, session, fetch_fn=fetch_fn, cache_dir=_cache_dir(root))
-    except (aiohttp.ClientError, TimeoutError, OSError) as e:
-        return _fail(f"pgp network error: {e}")
-    if status == 404:
-        return _ok(f"pgp({q}): no key found (404)", 0, 0, "")
+    urls = (
+        [
+            f"https://keys.openpgp.org/pks/lookup?op=index&options=mr&search={quote(q)}",
+            f"https://keyserver.ubuntu.com/pks/lookup?op=index&options=mr&search={quote(q)}",
+        ]
+        if (is_email or is_keyid)
+        else [f"https://keyserver.ubuntu.com/pks/lookup?op=index&options=mr&search={quote(q)}"]
+    )
+    raw = b""
+    status = 404
+    used_url = urls[-1]
+    for url in urls:
+        used_url = url
+        try:
+            raw, status, _ = await _cached_fetch(url, session, fetch_fn=fetch_fn, cache_dir=_cache_dir(root))
+        except (aiohttp.ClientError, TimeoutError, OSError) as e:
+            if url == urls[-1]:
+                return _fail(f"pgp network error: {e}")
+            continue
+        if status < 400:
+            break
+        if status in (400, 404):
+            continue
+        return _fail(f"pgp HTTP {status}")
+
+    if status in (400, 404):
+        return _ok(f"pgp({q}): no key found ({status})", 0, 0, "")
     if status >= 400:
         return _fail(f"pgp HTTP {status}")
 
-    ev = save_evidence(raw, source_family="pgp_keyserver", tier="primary", url=url, ext="txt", root=root)
+    ev = save_evidence(raw, source_family="pgp_keyserver", tier="primary", url=used_url, ext="txt", root=root, case=case or graph.case)
     text = raw.decode("utf-8", errors="replace")
 
     keys: list[str] = []
@@ -1063,12 +1156,14 @@ async def collect_gitlab(
     scope: str = "",
     max_hops: int = DEFAULT_MAX_HOPS,
     root: Path | None = None,
+    case: str | None = None,
     fetch_fn=None,
 ) -> dict:
     """Query GitLab public REST API v4 passively for user profile, org, email, domain, and repos."""
     if err := check_opsec("gitlab", opsec, target=query, scope=scope):
         return _fail(err, err)
-    q = query.strip().lstrip("@")
+    raw_q = query.strip()
+    q = raw_q.lstrip("@")
     if not q or "/" in q:
         return _fail(f"invalid GitLab handle: {query!r}")
     seed_id, seed_hop, perr = _seed_and_check(graph, "username", q, max_hops)
@@ -1101,20 +1196,18 @@ async def collect_gitlab(
                 projects = parsed_p
 
     combined = json.dumps({"user": user, "projects": projects}, ensure_ascii=False)
-    ev = save_evidence(combined, source_family="gitlab", tier="primary", url=user_url, ext="json", root=root)
+    ev = save_evidence(combined, source_family="gitlab", tier="primary", url=user_url, ext="json", root=root, case=case or graph.case)
 
-    graph.add_entity(
-        "username",
-        q,
-        hop=seed_hop,
-        attrs={
-            "gitlab_id": uid,
-            "name": user.get("name") or "",
-            "web_url": user.get("web_url") or "",
-            "organization": user.get("organization") or "",
-            "website_url": user.get("website_url") or "",
-        },
-    )
+    gl_attrs = {
+        "gitlab_id": uid,
+        "name": user.get("name") or "",
+        "web_url": user.get("web_url") or "",
+        "organization": user.get("organization") or "",
+        "website_url": user.get("website_url") or "",
+    }
+    if raw_q != q:
+        gl_attrs["aliases"] = [raw_q]
+    graph.add_entity("username", q, hop=seed_hop, attrs=gl_attrs)
 
     added_e = added_r = 0
     if web := str(user.get("website_url") or "").strip():
@@ -1156,6 +1249,661 @@ async def collect_gitlab(
     )
 
 
+_MENTION_RE = re.compile(r"(?<![\w.])@([A-Za-z0-9_]{3,32})\b")
+_TG_LINK_RE = re.compile(r"https?://t\.me/(?:s/)?([A-Za-z0-9_]{4,32})\b", re.I)
+_CAMEL_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\b)|[A-Z]?[a-z]+|\d+")
+
+
+def generate_handle_variants(handle: str, max_variants: int = 16) -> list[str]:
+    """Generate realistic lowercase username permutations from a raw handle selector."""
+    stripped = handle.strip().lstrip("@")
+    if not stripped:
+        return []
+    tokens: list[str] = []
+    for part in re.split(r"[_\-.\s]+", stripped):
+        if not part:
+            continue
+        sub = _CAMEL_RE.findall(part)
+        tokens.extend(t.lower() for t in (sub or [part]) if t)
+    if not tokens:
+        tokens = [stripped.lower()]
+
+    cands: list[str] = [stripped.lower()]
+    joined = "".join(tokens)
+    cands.append(joined)
+    if len(tokens) >= 2:
+        for sep in ("_", ".", "-"):
+            cands.append(sep.join(tokens))
+        cands.append(f"{tokens[0]}_{tokens[-1][0]}")
+        cands.append(f"{tokens[0]}{tokens[-1][0]}")
+        if len(tokens[0]) >= 4:
+            cands.append(tokens[0])
+        if len(tokens) == 2:
+            cands.append(f"{tokens[1]}_{tokens[0]}")
+            cands.append(f"{tokens[1]}{tokens[0]}")
+    base = tokens[0] if len(tokens) >= 2 and len(tokens[0]) >= 4 else joined
+    for suf in ("dev", "01", "1"):
+        cands.append(f"{joined}{suf}")
+        if suf == "dev":
+            cands.append(f"{base}_{suf}")
+    for pre in ("the", "real"):
+        cands.append(f"{pre}{joined}")
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for c in cands:
+        if len(c) < 2 or c in seen:
+            continue
+        seen.add(c)
+        out.append(c)
+        if len(out) >= max_variants:
+            break
+    return out
+
+
+async def collect_handle_variants(
+    handle: str,
+    graph: OsintGraph,
+    session=None,
+    *,
+    max_variants: int = 16,
+    opsec: str = "passive",
+    scope: str = "",
+    max_hops: int = DEFAULT_MAX_HOPS,
+    root: Path | None = None,
+    case: str | None = None,
+) -> dict:
+    """Generate username permutations for handle and record them as candidate username entities."""
+    _ = session
+    if err := check_opsec("handle_variants", opsec, target=handle, scope=scope):
+        return _fail(err, err)
+    raw_q = handle.strip()
+    norm = raw_q.lstrip("@").lower()
+    if not norm:
+        return _fail(f"invalid handle: {handle!r}")
+    seed_attrs = {"aliases": [raw_q]} if raw_q != norm else {}
+    seed_id, seed_hop, perr = _seed_and_check(graph, "username", norm, max_hops)
+    if seed_id is None:
+        return _fail(perr, perr)
+    if seed_attrs:
+        graph.add_entity("username", norm, hop=seed_hop, attrs=seed_attrs)
+
+    variants = generate_handle_variants(raw_q, max_variants=max_variants)
+    ev = save_evidence(
+        json.dumps({"raw": raw_q, "normalized": norm, "variants": variants}, ensure_ascii=False),
+        source_family="handle_variants",
+        tier="secondary",
+        url=f"osint://handle_variants/{quote(norm)}",
+        ext="json",
+        root=root,
+        case=case or graph.case,
+    )
+    added_e = added_r = 0
+    for v in variants:
+        if v == norm:
+            continue
+        vid, created = graph.add_entity("username", v, hop=seed_hop + 1, attrs={"variant_of": norm})
+        added_e += int(created)
+        graph.add_relation(
+            vid, seed_id, "variant_of", evidence_meta=ev, summary=f"handle permutation of {norm}",
+        )
+        added_r += 1
+    return _ok(
+        f"handle_variants({raw_q}): {len(variants)} variants (+{added_e} new)",
+        added_e,
+        added_r,
+        ev["sha256"],
+        detail="variants: " + ", ".join(variants),
+    )
+
+
+class _HtmlExtractor(HTMLParser):
+    """Lightweight stdlib HTML text, meta tag, and outbound link extractor."""
+
+    def __init__(self, max_chars: int = 3500):
+        super().__init__(convert_charrefs=True)
+        self.max_chars = max_chars
+        self._skip_depth = 0
+        self._in_title = False
+        self.title = ""
+        self.meta: dict[str, str] = {}
+        self.links: list[str] = []
+        self._link_seen: set[str] = set()
+        self._parts: list[str] = []
+        self._chars = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "noscript", "svg"):
+            self._skip_depth += 1
+            return
+        if t == "title":
+            self._in_title = True
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t == "meta":
+            key = (attr_map.get("name") or attr_map.get("property") or "").lower()
+            val = attr_map.get("content", "").strip()
+            if key in ("description", "og:title", "og:description", "og:image") and val and key not in self.meta:
+                self.meta[key] = val[:400]
+        elif t == "a":
+            href = attr_map.get("href", "").strip()
+            if href.startswith(("http://", "https://")) and href not in self._link_seen:
+                self._link_seen.add(href)
+                self.links.append(href)
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "noscript", "svg") and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif t == "title":
+            self._in_title = False
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if self._in_title:
+            self.title += data
+        clean = " ".join(data.split())
+        if not clean:
+            return
+        if self._chars < self.max_chars:
+            room = self.max_chars - self._chars
+            piece = clean[:room]
+            self._parts.append(piece)
+            self._chars += len(piece) + 1
+
+    def text(self) -> str:
+        return "\n".join(self._parts)
+
+
+def _extract_clues(text: str, links: list[str]) -> dict[str, list[str]]:
+    blob = text + "\n" + "\n".join(links)
+    emails = sorted({m.lower() for m in _EMAIL_RE.findall(blob)})
+    handles = sorted({m.lower() for m in _MENTION_RE.findall(text)} | {m.lower() for m in _TG_LINK_RE.findall(blob)})
+    trackers = sorted(
+        {(f"{tk}:{m}" if tk == "ym" else m) for tk, rx in _TRACKER_PATTERNS for m in rx.findall(blob)}
+    )
+    return {"emails": emails, "handles": handles, "trackers": trackers}
+
+
+_ENUM_PLATFORMS: tuple[tuple[str, str, str], ...] = (
+    ("github", "https://api.github.com/users/{h}", "json"),
+    ("gitlab", "https://gitlab.com/api/v4/users?username={h}", "json"),
+    ("reddit", "https://www.reddit.com/user/{h}/about.json", "json"),
+    ("devto", "https://dev.to/api/users/by_username?url={h}", "json"),
+    ("keybase", "https://keybase.io/_/api/1.0/user/lookup.json?usernames={h}", "json"),
+    ("hackernews", "https://hacker-news.firebaseio.com/v0/user/{h}.json", "json"),
+    ("telegram", "https://t.me/s/{h}", "html"),
+    ("habr", "https://habr.com/en/users/{h}/", "html"),
+    ("steam", "https://steamcommunity.com/id/{h}", "html"),
+    ("medium", "https://medium.com/@{h}", "html"),
+    ("pypi", "https://pypi.org/user/{h}/", "html"),
+)
+
+
+def _parse_platform_hit(plat: str, url: str, kind: str, status: int, raw: bytes, handle: str) -> dict | None:
+    if status != 200:
+        return None
+    text = raw.decode("utf-8", errors="replace")
+    if kind == "json":
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return None
+        if plat == "github" and isinstance(data, dict) and data.get("login"):
+            links = [u for u in (str(data.get("blog") or "").strip(),) if u]
+            return {
+                "platform": plat,
+                "url": str(data.get("html_url") or f"https://github.com/{handle}"),
+                "display_name": str(data.get("name") or data.get("login") or ""),
+                "bio": str(data.get("bio") or ""),
+                "avatar_url": str(data.get("avatar_url") or ""),
+                "outbound_links": links,
+            }
+        if plat == "gitlab" and isinstance(data, list) and data and isinstance(data[0], dict):
+            u = next((x for x in data if isinstance(x, dict) and str(x.get("username") or "").lower() == handle.lower()), data[0])
+            links = [x for x in (str(u.get("website_url") or "").strip(),) if x]
+            return {
+                "platform": plat,
+                "url": str(u.get("web_url") or f"https://gitlab.com/{handle}"),
+                "display_name": str(u.get("name") or u.get("username") or ""),
+                "bio": str(u.get("bio") or ""),
+                "avatar_url": str(u.get("avatar_url") or ""),
+                "outbound_links": links,
+            }
+        if plat == "reddit" and isinstance(data, dict) and isinstance(data.get("data"), dict) and data["data"].get("name"):
+            d = data["data"]
+            sub = d.get("subreddit") if isinstance(d.get("subreddit"), dict) else {}
+            return {
+                "platform": plat,
+                "url": f"https://www.reddit.com/user/{d['name']}",
+                "display_name": str(sub.get("title") or d.get("name") or ""),
+                "bio": str(sub.get("public_description") or ""),
+                "avatar_url": str(d.get("icon_img") or "").split("?")[0],
+                "outbound_links": [],
+            }
+        if plat == "devto" and isinstance(data, dict) and data.get("username"):
+            links = [u for u in (str(data.get("website_url") or "").strip(),) if u]
+            return {
+                "platform": plat,
+                "url": f"https://dev.to/{data['username']}",
+                "display_name": str(data.get("name") or data["username"]),
+                "bio": str(data.get("summary") or ""),
+                "avatar_url": str(data.get("profile_image") or ""),
+                "outbound_links": links,
+            }
+        if plat == "keybase" and isinstance(data, dict) and isinstance(data.get("them"), list) and data["them"]:
+            u = data["them"][0]
+            if not isinstance(u, dict):
+                return None
+            prof = u.get("profile") if isinstance(u.get("profile"), dict) else {}
+            return {
+                "platform": plat,
+                "url": f"https://keybase.io/{handle}",
+                "display_name": str(prof.get("full_name") or handle),
+                "bio": str(prof.get("bio") or ""),
+                "avatar_url": "",
+                "outbound_links": [],
+            }
+        if plat == "hackernews" and isinstance(data, dict) and data.get("id"):
+            return {
+                "platform": plat,
+                "url": f"https://news.ycombinator.com/user?id={data['id']}",
+                "display_name": str(data["id"]),
+                "bio": str(data.get("about") or "")[:300],
+                "avatar_url": "",
+                "outbound_links": [],
+            }
+        return None
+
+    low = text.lower()
+    if plat == "telegram" and "tgme_channel_info_header_title" not in text and "tgme_page_title" not in text:
+        return None
+    if plat == "steam" and "specified profile could not be found" in low:
+        return None
+    ext = _HtmlExtractor(max_chars=1200)
+    with contextlib.suppress(ValueError):
+        ext.feed(text)
+    title = ext.title.strip() or ext.meta.get("og:title", "")
+    if plat in ("habr", "medium", "pypi") and ("404" in title or "page not found" in title.lower()):
+        return None
+    return {
+        "platform": plat,
+        "url": url,
+        "display_name": title[:160] or handle,
+        "bio": ext.meta.get("og:description") or ext.meta.get("description") or ext.text()[:300],
+        "avatar_url": ext.meta.get("og:image", ""),
+        "outbound_links": ext.links[:15],
+    }
+
+
+async def collect_username_enum(
+    handle: str,
+    graph: OsintGraph,
+    session,
+    *,
+    platforms: list[str] | None = None,
+    use_cli: bool = False,
+    opsec: str = "passive",
+    scope: str = "",
+    max_hops: int = DEFAULT_MAX_HOPS,
+    root: Path | None = None,
+    case: str | None = None,
+    fetch_fn=None,
+) -> dict:
+    """Concurrently probe major public platforms (and optional maigret/sherlock CLI) for handle."""
+    if err := check_opsec("username_enum", opsec, target=handle, scope=scope):
+        return _fail(err, err)
+    raw_q = handle.strip()
+    h = raw_q.lstrip("@")
+    if not h or "/" in h or " " in h:
+        return _fail(f"invalid handle for username_enum: {handle!r}")
+    seed_id, seed_hop, perr = _seed_and_check(graph, "username", h, max_hops)
+    if seed_id is None:
+        return _fail(perr, perr)
+    if raw_q != h:
+        graph.add_entity("username", h, hop=seed_hop, attrs={"aliases": [raw_q]})
+
+    wanted = {p.lower() for p in platforms} if platforms else None
+    targets = [row for row in _ENUM_PLATFORMS if wanted is None or row[0] in wanted]
+    sem = asyncio.Semaphore(6)
+
+    async def probe(plat: str, tmpl: str, kind: str) -> dict | None:
+        url = tmpl.format(h=quote(h))
+        headers = {"Accept": "application/json"} if kind == "json" else {}
+        async with sem:
+            try:
+                raw, status, _ = await _cached_fetch(
+                    url, session, fetch_fn=fetch_fn, cache_dir=_cache_dir(root), headers=headers, timeout=10.0,
+                )
+            except (aiohttp.ClientError, TimeoutError, OSError):
+                return None
+        return _parse_platform_hit(plat, url, kind, status, raw, h)
+
+    hits = [r for r in await asyncio.gather(*(probe(p, u, k) for p, u, k in targets)) if r is not None]
+
+    # Optional local maigret/sherlock CLI supplement when installed and not mocked
+    if use_cli and fetch_fn is None:
+        if bin_path := (shutil.which("maigret") or shutil.which("sherlock")):
+            tool_name = Path(bin_path).name
+            cmd = [bin_path, h, "--print-found", "--no-color"] if "sherlock" in tool_name else [bin_path, h, "--no-progressbar"]
+            with contextlib.suppress(OSError, asyncio.TimeoutError):
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                )
+                out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=45)
+                known = {hit["url"] for hit in hits}
+                for m in re.findall(r"https?://[^\s)\"'>]+", out_b.decode("utf-8", errors="replace")):
+                    if m not in known:
+                        known.add(m)
+                        hits.append({
+                            "platform": (urlsplit(m).hostname or tool_name).removeprefix("www."),
+                            "url": m, "display_name": h, "bio": f"found via {tool_name}",
+                            "avatar_url": "", "outbound_links": [],
+                        })
+
+    ev = save_evidence(
+        json.dumps({"handle": h, "hits": hits}, ensure_ascii=False),
+        source_family="profile_enum",
+        tier="primary",
+        url=f"osint://username_enum/{quote(h)}",
+        ext="json",
+        root=root,
+        case=case or graph.case,
+    )
+
+    added_e = added_r = 0
+    lines: list[str] = []
+    for hit in hits:
+        plat = str(hit["platform"])
+        prof_val = f"{plat}:{h.lower()}"
+        pid, created = graph.add_entity(
+            "profile",
+            prof_val,
+            hop=seed_hop + 1,
+            attrs={
+                "url": hit["url"],
+                "display_name": hit.get("display_name", ""),
+                "bio": str(hit.get("bio") or "")[:300],
+                "avatar_url": hit.get("avatar_url", ""),
+            },
+        )
+        added_e += int(created)
+        graph.add_relation(
+            seed_id, pid, "has_profile", evidence_meta=ev, summary=f"{plat} profile {hit['url']}",
+        )
+        added_r += 1
+        clues = _extract_clues(str(hit.get("bio") or ""), list(hit.get("outbound_links") or []))
+        for link in list(hit.get("outbound_links") or [])[:10]:
+            dom = _clean_domain(urlsplit(link if "://" in link else f"https://{link}").hostname or "")
+            if dom:
+                did, d_cr = graph.add_entity("domain", dom, hop=seed_hop + 1)
+                added_e += int(d_cr)
+                graph.add_relation(pid, did, "links_to_domain", evidence_meta=ev, summary=f"{plat} link {dom}")
+                added_r += 1
+        for em in clues["emails"]:
+            eid, e_cr = graph.add_entity("email", em, hop=seed_hop + 1)
+            added_e += int(e_cr)
+            graph.add_relation(seed_id, eid, "uses_email", evidence_meta=ev, summary=f"{plat} bio email {em}")
+            added_r += 1
+        for mh in clues["handles"]:
+            if mh != h.lower():
+                hid, h_cr = graph.add_entity("username", mh, hop=seed_hop + 1)
+                added_e += int(h_cr)
+                graph.add_relation(seed_id, hid, "mentions_handle", evidence_meta=ev, summary=f"{plat} mentions @{mh}")
+                added_r += 1
+        bio_s = " ".join(str(hit.get("bio") or "").split())[:140]
+        lines.append(
+            f"- [{plat}] {hit['url']} | name={hit.get('display_name') or '-'}"
+            + (f" | bio={bio_s}" if bio_s else "")
+            + (f" | links={hit['outbound_links'][:4]}" if hit.get("outbound_links") else "")
+        )
+
+    return _ok(
+        f"username_enum({h}): {len(hits)}/{len(targets)} hits (+{added_e} entities)",
+        added_e,
+        added_r,
+        ev["sha256"],
+        detail="\n".join(lines) or "no matching public profiles found",
+    )
+
+
+class _DdgParser(HTMLParser):
+    """Parse DuckDuckGo HTML search results (title, unwrapped target URL, and snippet)."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: list[dict[str, str]] = []
+        self._cur: dict[str, str] | None = None
+        self._capture: str = ""
+        self._buf: list[str] = []
+
+    @staticmethod
+    def _unwrap(href: str) -> str:
+        if href.startswith("//"):
+            href = "https:" + href
+        if "duckduckgo.com/l/?" in href or href.startswith("/l/?"):
+            qs = parse_qs(urlsplit(href).query)
+            if uddg := qs.get("uddg"):
+                return uddg[0]
+        return href
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        amap = {k.lower(): (v or "") for k, v in attrs}
+        cls = amap.get("class", "")
+        if tag == "a" and "result__a" in cls:
+            if self._cur and self._cur.get("url"):
+                self.results.append(self._cur)
+            self._cur = {"url": self._unwrap(amap.get("href", "")), "title": "", "snippet": ""}
+            self._capture = "title"
+            self._buf = []
+        elif "result__snippet" in cls and self._cur is not None:
+            self._capture = "snippet"
+            self._buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._capture == "title" and tag == "a" and self._cur is not None:
+            self._cur["title"] = " ".join("".join(self._buf).split())
+            self._capture = ""
+        elif self._capture == "snippet" and tag in ("a", "div", "span") and self._cur is not None:
+            self._cur["snippet"] = " ".join("".join(self._buf).split())
+            self._capture = ""
+
+    def handle_data(self, data: str) -> None:
+        if self._capture:
+            self._buf.append(data)
+
+    def finalize(self) -> list[dict[str, str]]:
+        if self._cur and self._cur.get("url"):
+            self.results.append(self._cur)
+            self._cur = None
+        return [r for r in self.results if r["url"].startswith(("http://", "https://"))]
+
+
+async def collect_web_search(
+    query: str,
+    graph: OsintGraph,
+    session,
+    *,
+    max_results: int = 10,
+    opsec: str = "passive",
+    scope: str = "",
+    max_hops: int = DEFAULT_MAX_HOPS,
+    root: Path | None = None,
+    case: str | None = None,
+    fetch_fn=None,
+) -> dict:
+    """Run passive web search via DuckDuckGo HTML endpoint, cache raw HTML, and extract links/clues."""
+    if err := check_opsec("web_search", opsec, target=query, scope=scope):
+        return _fail(err, err)
+    q = query.strip()
+    if not q:
+        return _fail("empty search query")
+
+    url = f"https://html.duckduckgo.com/html/?q={quote(q)}"
+    try:
+        raw, status, _ = await _cached_fetch(url, session, fetch_fn=fetch_fn, cache_dir=_cache_dir(root))
+    except (aiohttp.ClientError, TimeoutError, OSError) as e:
+        return _fail(f"web_search network error: {e}")
+    if status >= 400:
+        return _fail(f"web_search HTTP {status}")
+
+    ev = save_evidence(raw, source_family="web_search", tier="secondary", url=url, ext="html", root=root, case=case or graph.case)
+    parser = _DdgParser()
+    with contextlib.suppress(ValueError):
+        parser.feed(raw.decode("utf-8", errors="replace"))
+    hits = parser.finalize()[: max(1, min(int(max_results), 25))]
+
+    seed_kind = "email" if _EMAIL_RE.fullmatch(q) else ("domain" if _clean_domain(q) else "query")
+    seed_id, _ = graph.add_entity(seed_kind, q, hop=0)
+
+    added_e = added_r = 0
+    lines: list[str] = []
+    for idx, hit in enumerate(hits, 1):
+        dom = _clean_domain(urlsplit(hit["url"]).hostname or "")
+        if dom:
+            did, d_cr = graph.add_entity("domain", dom, hop=1)
+            added_e += int(d_cr)
+            graph.add_relation(
+                seed_id, did, "mentioned_in",
+                attrs={"url": hit["url"], "title": hit["title"][:160]},
+                evidence_meta=ev,
+                summary=f"DuckDuckGo hit: {hit['url']}",
+            )
+            added_r += 1
+        clues = _extract_clues(f"{hit['title']} {hit['snippet']}", [hit["url"]])
+        for em in clues["emails"]:
+            eid, e_cr = graph.add_entity("email", em, hop=1)
+            added_e += int(e_cr)
+            graph.add_relation(seed_id, eid, "uses_email", evidence_meta=ev, summary=f"Search snippet email {em}")
+            added_r += 1
+        for mh in clues["handles"]:
+            hid, h_cr = graph.add_entity("username", mh, hop=1)
+            added_e += int(h_cr)
+            graph.add_relation(seed_id, hid, "mentions_handle", evidence_meta=ev, summary=f"Search snippet @{mh}")
+            added_r += 1
+        lines.append(f"[{idx}] {hit['title'] or '(no title)'}\n    {hit['url']}\n    {hit['snippet']}")
+
+    return _ok(
+        f"web_search({q!r}): {len(hits)} results (+{added_e} entities)",
+        added_e,
+        added_r,
+        ev["sha256"],
+        detail="\n".join(lines) or "no search results parsed",
+    )
+
+
+def _is_third_party_host(host: str) -> bool:
+    low = host.lower().rstrip(".")
+    return any(low == root or low.endswith(f".{root}") for root in THIRD_PARTY_READ_HOSTS)
+
+
+async def collect_fetch_page(
+    target_url: str,
+    graph: OsintGraph,
+    session,
+    *,
+    opsec: str = "passive",
+    scope: str = "",
+    max_hops: int = DEFAULT_MAX_HOPS,
+    root: Path | None = None,
+    case: str | None = None,
+    fetch_fn=None,
+) -> dict:
+    """Fetch a public webpage with SSRF/OPSEC checks, save SHA-256 evidence, and return clean text + clues."""
+    if err := check_opsec("fetch_page", opsec, target=target_url, scope=scope):
+        return _fail(err, err)
+    raw_u = target_url.strip()
+    url = raw_u if "://" in raw_u else f"https://{raw_u}"
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return _fail(f"invalid http(s) URL: {target_url!r}")
+    host = parts.hostname.lower().rstrip(".")
+
+    # SSRF protection: never allow loopback, private, link-local, or unspecified IP fetches
+    if host in ("localhost", "0.0.0.0"):
+        return _fail(f"blocked: SSRF guard disallows local host '{host}'")
+    with contextlib.suppress(ValueError):
+        ip = ipaddress.ip_address(host)
+        if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            return _fail(f"blocked: SSRF guard disallows non-public IP '{host}'")
+
+    # OPSEC enforcement: third-party platforms are passive; direct target domains require active + scope
+    if not _is_third_party_host(host):
+        if opsec != "active":
+            return _fail(
+                f"blocked by OPSEC mode ({opsec}): direct fetch of '{host}' requires '--opsec active' and --scope; "
+                "use web_search/wayback or 3rd-party platform URLs in passive mode"
+            )
+        if not scope.strip() or not _host_in_scope(host, scope):
+            return _fail(f"blocked: host '{host}' is outside authorized scope '{scope}'")
+
+    try:
+        raw, status, _ = await _cached_fetch(url, session, fetch_fn=fetch_fn, cache_dir=_cache_dir(root))
+    except (aiohttp.ClientError, TimeoutError, OSError) as e:
+        return _fail(f"fetch_page error: {e}")
+    if status >= 400:
+        return _fail(f"fetch_page HTTP {status} for {url}")
+
+    ev = save_evidence(raw, source_family="web_page", tier="primary", url=url, ext="html", root=root, case=case or graph.case)
+    html = raw.decode("utf-8", errors="replace")
+    ext = _HtmlExtractor(max_chars=3500)
+    with contextlib.suppress(ValueError):
+        ext.feed(html)
+    visible = ext.text()
+    clues = _extract_clues(visible + "\n" + html, ext.links)
+
+    clean_h = _clean_domain(host)
+    added_e = added_r = 0
+    if clean_h:
+        seed_id, seed_hop, perr = _seed_and_check(graph, "domain", clean_h, max_hops)
+        if seed_id is None:
+            seed_id, _ = graph.add_entity("domain", clean_h, hop=0)
+            seed_hop = 0
+        for link in ext.links[:15]:
+            ldom = _clean_domain(urlsplit(link).hostname or "")
+            if ldom and ldom != clean_h:
+                did, d_cr = graph.add_entity("domain", ldom, hop=seed_hop + 1)
+                added_e += int(d_cr)
+                graph.add_relation(seed_id, did, "links_to_domain", evidence_meta=ev, summary=f"Outbound link from {url}")
+                added_r += 1
+        for em in clues["emails"][:10]:
+            eid, e_cr = graph.add_entity("email", em, hop=seed_hop + 1)
+            added_e += int(e_cr)
+            graph.add_relation(seed_id, eid, "contains_email", evidence_meta=ev, summary=f"Page email on {url}")
+            added_r += 1
+        for mh in clues["handles"][:10]:
+            hid, h_cr = graph.add_entity("username", mh, hop=seed_hop + 1)
+            added_e += int(h_cr)
+            graph.add_relation(seed_id, hid, "mentions_handle", evidence_meta=ev, summary=f"Page mentions @{mh}")
+            added_r += 1
+        for tr in clues["trackers"][:10]:
+            tid, t_cr = graph.add_entity("tracker_id", tr, hop=seed_hop + 1)
+            added_e += int(t_cr)
+            graph.add_relation(seed_id, tid, "uses_tracker", evidence_meta=ev, summary=f"Page tracker on {url}")
+            added_r += 1
+
+    title = ext.title.strip() or ext.meta.get("og:title", "")
+    desc = ext.meta.get("description") or ext.meta.get("og:description") or ""
+    detail_lines = [
+        f"url: {url}",
+        f"title: {title or '-'}",
+        f"description: {desc or '-'}",
+        f"emails: {clues['emails'][:10]}",
+        f"handles: {clues['handles'][:12]}",
+        f"outbound_links: {ext.links[:15]}",
+        "--- page_text ---",
+        visible[:3500],
+    ]
+    return _ok(
+        f"fetch_page({url}): HTTP {status}, {len(ext.links)} links, {len(clues['handles'])} handles, {len(clues['emails'])} emails",
+        added_e,
+        added_r,
+        ev["sha256"],
+        detail="\n".join(detail_lines),
+    )
+
+
 async def collect(
     collector: str,
     target: str,
@@ -1163,14 +1911,25 @@ async def collect(
     session,
     *,
     kind: str = "user",
+    platforms: list[str] | None = None,
+    max_results: int = 10,
     opsec: str = "passive",
     scope: str = "",
     max_hops: int = DEFAULT_MAX_HOPS,
     root: Path | None = None,
+    case: str | None = None,
     fetch_fn=None,
 ) -> dict:
     """Dispatch an OSINT collector by name under OPSEC and hop-budget controls."""
-    common = dict(opsec=opsec, scope=scope, max_hops=max_hops, root=root)
+    common = dict(opsec=opsec, scope=scope, max_hops=max_hops, root=root, case=case)
+    if collector == "handle_variants":
+        return await collect_handle_variants(target, graph, session, **common)
+    if collector == "username_enum":
+        return await collect_username_enum(target, graph, session, platforms=platforms, fetch_fn=fetch_fn, **common)
+    if collector == "web_search":
+        return await collect_web_search(target, graph, session, max_results=max_results, fetch_fn=fetch_fn, **common)
+    if collector == "fetch_page":
+        return await collect_fetch_page(target, graph, session, fetch_fn=fetch_fn, **common)
     if collector == "crtsh":
         return await collect_crtsh(target, graph, session, fetch_fn=fetch_fn, **common)
     if collector == "wayback":

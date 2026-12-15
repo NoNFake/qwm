@@ -43,7 +43,8 @@ def sanitize_terminal(text: str) -> str:
 
 _PASSIVE_ALLOW = frozenset(
     {
-        "crt.sh", "web.archive.org", "api.github.com", "gitlab.com", "keys.openpgp.org",
+        "crt.sh", "web.archive.org", "api.github.com", "gitlab.com",
+        "keys.openpgp.org", "keyserver.ubuntu.com", "html.duckduckgo.com", "t.me",
         "gravatar.com", "www.gravatar.com", "localhost", "0.0.0.0",
     }
 )

@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .evidence import verify_evidence
-from .graph import OsintGraph
+from .graph import OsintGraph, case_slug
 
 
 def _safe_out(out_dir: Path, name: str) -> Path:
@@ -50,6 +50,7 @@ def export_markdown(
         "# OSINT Investigation Dossier",
         "",
         f"- **Generated (UTC):** `{now_utc}`",
+        f"- **Case:** `{graph.case}`",
         f"- **Target:** `{meta.get('target', '-')}`",
         f"- **Scope:** `{meta.get('scope', '-') or 'unset'}`",
         f"- **OPSEC Mode:** `{meta.get('opsec_mode', 'passive')}`",
@@ -196,18 +197,26 @@ def export_graphml(graph: OsintGraph, out_path: Path) -> Path:
     return out_path
 
 
-def export_all(graph: OsintGraph, out_dir: Path, *, root: Path | None = None) -> dict:
-    """Export Markdown dossier, JSON snapshot, and GraphML into out_dir."""
+def export_all(
+    graph: OsintGraph,
+    out_dir: Path,
+    *,
+    root: Path | None = None,
+    slug: str | None = None,
+) -> dict:
+    """Export per-case Markdown dossier, JSON snapshot, and GraphML into out_dir."""
     base_out = out_dir.resolve()
     base_out.mkdir(parents=True, exist_ok=True)
-    md_path = _safe_out(base_out, "osint_dossier.md")
-    json_path = _safe_out(base_out, "osint_graph.json")
-    graphml_path = _safe_out(base_out, "osint_graph.graphml")
+    cslug = case_slug(slug or graph.case or graph.get_meta("target") or "default")
+    md_path = _safe_out(base_out, f"osint_dossier_{cslug}.md")
+    json_path = _safe_out(base_out, f"osint_graph_{cslug}.json")
+    graphml_path = _safe_out(base_out, f"osint_graph_{cslug}.graphml")
     md_stats = export_markdown(graph, md_path, root=root, verify_hashes=True)
     export_json(graph, json_path)
     export_graphml(graph, graphml_path)
     return {
         **md_stats,
+        "case": cslug,
         "md": str(md_path),
         "json": str(json_path),
         "graphml": str(graphml_path),

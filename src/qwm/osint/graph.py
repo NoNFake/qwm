@@ -3,12 +3,44 @@ import contextlib
 import ipaddress
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_MAX_HOPS = 2
-_PERSON_KINDS = frozenset({"username", "email", "person", "pgp_key"})
+_PERSON_KINDS = frozenset({"username", "email", "person", "pgp_key", "profile"})
+_SAFE_SLUG_RE = re.compile(r"[^a-z0-9._-]+")
+
+
+def normalize_handle(raw: str) -> str:
+    """Normalize a username/handle selector by stripping whitespace and leading '@'."""
+    return raw.strip().lstrip("@").lower()
+
+
+def case_slug(target: str) -> str:
+    """Return a filesystem-safe, traversal-free lowercase slug for an OSINT case target."""
+    s = target.strip()
+    for prefix in ("https://", "http://"):
+        if s.lower().startswith(prefix):
+            s = s[len(prefix):]
+    s = s.lstrip("@").rstrip("/").lower()
+    s = _SAFE_SLUG_RE.sub("_", s)
+    while ".." in s:
+        s = s.replace("..", "_")
+    s = s.strip("._-")[:64].strip("._-")
+    return s if s and s not in (".", "..") else "default"
+
+
+def case_dir(case: str | None = None, root: Path | None = None) -> Path:
+    """Resolve the isolated case directory `.qwm/osint/<slug>` strictly inside `.qwm/osint`."""
+    base = (root or Path.cwd()).resolve()
+    slug = case_slug(case) if case else "default"
+    osint_root = (base / ".qwm" / "osint").resolve()
+    dest = (osint_root / slug).resolve()
+    if not dest.is_relative_to(osint_root):
+        raise ValueError(f"case path escapes .qwm/osint: {dest}")
+    return dest
 
 _PUBLIC_DNS = frozenset({"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9"})
 _CLOUDFLARE_NETS = tuple(
@@ -145,9 +177,11 @@ def detect_noise(kind: str, value: str, attrs: dict | None = None) -> str:
 class OsintGraph:
     """SQLite WAL graph for OSINT entities, relations, and Chain-of-Custody evidence."""
 
-    def __init__(self, db_path: Path | None = None, root: Path | None = None):
-        base = (root or Path.cwd()).resolve()
-        self.db_path = (db_path or (base / ".qwm" / "graph.db")).resolve()
+    def __init__(self, db_path: Path | None = None, root: Path | None = None, case: str | None = None):
+        self.root = (root or Path.cwd()).resolve()
+        self.case = case_slug(case) if case else "default"
+        self.case_path = case_dir(self.case, root=self.root)
+        self.db_path = (db_path or (self.case_path / "graph.db")).resolve()
         if self.db_path.is_symlink():
             raise OSError(f"refusing symlink database path: {self.db_path}")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -178,7 +212,9 @@ class OsintGraph:
         val = value.strip()
         if kind == "domain":
             return val.lower().rstrip(".")
-        if kind in ("email", "username", "ip", "asn", "tracker_id", "repo"):
+        if kind == "username":
+            return normalize_handle(val)
+        if kind in ("email", "ip", "asn", "tracker_id", "repo", "profile"):
             return val.lower()
         return val
 
