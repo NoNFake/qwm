@@ -436,7 +436,7 @@ async def collect_github(
     if err := check_opsec("github", opsec, target=query, scope=scope):
         return _fail(err, err)
     raw_q = query.strip()
-    q = raw_q.lstrip("@")
+    q = raw_q.lstrip("@").lower()
     if not q or "/" in q:
         return _fail(f"invalid GitHub handle: {query!r}")
     gh_kind = "org" if kind == "org" else "user"
@@ -1163,7 +1163,7 @@ async def collect_gitlab(
     if err := check_opsec("gitlab", opsec, target=query, scope=scope):
         return _fail(err, err)
     raw_q = query.strip()
-    q = raw_q.lstrip("@")
+    q = raw_q.lstrip("@").lower()
     if not q or "/" in q:
         return _fail(f"invalid GitLab handle: {query!r}")
     seed_id, seed_hop, perr = _seed_and_check(graph, "username", q, max_hops)
@@ -1555,7 +1555,7 @@ async def collect_username_enum(
     if err := check_opsec("username_enum", opsec, target=handle, scope=scope):
         return _fail(err, err)
     raw_q = handle.strip()
-    h = raw_q.lstrip("@")
+    h = raw_q.lstrip("@").lower()
     if not h or "/" in h or " " in h:
         return _fail(f"invalid handle for username_enum: {handle!r}")
     seed_id, seed_hop, perr = _seed_and_check(graph, "username", h, max_hops)

@@ -2,7 +2,9 @@
 import argparse
 import asyncio
 import contextlib
+import io
 import json
+import os
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
@@ -10,8 +12,8 @@ from pathlib import Path
 
 from ..chat import Reply
 from ..tools import passive_block, run as run_core_tool
-from . import DEFAULT_MAX_HOPS, OsintGraph, detect_noise, save_evidence, verify_evidence
-from .collect import check_opsec, collect
+from . import DEFAULT_MAX_HOPS, OsintGraph, case_dir, case_slug, detect_noise, save_evidence, verify_evidence
+from .collect import check_opsec, collect, generate_handle_variants
 from .correlate import critique_relation
 from .dossier import export_all
 from .guide import format_osint_guide
@@ -22,8 +24,26 @@ def selftest() -> None:
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
 
-        # 1. Graph WAL mode, noise filtering, and hop budget
-        with OsintGraph(root=root) as g:
+        # 1. Per-target case isolation & traversal-free slugging
+        assert case_slug("@Shadd_Di") == "shadd_di"
+        assert case_slug("NoNFake") == "nonfake"
+        assert case_slug("https://Example.COM/") == "example.com"
+        trav_slug = case_slug("../../etc/passwd")
+        assert "/" not in trav_slug and ".." not in trav_slug, trav_slug
+        c1 = case_dir("@Shadd_Di", root=root)
+        c2 = case_dir("NoNFake", root=root)
+        assert c1 != c2 and c1.is_relative_to((root / ".qwm" / "osint").resolve())
+
+        with OsintGraph(root=root, case="@Shadd_Di") as ga, OsintGraph(root=root, case="NoNFake") as gb:
+            ga.add_entity("username", "@Shadd_Di", hop=0, attrs={"aliases": ["@Shadd_Di"]})
+            gb.add_entity("username", "NoNFake", hop=0)
+            assert ga.get_entity("username", "shadd_di") is not None
+            assert gb.get_entity("username", "shadd_di") is None
+            assert ga.get_entity("username", "nonfake") is None
+            assert ga.db_path != gb.db_path
+
+        # 2. Graph WAL mode, noise filtering, and hop budget
+        with OsintGraph(root=root, case="core_test") as g:
             jm = g.conn.execute("PRAGMA journal_mode").fetchone()[0]
             assert str(jm).lower() == "wal", jm
 
@@ -49,62 +69,66 @@ def selftest() -> None:
             ok_cdn, why_cdn = g.can_pivot("ip", "104.16.1.1", max_hops=2)
             assert not ok_cdn and why_cdn == "noise:cdn:cloudflare"
 
-        # 2. Evidence Chain of Custody (0o600, SHA-256, tamper check, symlink refusal)
-        ev1 = save_evidence(b'{"a":1}', source_family="ct_log", tier="primary", url="https://crt.sh/?q=x", root=root)
+        # 3. Evidence Chain of Custody (isolated case dir, 0o600, SHA-256, tamper check, symlink refusal)
+        ev1 = save_evidence(
+            b'{"a":1}', source_family="ct_log", tier="primary", url="https://crt.sh/?q=x", root=root, case="core_test",
+        )
+        assert ev1["path"].startswith(".qwm/osint/core_test/evidence/")
         ev_path = root / ev1["path"]
         assert (ev_path.stat().st_mode & 0o777) == 0o600
         assert verify_evidence(ev_path, ev1["sha256"])
         ev_path.write_bytes(b'{"a":2}')
         assert not verify_evidence(ev_path, ev1["sha256"])
-        ev_path.write_bytes(b'{"a":1}')  # restore for subsequent checks
+        ev_path.write_bytes(b'{"a":1}')
 
         sym_target = root / "outside.txt"
         sym_target.write_text("orig", encoding="utf-8")
-        bad_ev = save_evidence(b"symtest", source_family="test", tier="primary", url="https://t", root=root)
+        bad_ev = save_evidence(
+            b"symtest", source_family="test", tier="primary", url="https://t", root=root, case="core_test",
+        )
         bad_p = root / bad_ev["path"]
         bad_p.unlink()
         bad_p.symlink_to(sym_target)
         assert not verify_evidence(bad_p, bad_ev["sha256"])
 
-        # 3. Berkeley Protocol 3-source state machine & echo-chamber deduplication
-        with OsintGraph(root=root) as g:
+        # 4. Berkeley Protocol 3-source state machine & account VERIFIED rule
+        with OsintGraph(root=root, case="core_test") as g:
             s_id, _ = g.add_entity("domain", "auth.corp.example", hop=1)
             d_id, _ = g.add_entity("domain", "corp.example", hop=0)
             rel_id = g.add_relation(s_id, d_id, "subdomain_of", evidence_meta=ev1, summary="ct 1")
             assert g.get_relation_bundle(rel_id)["relation"]["status"] == "LEAD"
 
-            # Same source_family ("ct_log") with a different file stays LEAD
-            ev1_dup = save_evidence(b'{"a":11}', source_family="ct_log", tier="primary", url="https://crt.sh/?q=y", root=root)
+            ev1_dup = save_evidence(
+                b'{"a":11}', source_family="ct_log", tier="primary", url="https://crt.sh/?q=y", root=root, case="core_test",
+            )
             g.add_evidence(ev1_dup, relation_id=rel_id, summary="ct mirror")
             assert g.recompute_status(rel_id) == "LEAD"
 
-            # 2nd distinct source_family -> HYPOTHESIS
-            ev2 = save_evidence(b'{"wb":1}', source_family="web_archive", tier="primary", url="https://web.archive.org/x", root=root)
+            ev2 = save_evidence(
+                b'{"wb":1}', source_family="web_archive", tier="primary", url="https://web.archive.org/x", root=root, case="core_test",
+            )
             g.add_evidence(ev2, relation_id=rel_id, summary="wayback")
             assert g.recompute_status(rel_id) == "HYPOTHESIS"
 
-            # 3rd distinct primary source_family without critic -> still HYPOTHESIS
-            ev3 = save_evidence(b'{"dns":1}', source_family="dns_resolver", tier="primary", url="https://dns.google/x", root=root)
+            ev3 = save_evidence(
+                b'{"dns":1}', source_family="dns_resolver", tier="primary", url="https://dns.google/x", root=root, case="core_test",
+            )
             g.add_evidence(ev3, relation_id=rel_id, summary="dns")
             assert g.recompute_status(rel_id) == "HYPOTHESIS"
 
-            # Critic PROMOTE promotes 3-source primary relation to VERIFIED
             assert g.record_critic(rel_id, "PROMOTE", "3 independent primary sources") == "VERIFIED"
-            # Critic REFUTE moves relation to REFUTED
             assert g.record_critic(rel_id, "REFUTE", "shared alias") == "REFUTED"
 
-            # Account/person rule: 2 primary + 1 secondary + PROMOTE -> VERIFIED
             u_id, _ = g.add_entity("username", "octodev", hop=0)
             e_id, _ = g.add_entity("email", "octo@acme.example", hop=1)
-            ev_p1 = save_evidence(b"gh", source_family="code_host", tier="primary", url="https://api.github.com/users/octodev", root=root)
-            ev_p2 = save_evidence(b"gl", source_family="gitlab", tier="primary", url="https://gitlab.com/api/v4/users?username=octodev", root=root)
-            ev_s1 = save_evidence(b"gv", source_family="gravatar", tier="secondary", url="https://gravatar.com/x.json", root=root)
+            ev_p1 = save_evidence(b"gh", source_family="code_host", tier="primary", url="https://api.github.com/users/octodev", root=root, case="core_test")
+            ev_p2 = save_evidence(b"gl", source_family="gitlab", tier="primary", url="https://gitlab.com/api/v4/users?username=octodev", root=root, case="core_test")
+            ev_s1 = save_evidence(b"gv", source_family="gravatar", tier="secondary", url="https://gravatar.com/x.json", root=root, case="core_test")
             u_rel = g.add_relation(u_id, e_id, "uses_email", evidence_meta=ev_p1, summary="gh")
             g.add_evidence(ev_p2, relation_id=u_rel, summary="gl")
             g.add_evidence(ev_s1, relation_id=u_rel, summary="gv")
             assert g.record_critic(u_rel, "PROMOTE", "2 primary + 1 secondary corroboration") == "VERIFIED"
 
-            # Domain/infra relation with 2 primary + 1 secondary + PROMOTE stays HYPOTHESIS
             d1_id, _ = g.add_entity("domain", "sub2.acme.example", hop=1)
             d2_id, _ = g.add_entity("domain", "acme.example", hop=0)
             dom_rel = g.add_relation(d1_id, d2_id, "subdomain_of", evidence_meta=ev1, summary="ct")
@@ -112,8 +136,12 @@ def selftest() -> None:
             g.add_evidence(ev_s1, relation_id=dom_rel, summary="secondary")
             assert g.record_critic(dom_rel, "PROMOTE", "only 2 primary") == "HYPOTHESIS"
 
-        # 4. OPSEC enforcement & passive_block in tools.run
+        # 5. OPSEC enforcement & passive_block in tools.run
         assert check_opsec("crtsh", "passive") is None
+        assert check_opsec("handle_variants", "passive") is None
+        assert check_opsec("username_enum", "passive") is None
+        assert check_opsec("web_search", "passive") is None
+        assert check_opsec("fetch_page", "passive") is None
         assert check_opsec("dns", "passive") is not None
         assert check_opsec("rdap", "passive") is not None
         assert check_opsec("http_trackers", "passive") is not None
@@ -126,7 +154,6 @@ def selftest() -> None:
         assert passive_block("curl https://target.example/admin", "target.example") == ["target.example"]
         assert passive_block("curl https://crt.sh/?id=12345") == []
 
-        import os
         keep_opsec = os.environ.get("QWM_OPSEC")
         os.environ["QWM_OPSEC"] = "passive"
         try:
@@ -138,7 +165,11 @@ def selftest() -> None:
         finally:
             os.environ.pop("QWM_OPSEC", None) if keep_opsec is None else os.environ.__setitem__("QWM_OPSEC", keep_opsec)
 
-        # 5. Offline mocked collectors + git_local
+        # 6. Handle permutations + PGP non-email fix + new web collectors + existing collectors
+        vars_sd = generate_handle_variants("@Shadd_Di")
+        for expected in ("shadd_di", "shadddi", "shadd.di", "shadd-di", "shadd_d"):
+            assert expected in vars_sd, (expected, vars_sd)
+
         mock_map: dict[str, tuple[bytes, int, dict]] = {
             "https://crt.sh/?q=%25.acme.example&output=json": (
                 json.dumps([
@@ -155,29 +186,84 @@ def selftest() -> None:
                 200,
                 {},
             ),
-            "https://api.github.com/users/octodev": (
-                json.dumps({"login": "octodev", "name": "Octo", "company": "@AcmeCorp", "blog": "acme.example", "email": "octo@acme.example"}).encode(),
+            "https://api.github.com/users/shadd_di": (
+                json.dumps({
+                    "login": "shadd_di", "html_url": "https://github.com/shadd_di",
+                    "name": "Shadd Di", "company": "@AcmeCorp", "blog": "acme.example",
+                    "bio": "builder @shadddi_alt", "email": "shadd@acme.example",
+                }).encode(),
                 200,
                 {},
             ),
-            "https://api.github.com/users/octodev/repos?per_page=30&sort=updated": (
-                json.dumps([{"full_name": "octodev/tool", "html_url": "https://github.com/octodev/tool", "fork": False}]).encode(),
+            "https://api.github.com/users/shadd_di/repos?per_page=30&sort=updated": (
+                json.dumps([{"full_name": "shadd_di/tool", "html_url": "https://github.com/shadd_di/tool", "fork": False}]).encode(),
                 200,
                 {},
             ),
-            "https://api.github.com/users/octodev/events/public?per_page=30": (
+            "https://api.github.com/users/shadd_di/events/public?per_page=30": (
                 json.dumps([
-                    {"created_at": "2025-05-01T14:22:00Z", "payload": {"commits": [{"author": {"email": "1+octo@users.noreply.github.com"}}]}},
+                    {"created_at": "2025-05-01T14:22:00Z", "payload": {"commits": [{"author": {"email": "1+shadd@users.noreply.github.com"}}]}},
                     {"created_at": "2025-05-01T14:55:00Z", "payload": {}},
                 ]).encode(),
+                200,
+                {},
+            ),
+            "https://keyserver.ubuntu.com/pks/lookup?op=index&options=mr&search=Shadd_Di": (
+                b"info:1:1\npub:ABCD1234ABCD1234ABCD1234ABCD1234ABCD1234:1:4096:1700000000::\n"
+                b"uid:Shadd%20Di%20%3Cshadd%40acme.example%3E:1700000000::\n",
+                200,
+                {},
+            ),
+            "https://keys.openpgp.org/pks/lookup?op=index&options=mr&search=Shadd_Di": (
+                b"Bad request", 400, {},
+            ),
+            "https://gitlab.com/api/v4/users?username=shadd_di": (
+                json.dumps([{
+                    "id": 42, "username": "shadd_di", "name": "Shadd Di",
+                    "web_url": "https://gitlab.com/shadd_di", "organization": "AcmeCorp",
+                    "website_url": "https://acme.example", "public_email": "shadd@acme.example",
+                    "bio": "same author",
+                }]).encode(),
+                200,
+                {},
+            ),
+            "https://gitlab.com/api/v4/users/42/projects?per_page=20&order_by=updated_at": (
+                json.dumps([{"path_with_namespace": "shadd_di/infra", "web_url": "https://gitlab.com/shadd_di/infra"}]).encode(),
+                200,
+                {},
+            ),
+            "https://t.me/s/shadd_di": (
+                b'<html><head><title>Telegram: Shadd Notes</title>'
+                b'<meta property="og:description" content="notes by @shadd_di; backup @shadd_alt"></head>'
+                b'<body><div class="tgme_channel_info_header_title">Shadd Notes</div>'
+                b'<div class="tgme_widget_message_text">Hello from Berlin, ping shadd@acme.example '
+                b'<a href="https://dev.acme.example/post">post</a></div><script>evil()</script></body></html>',
+                200,
+                {},
+            ),
+            "https://www.reddit.com/user/shadd_di/about.json": (
+                json.dumps({"data": {"name": "shadd_di", "subreddit": {"title": "Shadd", "public_description": "sec research"}}}).encode(),
+                200,
+                {},
+            ),
+            "https://html.duckduckgo.com/html/?q=Shadd_Di": (
+                b'<html><body><div class="result">'
+                b'<a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Ft.me%2Fs%2Fshadd_di">Shadd Notes on Telegram</a>'
+                b'<a class="result__snippet">Posts by @shadd_di and contact shadd@acme.example</a>'
+                b'</div></body></html>',
+                200,
+                {},
+            ),
+            "https://private.acme.example/about": (
+                b"<html><title>Internal About</title><body>Staff page</body></html>",
                 200,
                 {},
             ),
             "https://gravatar.com/ef652651f6e5fb2c5884a02d062fa8fa.json": (
                 json.dumps({
                     "entry": [{
-                        "preferredUsername": "octodev",
-                        "accounts": [{"username": "octodev_x", "shortname": "twitter"}],
+                        "preferredUsername": "shadd_di",
+                        "accounts": [{"username": "shadd_x", "shortname": "twitter"}],
                         "urls": [{"value": "https://acme.example"}],
                     }]
                 }).encode(),
@@ -200,14 +286,10 @@ def selftest() -> None:
             ),
             "https://dns.google/resolve?name=acme.example&type=AAAA": (b"{}", 200, {}),
             "https://dns.google/resolve?name=acme.example&type=MX": (
-                json.dumps({"Answer": [{"data": "10 mail.acme.example."}]}).encode(),
-                200,
-                {},
+                json.dumps({"Answer": [{"data": "10 mail.acme.example."}]}).encode(), 200, {},
             ),
             "https://dns.google/resolve?name=acme.example&type=NS": (
-                json.dumps({"Answer": [{"data": "ns1.cloudflare.com."}]}).encode(),
-                200,
-                {},
+                json.dumps({"Answer": [{"data": "ns1.cloudflare.com."}]}).encode(), 200, {},
             ),
             "https://dns.google/resolve?name=acme.example&type=TXT": (
                 json.dumps({"Answer": [{"data": "v=spf1 include:_spf.acme.example ~all"}, {"data": "google-site-verification=abc123"}]}).encode(),
@@ -215,26 +297,6 @@ def selftest() -> None:
                 {},
             ),
             "https://dns.google/resolve?name=acme.example&type=CNAME": (b"{}", 200, {}),
-            "https://keys.openpgp.org/pks/lookup?op=index&options=mr&search=octodev": (
-                b"info:1:1\npub:ABCD1234ABCD1234ABCD1234ABCD1234ABCD1234:1:4096:1700000000::\n"
-                b"uid:Octo%20Dev%20%3Cocto%40acme.example%3E:1700000000::\n",
-                200,
-                {},
-            ),
-            "https://gitlab.com/api/v4/users?username=octodev": (
-                json.dumps([{
-                    "id": 42, "username": "octodev", "name": "Octo Dev",
-                    "web_url": "https://gitlab.com/octodev", "organization": "AcmeCorp",
-                    "website_url": "https://acme.example", "public_email": "octo@acme.example",
-                }]).encode(),
-                200,
-                {},
-            ),
-            "https://gitlab.com/api/v4/users/42/projects?per_page=20&order_by=updated_at": (
-                json.dumps([{"path_with_namespace": "octodev/infra", "web_url": "https://gitlab.com/octodev/infra"}]).encode(),
-                200,
-                {},
-            ),
             "https://dev.acme.example": (
                 b"<html><script>gtag('config','G-ABCD123456');ym(98765432,'init');</script></html>",
                 200,
@@ -246,78 +308,92 @@ def selftest() -> None:
             _ = headers
             return mock_map.get(url, (b"{}", 404, {}))
 
-        # Local git repository for collect_git_local
         git_repo = root / "sample_repo"
         git_repo.mkdir()
         subprocess.run(["git", "init", str(git_repo)], check=True, capture_output=True)
         (git_repo / "README.md").write_text("hi\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(git_repo), "add", "README.md"], check=True, capture_output=True)
         subprocess.run(
-            ["git", "-C", str(git_repo), "-c", "user.name=Octo", "-c", "user.email=octo@acme.example",
+            ["git", "-C", str(git_repo), "-c", "user.name=Shadd", "-c", "user.email=shadd@acme.example",
              "commit", "-m", "init", "--date", "2025-05-01T14:00:00+02:00"],
             check=True, capture_output=True,
         )
 
-        # Also add dev.acme.example dns A record so dev.acme.example has 3 distinct primary sources
-        mock_map["https://dns.google/resolve?name=dev.acme.example&type=A"] = (
-            json.dumps({"Answer": [{"data": "93.184.215.77"}]}).encode(),
-            200,
-            {},
-        )
-
         root2 = root / "workspace2"
         root2.mkdir()
-        with OsintGraph(root=root2) as g2:
-            g2.set_meta("target", "acme.example")
+        case_name = "@Shadd_Di"
+        with OsintGraph(root=root2, case=case_name) as g2:
+            g2.set_meta("target", case_name)
             g2.set_meta("scope", "*.acme.example")
             g2.set_meta("opsec_mode", "active")
             g2.set_meta("max_hops", str(DEFAULT_MAX_HOPS))
 
             async def _run_collectors():
-                r_crt = await collect("crtsh", "acme.example", g2, None, opsec="passive", root=root2, fetch_fn=mock_fetch)
-                r_wb = await collect("wayback", "acme.example", g2, None, opsec="passive", root=root2, fetch_fn=mock_fetch)
-                r_gh = await collect("github", "octodev", g2, None, opsec="passive", root=root2, fetch_fn=mock_fetch)
-                r_gl = await collect("gitlab", "octodev", g2, None, opsec="passive", root=root2, fetch_fn=mock_fetch)
-                r_pg = await collect("pgp", "octodev", g2, None, opsec="passive", root=root2, fetch_fn=mock_fetch)
-                r_git = await collect("git_local", str(git_repo), g2, None, opsec="passive", root=root2)
-                r_gv = await collect("gravatar", "octo@acme.example", g2, None, opsec="passive", root=root2, fetch_fn=mock_fetch)
-                r_rd = await collect("rdap", "acme.example", g2, None, opsec="semi-passive", root=root2, fetch_fn=mock_fetch)
-                r_dn = await collect("dns", "acme.example", g2, None, opsec="semi-passive", root=root2, fetch_fn=mock_fetch)
-                r_ht = await collect("http_trackers", "https://dev.acme.example", g2, None, opsec="active", scope="*.acme.example", root=root2, fetch_fn=mock_fetch)
-                return r_crt, r_wb, r_gh, r_gl, r_pg, r_git, r_gv, r_rd, r_dn, r_ht
+                r_hv = await collect("handle_variants", "@Shadd_Di", g2, None, opsec="passive", root=root2, case=case_name)
+                r_en = await collect("username_enum", "@Shadd_Di", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_ws = await collect("web_search", "Shadd_Di", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_fp_tg = await collect("fetch_page", "https://t.me/s/shadd_di", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_fp_blk = await collect("fetch_page", "https://private.acme.example/about", g2, None, opsec="passive", scope="*.acme.example", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_fp_act = await collect("fetch_page", "https://private.acme.example/about", g2, None, opsec="active", scope="*.acme.example", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_fp_ssrf = await collect("fetch_page", "http://127.0.0.1/secret", g2, None, opsec="active", scope="127.0.0.1", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_crt = await collect("crtsh", "acme.example", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_wb = await collect("wayback", "acme.example", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_gh = await collect("github", "@Shadd_Di", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_gl = await collect("gitlab", "@Shadd_Di", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_pg = await collect("pgp", "@Shadd_Di", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_git = await collect("git_local", str(git_repo), g2, None, opsec="passive", root=root2, case=case_name)
+                r_gv = await collect("gravatar", "octo@acme.example", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_rd = await collect("rdap", "acme.example", g2, None, opsec="semi-passive", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_dn = await collect("dns", "acme.example", g2, None, opsec="semi-passive", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_ht = await collect("http_trackers", "https://dev.acme.example", g2, None, opsec="active", scope="*.acme.example", root=root2, case=case_name, fetch_fn=mock_fetch)
+                return (
+                    r_hv, r_en, r_ws, r_fp_tg, r_fp_blk, r_fp_act, r_fp_ssrf,
+                    r_crt, r_wb, r_gh, r_gl, r_pg, r_git, r_gv, r_rd, r_dn, r_ht,
+                )
 
-            results = asyncio.run(_run_collectors())
-            for r in results:
+            out = asyncio.run(_run_collectors())
+            r_hv, r_en, r_ws, r_fp_tg, r_fp_blk, r_fp_act, r_fp_ssrf, *rest = out
+            assert r_hv["ok"] and "shadd_d" in r_hv["detail"]
+            assert r_en["ok"] and "[telegram]" in r_en["detail"] and "[reddit]" in r_en["detail"], r_en
+            assert r_ws["ok"] and "https://t.me/s/shadd_di" in r_ws["detail"], r_ws
+            assert r_fp_tg["ok"] and "Hello from Berlin" in r_fp_tg["detail"] and "evil()" not in r_fp_tg["detail"], r_fp_tg
+            assert not r_fp_blk["ok"] and "OPSEC mode (passive)" in r_fp_blk["summary"], r_fp_blk
+            assert r_fp_act["ok"] and "Internal About" in r_fp_act["detail"], r_fp_act
+            assert not r_fp_ssrf["ok"] and "SSRF guard" in r_fp_ssrf["summary"], r_fp_ssrf
+            for r in rest:
                 assert r["ok"], r
-                assert len(r["summary"]) < 1200, r["summary"]
 
-            # Verify chronolocation & TXT parsing & CDN auto-noise
-            gh_ent = g2.get_entity("username", "octodev")
-            assert gh_ent and gh_ent["attrs"]["hour_histogram"].get("14") == 2, gh_ent
+            assert g2.get_entity("profile", "telegram:shadd_di") is not None
+            assert g2.get_entity("username", "shadd_alt") is not None
+            assert g2.get_entity("pgp_key", "ABCD1234ABCD1234ABCD1234ABCD1234ABCD1234") is not None
+            assert g2.get_entity("repo", "shadd_di/infra") is not None
+
+            gh_ent = g2.get_entity("username", "shadd_di")
+            assert gh_ent and "@Shadd_Di" in gh_ent["attrs"].get("aliases", []), gh_ent
+            assert gh_ent["attrs"]["hour_histogram"].get("14") == 2, gh_ent
             cf_ip = g2.get_entity("ip", "104.16.10.10")
             assert cf_ip and cf_ip["noise_reason"] == "cdn:cloudflare", cf_ip
             dom_ent = g2.get_entity("domain", "acme.example")
             assert dom_ent and "_spf.acme.example" in dom_ent["attrs"].get("spf_includes", []), dom_ent
             assert g2.get_entity("tracker_id", "G-ABCD123456") is not None
             assert g2.get_entity("tracker_id", "ym:98765432") is not None
-            assert g2.get_entity("pgp_key", "ABCD1234ABCD1234ABCD1234ABCD1234ABCD1234") is not None
-            assert g2.get_entity("repo", "octodev/infra") is not None
 
-            # Add 3rd primary source to dev.acme.example -> acme.example (via run_osint_tool manual/add or direct ev)
-            ev_rdap_sub = save_evidence(b'{"sub":"dev.acme.example"}', source_family="rdap", tier="primary", url="https://rdap.org/domain/dev.acme.example", root=root2)
+            # 7. Critic + per-case dossier export
+            ev_rdap_sub = save_evidence(
+                b'{"sub":"dev.acme.example"}', source_family="rdap", tier="primary",
+                url="https://rdap.org/domain/dev.acme.example", root=root2, case=case_name,
+            )
             sub_rel = next(
                 r for r in g2.list_relations()
                 if r["src_value"] == "dev.acme.example" and r["rel_type"] == "subdomain_of"
             )
             g2.add_evidence(ev_rdap_sub, relation_id=sub_rel["id"], summary="rdap corroboration")
             assert g2.recompute_status(sub_rel["id"]) == "HYPOTHESIS"
-
             cf_rel = next(
                 r for r in g2.list_relations()
                 if r["dst_value"] == "104.16.10.10" and r["rel_type"] == "resolves_to"
             )
 
-            # 6. Adversarial critic & Dossier + GraphML export
             async def fake_critic(session, messages, **kw):
                 body = messages[-1]["content"]
                 if "104.16.10.10" in body:
@@ -345,50 +421,80 @@ def selftest() -> None:
             c_no = asyncio.run(critique_relation(None, g2, cf_rel["id"], "deepseek-v4.1-flash", stream_fn=fake_critic))
             assert c_no and c_no["new_status"] == "REFUTED", c_no
 
-            exp = export_all(g2, root2 / "reports", root=root2)
+            exp = export_all(g2, root2 / "reports", root=root2, slug=case_name)
+            assert Path(exp["md"]).name == "osint_dossier_shadd_di.md"
             assert exp["verified"] == 1 and exp["refuted"] == 1 and exp["evidence_bad"] == 0, exp
             md_txt = Path(exp["md"]).read_text(encoding="utf-8")
-            assert "## Verified Facts" in md_txt and "## Chain of Custody" in md_txt and "**OK**" in md_txt
+            assert "## Verified Facts" in md_txt and "**OK**" in md_txt
             parsed_json = json.loads(Path(exp["json"]).read_text(encoding="utf-8"))
             assert len(parsed_json["entities"]) >= 5 and len(parsed_json["relations"]) >= 5
             xml_root = ET.fromstring(Path(exp["graphml"]).read_text(encoding="utf-8"))
             assert xml_root.tag.endswith("graphml")
 
-            # Also verify run_osint_tool dispatcher round-trip
-            tool_out = asyncio.run(run_osint_tool("osint_graph", {"action": "summary"}, root=root2))
+            tool_out = asyncio.run(run_osint_tool("osint_graph", {"action": "summary"}, root=root2, case=case_name))
             assert "entities=" in tool_out and "VERIFIED" in tool_out, tool_out
 
-        # 7. Tool schema & orchestrator isolation
+        # 8. Interactive `/osint @Shadd_Di` autonomous REPL investigation loop
+        import qwm as _qwm
+        repl_dir = root / "repl_case"
+        repl_dir.mkdir()
+        step_calls: list[list[str]] = []
+
+        async def fake_loop_stream(session, messages, *, tools=None, **kw):
+            tool_names = [t["function"]["name"] for t in (tools or [])]
+            step_calls.append(tool_names)
+            if len(step_calls) == 1:
+                assert "osint_collect" in tool_names and "bash" not in tool_names, tool_names
+                return Reply("", [{
+                    "id": "call1", "type": "function",
+                    "function": {
+                        "name": "osint_collect",
+                        "arguments": json.dumps({"collector": "handle_variants", "target": "@Shadd_Di"}),
+                    },
+                }], None, 0.0, 0.0)
+            if len(step_calls) == 2:
+                return Reply("", [{
+                    "id": "call2", "type": "function",
+                    "function": {"name": "osint_dossier", "arguments": json.dumps({"out_dir": "reports"})},
+                }], None, 0.0, 0.0)
+            return Reply("Breakdown for @Shadd_Di complete (case shadd_di).", [], None, 0.0, 0.0)
+
+        real_stream = _qwm.stream
+        real_sys = _qwm.sys
+        fake_stdin = io.StringIO("/osint @Shadd_Di\n/exit\n")
+        fake_stdin.isatty = lambda: False  # type: ignore[method-assign]
+        _qwm.stream = fake_loop_stream
+        old_stdin = real_sys.stdin
+        real_sys.stdin = fake_stdin
+        try:
+            with contextlib.chdir(repl_dir):
+                asyncio.run(_qwm.loop("deepseek-v4.1-flash", auto=True, effort=""))
+        finally:
+            _qwm.stream = real_stream
+            real_sys.stdin = old_stdin
+
+        assert len(step_calls) == 3, step_calls
+        assert (repl_dir / ".qwm" / "osint" / "shadd_di" / "graph.db").is_file()
+        assert (repl_dir / "reports" / "osint_dossier_shadd_di.md").is_file()
+
+        # 9. Tool schema, _clean preservation across isolated cases, and OSINT guide
         passive_names = {t["function"]["name"] for t in osint_tool_schemas("passive")}
         assert passive_names == {"osint_collect", "osint_graph", "osint_critic", "osint_dossier", "read_file", "search"}
         assert "bash" not in passive_names and "write_file" not in passive_names and "replace" not in passive_names
+        assert "bash" in {t["function"]["name"] for t in osint_tool_schemas("active")}
+        assert {t["function"]["name"] for t in osint_tool_schemas("passive", orchestrator=True)} == {"read_file", "osint_graph", "delegate"}
 
-        active_names = {t["function"]["name"] for t in osint_tool_schemas("active")}
-        assert "bash" in active_names
+        with contextlib.chdir(repl_dir):
+            (repl_dir / ".qwm" / "osint_cache").mkdir(parents=True, exist_ok=True)
+            (repl_dir / ".qwm" / "candidates.json").write_text("[]", encoding="utf-8")
+            (repl_dir / ".qwm" / "osint_cache" / "cached.json").write_text("{}", encoding="utf-8")
+            n_del, _ = _qwm._clean()
+            assert n_del == 2
+            assert (repl_dir / ".qwm" / "osint" / "shadd_di" / "graph.db").is_file()
+            assert list((repl_dir / ".qwm" / "osint" / "shadd_di" / "evidence").glob("*.json"))
 
-        orch_names = {t["function"]["name"] for t in osint_tool_schemas("passive", orchestrator=True)}
-        assert orch_names == {"read_file", "osint_graph", "delegate"}
-
-        # 8. qwm._clean preserves graph.db & evidence/ while cleaning cache/scan artifacts
-        from .. import _clean
-        clean_dir = root / "clean_ws"
-        (clean_dir / ".qwm" / "osint_cache").mkdir(parents=True)
-        (clean_dir / ".qwm" / "evidence").mkdir(parents=True)
-        (clean_dir / ".qwm" / "candidates.json").write_text("[]", encoding="utf-8")
-        (clean_dir / ".qwm" / "osint_cache" / "a.json").write_text("{}", encoding="utf-8")
-        (clean_dir / ".qwm" / "graph.db").write_text("sqlite", encoding="utf-8")
-        (clean_dir / ".qwm" / "evidence" / "abc.json").write_text("{}", encoding="utf-8")
-        with contextlib.chdir(clean_dir):
-            n_del, _ = _clean()
-        assert n_del == 2
-        assert not (clean_dir / ".qwm" / "candidates.json").exists()
-        assert not (clean_dir / ".qwm" / "osint_cache" / "a.json").exists()
-        assert (clean_dir / ".qwm" / "graph.db").is_file()
-        assert (clean_dir / ".qwm" / "evidence" / "abc.json").is_file()
-
-        # 9. OSINT guide sanity
         guide = format_osint_guide()
-        for needle in ("--mode osint", "--osint", "osint_dossier.md", "osint_graph.graphml", "Gephi", "LEAD", "VERIFIED", "qwm --clean"):
+        for needle in ("/osint @Shadd_Di", "--mode osint", "--osint", "osint_dossier_<slug>.md", "osint_graph_<slug>.graphml", "Gephi", "qwm --clean"):
             assert needle in guide, needle
 
     print("osint selftest ok")

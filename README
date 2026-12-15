@@ -124,31 +124,40 @@ bwrap when available, network disabled, and API keys stripped). Each module has 
 
 OSINT mode
 ----------
+  qwm                                                     chat REPL: run `/osint @handle`
   qwm --osint-guide                                       print copy-pasteable guide and viewers
-  qwm --osint NoNFake --opsec passive                     headless passive check (no API key without --critic)
-  qwm --osint example.com --opsec semi-passive --scope "*.example.com" --critic
+  qwm --osint @Shadd_Di --opsec passive                   autonomous LLM investigation (falls back
+                                                          to deterministic collectors without API key)
+  qwm --osint example.com --opsec semi-passive --scope "*.example.com"
   qwm --mode osint --opsec passive --scope "*.example.com" --max-hops 2
 
-OSINT mode follows the Intelligence Cycle and Berkeley Protocol standards with three enforced
-OPSEC tiers:
+OSINT mode turns qwm into an interactive, LLM-driven investigator with per-target case isolation
+under `.qwm/osint/<slug>/` (`graph.db` + `evidence/`), following the Intelligence Cycle and
+Berkeley Protocol standards across three enforced OPSEC tiers:
 
-  passive        zero direct target contact (crtsh, wayback, github, gitlab, pgp, git_local, gravatar)
+  passive        zero direct target contact (handle_variants, username_enum, web_search,
+                 fetch_page on 3rd-party platforms, crtsh, wayback, github, gitlab, pgp,
+                 git_local, gravatar)
   semi-passive   adds standard public lookups (rdap, dns)
-  active         adds direct HTTP inspection (http_trackers) and enables bash, strictly inside --scope
+  active         adds direct HTTP inspection (http_trackers, direct fetch_page) and bash
+                 strictly inside --scope
 
 In passive and semi-passive modes, `bash`, `write_file`, and `replace` are removed from the
 model's tool schemas altogether (only OSINT tools plus read-only `read_file`/`search` remain), and
 `QWM_OPSEC=passive` also blocks non-passive network hosts in `tools.run`.
 
-Every collector stores raw immutable artifacts in `.qwm/evidence/<sha256>.*` (0o600), records
-entities/relations in SQLite WAL (`.qwm/graph.db`) within `--max-hops`, filters CDN/shared-infra/
-public-mail/noreply noise (`detect_noise`), and returns only compact summaries to the model.
+Every collector stores raw immutable artifacts in `.qwm/osint/<slug>/evidence/<sha256>.*` (0o600),
+normalizes `@handle` selectors (preserving raw aliases), records entities/relations in SQLite WAL
+(`.qwm/osint/<slug>/graph.db`) within `--max-hops`, filters CDN/shared-infra/public-mail/noreply
+noise (`detect_noise`), and lets the model read extracted profiles, search snippets, and web pages
+(`fetch_page`) to pivot on secondary anchors and link cross-platform accounts (`same_actor`).
 Relation status is computed deterministically by distinct `source_family`:
 `LEAD` (1 source), `HYPOTHESIS` (2 sources), `VERIFIED` (critic `PROMOTE` + 3 primary sources
 for infrastructure, or 2 primary + 1 secondary for accounts/people), or `REFUTED`.
 
-Deliverables are written to `reports/osint_dossier.md` (with SHA-256 Chain-of-Custody checks),
-`reports/osint_graph.json`, and `reports/osint_graph.graphml` (for Gephi/Maltego/Obsidian).
+Deliverables are exported per case to `reports/osint_dossier_<slug>.md` (with SHA-256
+Chain-of-Custody checks), `reports/osint_graph_<slug>.json`, and `reports/osint_graph_<slug>.graphml`
+(for Gephi/Maltego/Obsidian).
 
 Config files
 ------------
@@ -200,8 +209,9 @@ Chat commands
   /provider [url] [key]  set a custom provider; bare /provider asks for url and key
   /effort [level]     pick or set effort; bare /effort opens the list
   /scope [text]       show or set scope; /scope - clears it
+  /osint <target>     switch to OSINT mode, isolate case, and run autonomous investigation
   /opsec [mode]       show or switch OSINT OPSEC tier (passive | semi-passive | active)
-  /dossier [dir]      export OSINT dossier, JSON, and GraphML (default: reports)
+  /dossier [dir]      export current OSINT case dossier, JSON, and GraphML (default: reports)
   /osint-guide        print OSINT usage guide, examples, and result viewers
   /findings [note|clear]  show, append to, or clear .qwm/findings.md
   /orch               pick the main model, then the sub-agent; /orch off disables
@@ -308,13 +318,13 @@ Prompts & state
   prompt/*            top-level non-hidden files loaded into system prompt (system first)
   prompt/modes/*      optional mode prompts activated on demand (e.g. /fuck, --mode osint)
   .qwm/audit.jsonl    write_file, replace and bash audit log
-  .qwm/evidence/      full stdout logs (>500 chars) and SHA-256 OSINT evidence artifacts (kept by --clean)
-  .qwm/graph.db       SQLite WAL OSINT entity/relation graph (kept by --clean)
+  .qwm/evidence/      full stdout logs (>500 chars) from bash runs (kept by --clean)
+  .qwm/osint/<slug>/  per-target isolated OSINT case (`graph.db` and `evidence/`, kept by --clean)
   .qwm/osint_cache/   cached passive/semi-passive HTTP responses (removed by --clean)
   .qwm/findings.md    engagement notes kept across /compact and /handoff
   .qwm/sessions/      saved chat sessions
   .qwm/eval_*.json    evaluation reports; qwm --clean removes them with the scan files
-  reports/osint_*     exported Markdown dossier, JSON snapshot, and GraphML graph
+  reports/osint_*     per-case exported Markdown dossier, JSON snapshot, and GraphML graph
   ~/.cache/qwm/       models.dev, rating and update-check cache; not project state
 
 Limits
