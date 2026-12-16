@@ -973,6 +973,39 @@ def selftest() -> None:
     assert lines == ["│1 hello", "│2 world", "│1 partial", "│1 next", "│2 ial"], lines
     assert all(line.startswith(("│1 ", "│2 ")) for line in lines), lines
 
+    # _DelegateUI animates dots, buffers per-task output, and switches between inspect & overview
+    assert len(qwm._LAST_BG) == 2 and qwm._LAST_BG[0]["state"] == "done"
+    ui = qwm._DelegateUI(["first task", "second task"], tty=True)
+    ui_buf = io.StringIO()
+    with contextlib.redirect_stdout(ui_buf):
+        ui.set_state(1, "running")
+        ui.set_state(2, "running")
+        bars = []
+        for d in range(3):
+            ui.dots = d
+            bars.append(ui.format_bar())
+        assert ".  " in bars[0] and ".. " in bars[1] and "..." in bars[2], bars
+        assert "bg 2 running" in bars[0] and "[1-2 inspect]" in bars[0], bars[0]
+
+        ui.write_line(1, "alpha", "  │1 alpha")
+        ui.write_line(2, "beta", "  │2 beta")
+        assert ui.handle_key("1") is True
+        assert ui.inspect_idx == 1
+        assert "inspecting │1" in ui.format_bar()
+        ui.write_line(2, "hidden-while-inspecting", "  │2 hidden-while-inspecting")
+        ui.write_line(1, "gamma", "  │1 gamma")
+        during_inspect_1 = ui_buf.getvalue()
+        assert "hidden-while-inspecting" not in during_inspect_1, during_inspect_1
+        assert ui.handle_key("b") is True
+        assert ui.inspect_idx is None
+        assert ui.handle_key("2") is True
+        assert ui.handle_key("\x1b") is True
+        assert ui.inspect_idx is None
+    ui_out = re.sub(r"\x1b\[[0-9;]*m", "", ui_buf.getvalue())
+    assert "inspect │1" in ui_out and "│1 alpha" in ui_out and "│1 gamma" in ui_out, ui_out
+    assert "│2 hidden-while-inspecting" in ui_out, ui_out  # shown once switching to task 2
+    assert "overview" in ui_out, ui_out
+
     # a DSML call on the summary round is not run, and its markup never reaches the screen
     old_rounds, old_stream = qwm.MAX_ROUNDS, qwm.stream
     qwm.MAX_ROUNDS = 1
