@@ -17,7 +17,7 @@ def selftest() -> None:
         _usage_panel, _ver, confirm, loop,
     )
     from qwm import chat as _chat
-    from qwm.chat import Reply, _Wrap, _headers, _md_info, _norm_usage, _num_env, _to_responses, _usage_cost, _wrap_text, feed, stream
+    from qwm.chat import Reply, _DsmlFilter, _Wrap, _headers, _md_info, _norm_usage, _num_env, _to_responses, _usage_cost, _wrap_text, feed, stream
     from qwm.eval import check_case
     from qwm.tools import MAX_FILE as _mf, _read_text, out_of_scope, run as run_tool, safe, sanitize_terminal
 
@@ -996,6 +996,101 @@ def selftest() -> None:
         qwm.MAX_ROUNDS, qwm.stream = old_rounds, old_stream
     assert "DSML" not in buf.getvalue() and "tool call not run" in buf.getvalue(), buf.getvalue()
     assert "Thinking." in buf.getvalue() and msgs[-1]["content"] == "Thinking.", msgs[-1]
+
+    # _dsml() parses string="true"/"false" parameter attributes and skips empty invoke names
+    dsml_attrs = (
+        '<｜DSML｜ calls>'
+        '<｜DSML｜ invoke name="osint_graph">'
+        '<｜DSML｜ parameter name="action" string="true">relations</｜DSML｜ parameter>'
+        '<｜DSML｜ parameter name="limit" string="false">5</｜DSML｜ parameter>'
+        '</｜DSML｜ invoke>'
+        '<｜DSML｜ invoke name=""></｜DSML｜ invoke>'
+        '</｜DSML｜ calls>'
+    )
+    d_clean, d_calls = _dsml(dsml_attrs)
+    assert d_clean == "" and len(d_calls) == 1, (d_clean, d_calls)
+    assert d_calls[0]["function"]["name"] == "osint_graph"
+    assert json.loads(d_calls[0]["function"]["arguments"]) == {"action": "relations", "limit": 5}
+
+    # _DsmlFilter suppresses DSML across chunk splits, preserves normal '<', and isolates dim channels
+    out_chunks: list[tuple[str, bool]] = []
+    flt = _DsmlFilter(lambda s, dim=False: out_chunks.append((s, dim)))
+    flt.feed("hello <", False)
+    flt.feed('｜DSML｜ calls><｜DSML｜ invoke name="bash">...</｜DSML｜ calls>', False)
+    flt.flush()
+    assert "".join(s for s, dim in out_chunks if not dim) == "hello ", out_chunks
+
+    out_cmp: list[str] = []
+    flt2 = _DsmlFilter(lambda s, dim=False: out_cmp.append(s))
+    flt2.feed("a < b and c <", False)
+    flt2.flush()
+    assert "".join(out_cmp) == "a < b and c <", out_cmp
+
+    out_chan: list[tuple[str, bool]] = []
+    flt3 = _DsmlFilter(lambda s, dim=False: out_chan.append((s, dim)))
+    flt3.feed("think <｜DSML｜ calls>bad", True)
+    flt3.feed("normal answer", False)
+    flt3.flush()
+    assert "".join(s for s, dim in out_chan if dim) == "think "
+    assert "".join(s for s, dim in out_chan if not dim) == "normal answer"
+
+    # stream() aborts early on DSML repetition loop without emitting DSML, and turn() aborts cleanly
+    class _DsmlLoopResp:
+        status = 200
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        @property
+        def content(self):
+            async def gen():
+                yield b'data: {"choices":[{"delta":{"content":"intro "}}]}\n\n'
+                for i in range(6):
+                    blk = f'<｜DSML｜ calls><｜DSML｜ invoke name="bash"><｜DSML｜ parameter name="cmd" string="true">echo {i}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>'
+                    yield f"data: {json.dumps({'choices':[{'delta':{'content': blk}}]})}\n\n".encode()
+                yield b"data: [DONE]\n\n"
+            return gen()
+
+    class _DsmlLoopSess:
+        def post(self, *a, **k):
+            return _DsmlLoopResp()
+
+    old_k_dsml = os.environ.get("QWM_API_KEY")
+    old_resp_dsml = os.environ.get("QWM_RESPONSES")
+    os.environ["QWM_API_KEY"] = "test-k"
+    os.environ["QWM_RESPONSES"] = "0"
+    emitted_loop: list[str] = []
+    try:
+        r_loop = asyncio.run(stream(
+            _DsmlLoopSess(), [{"role": "user", "content": "hi"}],
+            sid="s", emit=lambda s, dim=False: emitted_loop.append(s),
+        ))
+    finally:
+        if old_k_dsml is None:
+            os.environ.pop("QWM_API_KEY", None)
+        else:
+            os.environ["QWM_API_KEY"] = old_k_dsml
+        if old_resp_dsml is None:
+            os.environ.pop("QWM_RESPONSES", None)
+        else:
+            os.environ["QWM_RESPONSES"] = old_resp_dsml
+    assert r_loop.incomplete == "dsml_loop", r_loop
+    assert "intro " in "".join(emitted_loop) and "DSML" not in "".join(emitted_loop), emitted_loop
+
+    tool_ran: list[str] = []
+    async def loop_abort_stream(session, messages, **kw):
+        return Reply("safe prefix\n" + dsml, [], None, 0.0, 0.0, incomplete="dsml_loop")
+    async def track_confirm(q: str) -> bool:
+        tool_ran.append(q)
+        return True
+    qwm.stream = loop_abort_stream
+    msgs_loop = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    buf_loop = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf_loop):
+            asyncio.run(qwm.turn(None, msgs_loop, "s", "m", {"cost": 0.0}, track_confirm))
+    finally:
+        qwm.stream = old_stream
+    assert not tool_ran and "aborted DSML repetition loop" in buf_loop.getvalue(), (tool_ran, buf_loop.getvalue())
+    assert not any("tool_calls" in m for m in msgs_loop), msgs_loop
 
     # MAX_ROUNDS defaults to 0 (no cap) when QWM_MAX_ROUNDS is unset
     if not os.getenv("QWM_MAX_ROUNDS"):
