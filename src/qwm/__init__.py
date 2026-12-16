@@ -284,7 +284,11 @@ _QUIET = False  # a confirmation owns the terminal: other tasks keep their outpu
 def _status(text: str) -> None:
     """A parent-level progress line; dropped while a confirmation prompt is open."""
     if not _QUIET:
+        if _BG_UI is not None:
+            _BG_UI.clear_bar()
         print(text)
+        if _BG_UI is not None:
+            _BG_UI.render_bar()
 
 
 def _bar(pct: float, cells: int = 10) -> str:
@@ -409,8 +413,8 @@ class _Prefixed:
     never interleave inside one line. While a confirmation prompt is open all tasks stay buffered.
     """
 
-    def __init__(self, tag: str):
-        self.tag, self.buf = tag, ""
+    def __init__(self, tag: str, on_line=None):
+        self.tag, self.buf, self.on_line = tag, "", on_line
 
     def __call__(self, text, dim: bool = False, end: str = "\n", **_) -> None:
         self.write(("\033[2m" + text + "\033[0m" if dim else text) + end)
@@ -420,11 +424,21 @@ class _Prefixed:
         if not _QUIET:
             self._lines()
 
+    def _emit_line(self, line: str) -> None:
+        tagged = f"\033[2m{self.tag}\033[0m{line}"
+        if self.on_line is not None:
+            self.on_line(line, tagged)
+        else:
+            sys.stdout.write(tagged + "\n")
+
     def _lines(self) -> None:
+        wrote = False
         while "\n" in self.buf:
             line, self.buf = self.buf.split("\n", 1)
-            sys.stdout.write(f"\033[2m{self.tag}\033[0m{line}\n")
-        sys.stdout.flush()
+            self._emit_line(line)
+            wrote = True
+        if wrote and self.on_line is None:
+            sys.stdout.flush()
 
     def release(self) -> None:
         self._lines()
@@ -436,9 +450,156 @@ class _Prefixed:
             return
         self._lines()
         if self.buf:  # a task ends mid-line: give the remainder its own tagged line
-            sys.stdout.write(f"\033[2m{self.tag}\033[0m{self.buf}\n")
+            self._emit_line(self.buf)
             self.buf = ""
+            if self.on_line is None:
+                sys.stdout.flush()
+
+
+class _DelegateUI:
+    """Animated bottom status bar and live per-task inspect view for parallel sub-agents."""
+
+    def __init__(self, task_list: list[str], *, tty: bool | None = None):
+        from collections import deque
+        self.total = len(task_list)
+        self.t0 = time.monotonic()
+        self.tty = sys.stdout.isatty() if tty is None else tty
+        self.dots = 0
+        self.bar_shown = False
+        self.inspect_idx: int | None = None
+        self._ticker: asyncio.Task | None = None
+        self.tasks = [
+            {
+                "idx": i,
+                "state": "queued",
+                "desc": " ".join(t.split())[:80],
+                "started": 0.0,
+                "ended": 0.0,
+                "lines": deque(maxlen=150),
+            }
+            for i, t in enumerate(task_list, 1)
+        ]
+
+    def start_ticker(self) -> None:
+        if self.tty and self._ticker is None:
+            self._ticker = asyncio.create_task(self._tick())
+
+    async def _tick(self) -> None:
+        while True:
+            await asyncio.sleep(0.4)
+            self.dots = (self.dots + 1) % 3
+            self.render_bar()
+
+    def clear_bar(self) -> None:
+        if self.tty and self.bar_shown:
+            sys.stdout.write("\r\033[K")
             sys.stdout.flush()
+            self.bar_shown = False
+
+    def _fit(self, text: str) -> str:
+        cols = shutil.get_terminal_size((96, 24)).columns
+        return text[: max(20, cols - 1)]
+
+    def format_bar(self) -> str:
+        dots = "." * (self.dots + 1) + " " * (2 - self.dots)
+        if self.inspect_idx is not None:
+            t = self.tasks[self.inspect_idx - 1]
+            st = t["state"]
+            base_t = t["started"] or self.t0
+            elapsed = int((t["ended"] or time.monotonic()) - base_t)
+            return self._fit(
+                f"👁 inspecting │{self.inspect_idx} ({st}, {elapsed}s){dots}  [0/b/Esc back · 1-{self.total} switch]"
+            )
+        running = [t["idx"] for t in self.tasks if t["state"] == "running"]
+        queued = sum(1 for t in self.tasks if t["state"] == "queued")
+        done = sum(1 for t in self.tasks if t["state"] in ("done", "error"))
+        if not running and not queued:
+            return ""
+        tags = " ".join(f"│{i}" for i in running)
+        q_s = f" · {queued} queued" if queued else ""
+        elapsed = int(time.monotonic() - self.t0)
+        return self._fit(
+            f"⏳ bg {len(running)} running [{tags}]{q_s} · {done}/{self.total} done · {elapsed}s{dots}  [1-{self.total} inspect]"
+        )
+
+    def render_bar(self) -> None:
+        if not self.tty or _QUIET:
+            return
+        bar = self.format_bar()
+        if not bar:
+            self.clear_bar()
+            return
+        sys.stdout.write(f"\r\033[K\033[2m{bar}\033[0m")
+        sys.stdout.flush()
+        self.bar_shown = True
+
+    def write_line(self, idx: int, raw_line: str, tagged_line: str) -> None:
+        self.tasks[idx - 1]["lines"].append(raw_line)
+        if _QUIET:
+            return
+        if self.inspect_idx is not None and self.inspect_idx != idx:
+            return
+        self.clear_bar()
+        sys.stdout.write(tagged_line + "\n")
+        sys.stdout.flush()
+        self.render_bar()
+
+    def set_state(self, idx: int, state: str) -> None:
+        t = self.tasks[idx - 1]
+        t["state"] = state
+        now = time.monotonic()
+        if state == "running" and not t["started"]:
+            t["started"] = now
+        elif state in ("done", "error"):
+            t["ended"] = now
+        self.render_bar()
+
+    def enter_inspect(self, idx: int) -> None:
+        if not 1 <= idx <= self.total:
+            return
+        self.clear_bar()
+        self.inspect_idx = idx
+        t = self.tasks[idx - 1]
+        sys.stdout.write(f"\n\033[2m── inspect │{idx} [{t['state']}] {t['desc']} ──\033[0m\n")
+        tail = list(t["lines"])[-25:]
+        if tail:
+            for ln in tail:
+                sys.stdout.write(f"\033[2m  │{idx} \033[0m{ln}\n")
+        else:
+            sys.stdout.write(f"\033[2m  │{idx} (waiting for output...)\033[0m\n")
+        sys.stdout.flush()
+        self.render_bar()
+
+    def exit_inspect(self) -> None:
+        if self.inspect_idx is None:
+            return
+        self.clear_bar()
+        self.inspect_idx = None
+        summary = " · ".join(f"│{t['idx']} {t['state']}" for t in self.tasks)
+        sys.stdout.write(f"\n\033[2m── overview ({summary}) ──\033[0m\n")
+        sys.stdout.flush()
+        self.render_bar()
+
+    def handle_key(self, ch: str) -> bool:
+        if ch in "12345" and 1 <= int(ch) <= self.total:
+            self.enter_inspect(int(ch))
+            return True
+        if self.inspect_idx is not None and ch in ("0", "b", "B", "q", "Q", "\x1b"):
+            self.exit_inspect()
+            return True
+        return False
+
+    async def close(self) -> None:
+        if self._ticker is not None:
+            self._ticker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._ticker
+            self._ticker = None
+        self.clear_bar()
+
+
+_BG_UI: _DelegateUI | None = None
+_LAST_BG: list[dict] = []
 
 
 async def _delegate(session, task, sid, model, stats, confirm_fn, messages, out=None) -> str:
@@ -467,6 +628,7 @@ async def _delegate(session, task, sid, model, stats, confirm_fn, messages, out=
 
 async def _delegate_many(session, tasks, sid, model, stats, confirm_fn, messages) -> str:
     """Run independent tasks on sub-agents at once; each task's output is tagged and line-atomic."""
+    global _BG_UI, _LAST_BG
     if len(tasks) == 1:
         return await _delegate(session, tasks[0], sid, model, stats, confirm_fn, messages)
     total, limit = len(tasks), min(_conc(), len(tasks))
@@ -475,13 +637,18 @@ async def _delegate_many(session, tasks, sid, model, stats, confirm_fn, messages
     writers: list[_Prefixed] = []
     sem = asyncio.Semaphore(limit)
     lock = asyncio.Lock()
+    ui = _DelegateUI(tasks)
+    _BG_UI = ui
     _status(f"\n\033[2m● Delegate  {total} tasks · parallel {limit}\033[0m")
+    ui.start_ticker()
+    ui.render_bar()
 
     async def one(i: int, task: str) -> None:
         nonlocal running
         async with sem:
             running += 1
-            out = _Prefixed(f"  │{i} ")
+            ui.set_state(i, "running")
+            out = _Prefixed(f"  │{i} ", on_line=lambda raw_l, tag_l: ui.write_line(i, raw_l, tag_l))
             writers.append(out)
             out(f"\033[2mstart · {running} running\033[0m")
 
@@ -489,6 +656,7 @@ async def _delegate_many(session, tasks, sid, model, stats, confirm_fn, messages
                 global _QUIET
                 async with lock:
                     out.flush()
+                    ui.clear_bar()
                     _QUIET = True
                     try:
                         return await confirm_fn(f"│{i} {question}")
@@ -496,20 +664,32 @@ async def _delegate_many(session, tasks, sid, model, stats, confirm_fn, messages
                         _QUIET = False
                         for writer in writers:
                             writer.release()
+                        ui.render_bar()
 
+            state = "done"
             try:
                 answers[i - 1] = await _delegate(session, task, sid, model, stats, confirm_one, messages, out)
             except Exception as e:  # one failed sub-agent must not cancel the others
+                state = "error"
                 answers[i - 1] = f"error: {e}"
                 out(f"error: {e}")
             finally:
                 out.flush()
                 running -= 1
-                out(f"\033[2mdone · {running} running\033[0m")
+                out(f"\033[2m{state} · {running} running\033[0m")
+                ui.set_state(i, state)
 
-    async with asyncio.TaskGroup() as tg:
-        for i, task in enumerate(tasks, 1):
-            tg.create_task(one(i, task))
+    try:
+        async with asyncio.TaskGroup() as tg:
+            for i, task in enumerate(tasks, 1):
+                tg.create_task(one(i, task))
+    finally:
+        await ui.close()
+        _BG_UI = None
+        _LAST_BG = [
+            {"idx": t["idx"], "state": t["state"], "desc": t["desc"], "lines": list(t["lines"])}
+            for t in ui.tasks
+        ]
     return "\n\n".join(f"[{i}] {answer}" for i, answer in enumerate(answers, 1))
 
 
@@ -702,6 +882,7 @@ COMMANDS = {
     "/osint-guide": "print OSINT usage guide, workflow, and result viewers",
     "/findings": "show, add, or clear engagement findings",
     "/orch": "pick the orchestrator and sub-agent models",
+    "/tasks": "inspect output from the last parallel sub-agent batch",
     "/session": "pick or load a saved session",
     "/auto": "toggle auto-approve for tools",
     "/usage": "context window fill, session tokens, cache hit, cost",
@@ -727,6 +908,7 @@ USAGE = {
     "/osint-guide": "/osint-guide        print OSINT usage guide, workflow, and result viewers",
     "/findings": "/findings [note|clear]  show, append to, or clear .qwm/findings.md",
     "/orch": "/orch                pick the main model, then the sub-agent; /orch off disables",
+    "/tasks": "/tasks [n]           show status of last parallel sub-agents or inspect task n",
     "/session": "/session [n|id]    load a saved session; bare /session opens the picker",
     "/auto": "/auto                 toggle tool auto-approve",
     "/usage": "/usage                context window fill, session tokens, cache hit, cost",
@@ -870,6 +1052,8 @@ def _complete_matches(text: str, models: list[dict], sessions: list[dict]) -> li
         opts = list(COMMANDS) + [c[1:] for c in COMMANDS]
     elif head == "/orch":
         opts = ["off"]
+    elif head == "/tasks":
+        opts = [str(t["idx"]) for t in _LAST_BG]
     elif head == "/fuck":
         opts = ["on", "off"]
     elif head == "/opsec":
@@ -1396,6 +1580,14 @@ async def loop(
         if stop and watch["task"] and not watch["task"].done():
             watch["stopped"] = True
             watch["task"].cancel()
+        elif _BG_UI is not None and not _QUIET:
+            if data == b"\x1b" and _BG_UI.handle_key("\x1b"):
+                return
+            left = ""
+            for ch in _typed(data):
+                if not _BG_UI.handle_key(ch):
+                    left += ch
+            watch["typed"] += left
         else:
             watch["typed"] += _typed(data)
 
@@ -1618,6 +1810,24 @@ async def loop(
             if stats["profile"] == "osint":
                 os.environ["QWM_OPSEC"] = arg
             print(f"opsec: {arg}")
+            return ""
+        if text == "/tasks" or text.startswith("/tasks "):
+            arg = text[6:].strip()
+            if not _LAST_BG:
+                print("tasks: no parallel sub-agent batch recorded yet")
+                return ""
+            if not arg:
+                for t in _LAST_BG:
+                    print(f"  │{t['idx']} [{t['state']}] {t['desc']} ({len(t['lines'])} lines)")
+                print("tasks: inspect one with /tasks <n>")
+                return ""
+            if not arg.isdigit() or not 1 <= int(arg) <= len(_LAST_BG):
+                print(f"tasks: invalid {arg!r}; use 1..{len(_LAST_BG)}")
+                return ""
+            t = _LAST_BG[int(arg) - 1]
+            print(f"── │{t['idx']} [{t['state']}] {t['desc']} ──")
+            for ln in t["lines"][-40:]:
+                print(f"  │{t['idx']} {ln}")
             return ""
         if text == "/osint":
             print(
