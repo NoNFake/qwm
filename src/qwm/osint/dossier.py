@@ -170,6 +170,15 @@ def export_markdown(
         f"- **Scope:** `{meta.get('scope', '-') or 'unset'}`",
         f"- **OPSEC Mode:** `{meta.get('opsec_mode', 'passive')}`",
         f"- **Max Hops:** `{meta.get('max_hops', '2')}`",
+    ]
+    if brief := (meta.get("operator_brief") or "").strip():
+        brief_lines = [ln.strip() for ln in brief.splitlines() if ln.strip()]
+        if len(brief_lines) == 1:
+            lines.append(f"- **Operator Brief (unverified hints):** {brief_lines[0]}")
+        elif brief_lines:
+            lines.append("- **Operator Brief (unverified hints):**")
+            lines.extend(f"  - {ln}" for ln in brief_lines)
+    lines += [
         "",
         "## Executive Summary",
         "",

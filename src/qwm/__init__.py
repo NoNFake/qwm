@@ -880,7 +880,8 @@ COMMANDS = {
     "/provider": "set a custom base URL and API key",
     "/effort": "pick or set reasoning effort",
     "/scope": "show or set authorized scope (<text>)",
-    "/osint": "start autonomous LLM-driven OSINT investigation on <target>",
+    "/osint": "start autonomous LLM-driven OSINT investigation on <target> [context]",
+    "/brief": "show, append, or clear case operator brief (unverified hints)",
     "/opsec": "show or set OSINT OPSEC mode (passive|semi-passive|active)",
     "/dossier": "export OSINT Markdown/JSON/GraphML dossier",
     "/osint-guide": "print OSINT usage guide, workflow, and result viewers",
@@ -906,7 +907,8 @@ USAGE = {
     "/provider": "/provider [url] [key]  set a custom provider; bare /provider asks for url and key",
     "/effort": "/effort [level]     pick or set low | medium | high | xhigh | max | off",
     "/scope": "/scope <text>        set authorized scope; /scope - clears it",
-    "/osint": "/osint <target>      switch to OSINT mode, isolate case, and investigate <target>",
+    "/osint": "/osint <target> [context]  switch to OSINT mode, isolate case, and investigate <target>",
+    "/brief": "/brief [text|clear]  show, append to, or clear operator_brief in current OSINT case",
     "/opsec": "/opsec [mode]        set passive | semi-passive | active OPSEC mode",
     "/dossier": "/dossier [dir]       export OSINT dossier, JSON, and GraphML (default: reports)",
     "/osint-guide": "/osint-guide        print OSINT usage guide, workflow, and result viewers",
@@ -1066,6 +1068,8 @@ def _complete_matches(text: str, models: list[dict], sessions: list[dict]) -> li
         opts = ["reports"]
     elif head == "/osint":
         opts = []
+    elif head == "/brief":
+        opts = ["clear"]
     elif head == "/findings":
         opts = ["clear"]
     else:
@@ -1362,6 +1366,21 @@ def _mascot(mode: str = "") -> tuple[str, str, str]:
     return top, f"( {eyes} )  ", paws
 
 
+def _parse_osint_args(raw: str) -> tuple[str, str]:
+    """Split `/osint` or `--osint` raw input into (target, context) with quote support and no shlex."""
+    s = (raw or "").strip()
+    if not s:
+        return "", ""
+    if s[0] in ('"', "'"):
+        q = s[0]
+        end = s.find(q, 1)
+        if end != -1:
+            return s[1:end].strip(), s[end + 1:].strip()
+        return s[1:].strip(), ""
+    parts = s.split(None, 1)
+    return parts[0], parts[1].strip() if len(parts) > 1 else ""
+
+
 def _detect_osint_target(target: str) -> tuple[str, str, str, str]:
     """Classify target into (kind, normalized_value, raw_target, case_slug)."""
     import ipaddress as _ipaddr
@@ -1385,6 +1404,7 @@ def _detect_osint_target(target: str) -> tuple[str, str, str, str]:
 def _init_osint_case(
     target: str,
     *,
+    context: str = "",
     opsec: str = "passive",
     scope: str = "",
     max_hops: int = DEFAULT_MAX_HOPS,
@@ -1392,7 +1412,9 @@ def _init_osint_case(
 ) -> tuple[str, str]:
     """Create isolated case `.qwm/osint/<slug>/graph.db`, seed hop-0 entity, and build investigation prompt."""
     from .osint import OsintGraph
-    kind, norm, raw_t, slug = _detect_osint_target(target)
+    parsed_target, parsed_ctx = _parse_osint_args(target)
+    extra_ctx = "\n".join(p for p in (parsed_ctx, context.strip()) if p)
+    kind, norm, raw_t, slug = _detect_osint_target(parsed_target)
     with OsintGraph(root=root, case=slug) as g:
         g.set_meta("target", raw_t)
         g.set_meta("case_slug", slug)
@@ -1401,24 +1423,32 @@ def _init_osint_case(
         g.set_meta("max_hops", str(max_hops))
         attrs = {"aliases": [raw_t]} if raw_t != norm else {}
         g.add_entity(kind, norm, hop=0, attrs=attrs)
+        brief_stored = g.append_operator_brief(extra_ctx) if extra_ctx else g.get_meta("operator_brief").strip()
 
+    brief_block = (
+        "Operator Brief (unverified hints - use to prioritize pivots, NOT as confirmed proof): "
+        f"{' ; '.join(ln.strip() for ln in brief_stored.splitlines() if ln.strip())}\n"
+        if brief_stored
+        else ""
+    )
     lead_hint = (
-        "1. Generate realistic handle variants (`handle_variants`), enumerate public profiles (`username_enum`), "
-        "search the web for mentions (`web_search`), and check `github`, `gitlab`, `pgp`.\n"
+        "1. Generate realistic handle variants (handle_variants), enumerate public profiles (username_enum), "
+        "search the web for mentions (web_search), and check github, gitlab, pgp.\n"
         if kind in ("username", "email")
-        else "1. Run passive discovery (`crtsh`, `wayback`, `web_search`) and, if allowed by OPSEC, `rdap` and `dns`.\n"
+        else "1. Run passive discovery (crtsh, wayback, web_search) and, if allowed by OPSEC, rdap and dns.\n"
     )
     prompt = (
-        f"Investigate target `{raw_t}` (type={kind}, normalized={norm}) in isolated case `{slug}` "
-        f"under OPSEC mode `{opsec}`, scope `{scope or 'unset'}`, max_hops={max_hops}.\n"
+        f"Investigate target {raw_t} (type={kind}, normalized={norm}) in isolated case {slug} "
+        f"under OPSEC mode {opsec}, scope {scope or 'unset'}, max_hops={max_hops}.\n"
+        f"{brief_block}"
         "Execute a multi-step autonomous investigation:\n"
         f"{lead_hint}"
-        "2. Use `fetch_page` to read promising profiles, Telegram public previews (`t.me/s/<handle>`), forum threads, "
+        "2. Use fetch_page to read promising profiles, Telegram public previews (t.me/s/<handle>), forum threads, "
         "and comments to gather secondary anchors (bio links, alternate handles, emails, timezones, recurring phrases).\n"
-        "3. Check `osint_graph(action='pivots')` and pivot on high-value non-noise clues within max_hops; merge "
-        "confirmed same-person accounts via `osint_graph(action='add_relation', rel_type='same_actor')` when 2+ anchors align.\n"
-        "4. Run `osint_critic` on candidate multi-source relations, export `osint_dossier`, and reply with a structured "
-        "human-readable investigative breakdown citing evidence URLs and SHA-256 prefixes."
+        "3. Check osint_graph(action='pivots') and pivot on high-value non-noise clues within max_hops; merge "
+        "confirmed same-person accounts via osint_graph(action='add_relation', rel_type='same_actor') when 2+ anchors align.\n"
+        "4. Run osint_critic on candidate multi-source relations, export osint_dossier, and reply with a structured "
+        "plain-text investigative breakdown citing evidence URLs and SHA-256 prefixes."
     )
     return slug, prompt
 
@@ -1473,19 +1503,25 @@ async def loop(
         base[:] = [{"role": "system", "content": _system(scope, mode_name)}] if SYSTEM else []
         messages[:] = list(base) + [m for m in messages if m.get("role") != "system"]
 
-    def activate_osint(target: str) -> str:
+    def activate_osint(raw: str) -> str:
         nonlocal mode_name
         stats["profile"] = "osint"
         mode_name = "osint"
         os.environ["QWM_OPSEC"] = stats["opsec"]
+        parsed_target, parsed_ctx = _parse_osint_args(raw)
         slug, auto_prompt = _init_osint_case(
-            target, opsec=stats["opsec"], scope=stats["scope"], max_hops=int(stats["max_hops"]),
+            parsed_target,
+            context=parsed_ctx,
+            opsec=stats["opsec"],
+            scope=stats["scope"],
+            max_hops=int(stats["max_hops"]),
         )
         stats["case"] = slug
         sync_system()
+        brief_note = " · brief saved" if parsed_ctx else ""
         print(
             f"osint case: {slug} · .qwm/osint/{slug}/graph.db · "
-            f"opsec {stats['opsec']} · hops {stats['max_hops']}"
+            f"opsec {stats['opsec']} · hops {stats['max_hops']}{brief_note}"
         )
         return auto_prompt
 
@@ -1840,11 +1876,29 @@ async def loop(
             )
             return ""
         if text.startswith("/osint "):
-            target = text[7:].strip()
-            if not target:
-                print("osint: usage /osint <target>")
+            parsed_target, _ = _parse_osint_args(text[7:])
+            if not parsed_target:
+                print("osint: usage /osint <target> [context]")
                 return ""
-            pending_prompt.append(activate_osint(target))
+            pending_prompt.append(activate_osint(text[7:].strip()))
+            return ""
+        if text == "/brief" or text.startswith("/brief "):
+            case_name = stats.get("case") or ("default" if stats["profile"] == "osint" else "")
+            if not case_name:
+                print("brief: switch to OSINT mode first (/osint <target>)")
+                return ""
+            from .osint import OsintGraph
+            with OsintGraph(case=case_name) as g:
+                if text == "/brief":
+                    print(g.get_meta("operator_brief").strip() or "brief: empty; add with /brief <text>")
+                else:
+                    arg = text[7:].strip()
+                    if arg.lower() in ("-", "clear"):
+                        g.clear_operator_brief()
+                        print("brief: cleared")
+                    elif arg:
+                        g.append_operator_brief(arg)
+                        print("brief: saved (unverified hint in graph.db)")
             return ""
         if text == "/dossier" or text.startswith("/dossier "):
             arg = text[8:].strip() or "reports"
@@ -2138,8 +2192,9 @@ async def _osint_pipeline(
 
     scope = (scope or os.getenv("QWM_SCOPE", "")).strip()
     os.environ["QWM_OPSEC"] = opsec
-    kind, norm, raw_t, slug = _detect_osint_target(target)
-    _init_osint_case(raw_t, opsec=opsec, scope=scope, max_hops=max_hops)
+    parsed_target, parsed_ctx = _parse_osint_args(target)
+    kind, norm, raw_t, slug = _detect_osint_target(parsed_target)
+    _init_osint_case(raw_t, context=parsed_ctx, opsec=opsec, scope=scope, max_hops=max_hops)
 
     collectors: list[str]
     if kind == "ip":
