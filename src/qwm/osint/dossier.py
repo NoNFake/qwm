@@ -1,10 +1,17 @@
 """OSINT dossier and graph export (Markdown with Chain-of-Custody verification, JSON, GraphML)."""
+import contextlib
 import json
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
-from .collect import _is_boilerplate_domain, _is_generic_pgp_query, _is_public_platform_domain
+from .collect import (
+    _is_boilerplate_domain,
+    _is_generic_pgp_query,
+    _is_person_blocked_infra_domain,
+    _is_public_platform_domain,
+)
 from .evidence import verify_evidence
 from .graph import OsintGraph, case_slug
 
@@ -17,15 +24,16 @@ def _safe_out(out_dir: Path, name: str) -> Path:
     return dest
 
 
-_CLUSTER_BASE_EDGES = frozenset({"same_actor", "alias_of", "same_avatar", "has_profile", "pgp_uid"})
+_CLUSTER_BASE_EDGES = frozenset(
+    {"same_actor", "alias_of", "same_avatar", "same_channel_owner", "has_profile", "pgp_uid"}
+)
 _CLUSTER_VERIFIED_EDGES = _CLUSTER_BASE_EDGES | frozenset({"links_to_handle"})
-_LEAD_CLUSTER_EDGES = frozenset({"has_profile", "same_avatar", "pgp_uid"})
 _IDENTITY_EDGES = _CLUSTER_VERIFIED_EDGES
 _STATUS_RANK = {"REFUTED": 0, "LEAD": 1, "HYPOTHESIS": 2, "VERIFIED": 3}
 
 _SERP_DIRECTORY_DOMAINS = frozenset(
     {
-        "duckduckgo.com", "google.com", "bing.com", "yahoo.com", "yandex.ru", "yandex.com",
+        "duckduckgo.com", "google.com", "bing.com", "mojeek.com", "yahoo.com", "yandex.ru", "yandex.com",
         "wikipedia.org", "wikidata.org", "facebook.com", "instagram.com", "tiktok.com",
         "pinterest.com", "x.com", "twitter.com", "amazon.com", "yelp.com", "yellowpages.com",
         "whitepages.com", "spokeo.com", "beenverified.com", "radaris.com", "truepeoplesearch.com",
@@ -47,9 +55,25 @@ def _is_serp_directory_domain(dom: str) -> bool:
     )
 
 
-_BARRIER_KINDS = frozenset({"username", "query", "domain", "tracker_id"})
-_DIRECT_PROFILE_MERGE_EDGES = frozenset({"same_actor", "alias_of", "same_avatar"})
+_NON_ACTOR_KINDS = frozenset({"domain", "query", "cidr", "ip", "service", "tracker_id", "geo", "device"})
+
+
+def _reverse_image_links(image_url: str) -> dict[str, str]:
+    """Build one-click Yandex Images, Google Lens, and TinEye reverse-search URLs for a public image URL."""
+    enc = quote(image_url.strip(), safe="")
+    return {
+        "yandex": f"https://yandex.com/images/search?rpt=imageview&url={enc}",
+        "google_lens": f"https://lens.google.com/uploadbyurl?url={enc}",
+        "tineye": f"https://tineye.com/search?url={enc}",
+    }
+_BARRIER_KINDS = _NON_ACTOR_KINDS | frozenset({"username"})
+_DIRECT_PROFILE_MERGE_EDGES = frozenset({"same_actor", "alias_of", "same_avatar", "same_channel_owner"})
 _VERIFIED_SHARED_ANCHOR_EDGES = frozenset({"uses_email", "has_pgp_key", "pgp_uid", "pgp_uid_email"})
+_PROFILE_ATTACH_EDGES = frozenset({"same_actor", "alias_of", "same_channel_owner"})
+_SOCIAL_CIRCLE_RELS = frozenset({"associate_of", "friend_of", "co_admin_of", "replied_to", "links_to_handle", "mentions_handle"})
+_INFRA_NOISE_RELS = frozenset(
+    {"subdomain_of", "ns_for", "mx_for", "caa_allows", "spf_includes", "spf_allows", "resolves_to", "ptr_for", "srv_target"}
+)
 
 
 def build_actor_clusters(
@@ -66,7 +90,7 @@ def build_actor_clusters(
     generic_pgp_seeds: set[int] = set()
     for eid, e in ent_by_id.items():
         k, v = str(e["kind"]), str(e["value"])
-        if e.get("noise_reason") or k == "query" or (k == "domain" and _is_platform_or_noise_domain(v)):
+        if e.get("noise_reason") or k in _NON_ACTOR_KINDS or (k == "domain" and _is_platform_or_noise_domain(v)):
             excluded_ids.add(eid)
         if k == "username" and _is_generic_pgp_query(v):
             generic_pgp_seeds.add(eid)
@@ -74,6 +98,7 @@ def build_actor_clusters(
     adj_rels: dict[int, list[dict]] = {}
     refuted_pairs: set[tuple[int, int]] = set()
     verified_node_ids: set[int] = set()
+    corroborated_node_ids: set[int] = set()
     pgp_uid_counts: dict[int, int] = {}
     has_verified_id_edge: set[int] = set()
     for r in rlist:
@@ -84,9 +109,11 @@ def build_actor_clusters(
         rt = str(r.get("rel_type") or "")
         if st == "REFUTED":
             refuted_pairs.add((min(s_id, d_id), max(s_id, d_id)))
-        elif st == "VERIFIED" and rt in _IDENTITY_EDGES:
-            verified_node_ids.update((s_id, d_id))
-            has_verified_id_edge.update((s_id, d_id))
+        elif st in ("HYPOTHESIS", "VERIFIED") and rt in _IDENTITY_EDGES:
+            corroborated_node_ids.update((s_id, d_id))
+            if st == "VERIFIED":
+                verified_node_ids.update((s_id, d_id))
+                has_verified_id_edge.update((s_id, d_id))
         if rt in ("pgp_uid", "pgp_uid_email"):
             pgp_uid_counts[s_id] = pgp_uid_counts.get(s_id, 0) + 1
             pgp_uid_counts[d_id] = pgp_uid_counts.get(d_id, 0) + 1
@@ -109,11 +136,18 @@ def build_actor_clusters(
 
     refuted_only_ids: set[int] = set()
     for r in rlist:
-        if r.get("status") != "REFUTED" or r.get("rel_type") not in _IDENTITY_EDGES:
+        rt = str(r.get("rel_type") or "")
+        if r.get("status") != "REFUTED" or rt not in _IDENTITY_EDGES:
             continue
         for nid in (int(r["src_id"]), int(r["dst_id"])):
             ne = ent_by_id.get(nid)
-            if ne and int(ne["hop"]) != 0 and nid not in verified_node_ids:
+            if not ne:
+                continue
+            if rt == "has_profile" and nid == int(r["dst_id"]) and nid not in verified_node_ids:
+                refuted_only_ids.add(nid)
+            elif ne["kind"] == "profile" and nid not in corroborated_node_ids:
+                refuted_only_ids.add(nid)
+            elif int(ne["hop"]) != 0 and nid not in corroborated_node_ids:
                 refuted_only_ids.add(nid)
 
     blocked_ids = excluded_ids | bulk_pgp_nodes | refuted_only_ids
@@ -170,7 +204,7 @@ def build_actor_clusters(
     raw_target = graph.get_meta("target", "").strip().lstrip("@")
     raw_target_low = raw_target.lower()
     clusters: list[dict] = []
-    attached_all_users: set[int] = set()
+    claimed_users: set[int] = set()
 
     def _collect_group(members: list[dict], *, root_id: int) -> dict | None:
         member_ids = {int(m["id"]) for m in members}
@@ -178,9 +212,16 @@ def build_actor_clusters(
         profiles: set[str] = set()
         names: set[str] = set()
         name_candidates: list[tuple[int, int, str]] = []
+        bios: list[str] = []
         locations: set[str] = set()
+        past_locations: set[str] = set()
+        education_work: set[str] = set()
         timezones: set[str] = set()
+        hour_counts: dict[str, int] = {}
         emails: set[str] = set()
+        phones: set[str] = set()
+        bio_links: set[str] = set()
+        pgp_keys: set[str] = set()
         domains: set[str] = set()
         best_status = "LEAD"
 
@@ -196,15 +237,41 @@ def build_actor_clusters(
                     handles.add(v.split(":", 1)[1].lower())
             elif k == "email":
                 emails.add(v)
-            elif k == "domain" and not _is_platform_or_noise_domain(v):
-                domains.add(v)
+            elif k == "phone":
+                phones.add(v)
+            elif k == "pgp_key":
+                pgp_keys.add(v)
             if nm := str(attrs.get("name") or attrs.get("display_name") or "").strip():
                 names.add(nm)
                 name_candidates.append((int(mid_e in verified_node_ids), -int(m["hop"]), nm))
+            if bio_s := str(attrs.get("bio") or "").strip():
+                if bio_s not in bios:
+                    bios.append(bio_s)
             if loc := str(attrs.get("location") or "").strip():
                 locations.add(loc)
+            if ploc := str(attrs.get("past_location") or "").strip():
+                past_locations.add(ploc)
+            for org_k in ("company", "organization", "education"):
+                if ov := str(attrs.get(org_k) or "").strip():
+                    education_work.add(ov)
+            for bl in (attrs.get("bio_links") or []):
+                if isinstance(bl, str) and bl.strip():
+                    bio_links.add(bl.strip())
+            if blog_u := str(attrs.get("blog") or attrs.get("website_url") or "").strip():
+                bio_links.add(blog_u)
+            for ph_v in (attrs.get("phones") or []):
+                if isinstance(ph_v, str) and ph_v.strip():
+                    phones.add(ph_v.strip())
+            if isinstance(gc := attrs.get("geo_clues"), dict):
+                past_locations.update(str(x).strip() for x in (gc.get("past") or ()) if str(x).strip())
+                locations.update(str(x).strip() for x in (gc.get("current") or ()) if str(x).strip())
+                education_work.update(str(x).strip() for x in (gc.get("education_work") or ()) if str(x).strip())
             if isinstance(attrs.get("tz_histogram"), dict):
                 timezones.update(str(t) for t in attrs["tz_histogram"] if t)
+            if isinstance(attrs.get("hour_histogram"), dict):
+                for hr, cnt in attrs["hour_histogram"].items():
+                    with contextlib.suppress(TypeError, ValueError):
+                        hour_counts[str(hr)] = hour_counts.get(str(hr), 0) + int(cnt)
             for rel in adj_rels.get(mid_e, []):
                 if rel.get("status") == "REFUTED":
                     continue
@@ -216,7 +283,7 @@ def build_actor_clusters(
                     if rt != "links_to_handle" or st == "VERIFIED":
                         if _STATUS_RANK.get(st, 0) > _STATUS_RANK.get(best_status, 0):
                             best_status = st
-                if not other or other_id in blocked_ids:
+                if not other or other_id in bulk_pgp_nodes or other_id in refuted_only_ids or other.get("noise_reason"):
                     continue
                 okind, oval = str(other["kind"]), str(other["value"])
                 if okind == "email" and rt in ("uses_email", "contains_email", "soa_contact_for", "pgp_uid", "pgp_uid_email"):
@@ -225,11 +292,17 @@ def build_actor_clusters(
                     ):
                         continue
                     emails.add(oval)
-                elif okind == "domain" and rt in ("owns_domain", "links_to_domain", "subdomain_of"):
-                    if not _is_platform_or_noise_domain(oval):
+                elif okind == "phone" and rt in ("uses_phone", "contains_phone"):
+                    phones.add(oval)
+                elif okind == "pgp_key" and rt == "has_pgp_key":
+                    pgp_keys.add(oval)
+                elif okind == "org" and rt == "affiliated_with":
+                    education_work.add(oval)
+                elif okind == "domain" and rt == "owns_domain":
+                    if not _is_platform_or_noise_domain(oval) and not _is_person_blocked_infra_domain(oval):
                         domains.add(oval)
 
-        if not (len(member_ids) >= 2 or emails or domains or names or locations or timezones):
+        if not (len(member_ids) >= 2 or emails or phones or domains or names or locations or past_locations or timezones):
             return None
         members_sorted = sorted(members, key=lambda x: (int(x["hop"]), int(x["id"])))
 
@@ -271,14 +344,32 @@ def build_actor_clusters(
             "handles": sorted(handles),
             "profiles": sorted(profiles),
             "names": sorted(names),
+            "bios": bios[:8],
             "locations": sorted(locations),
+            "past_locations": sorted(past_locations),
+            "education_work": sorted(education_work),
             "timezones": sorted(timezones),
+            "hours": dict(sorted(hour_counts.items())),
             "emails": sorted(emails),
+            "phones": sorted(phones),
+            "bio_links": sorted(bio_links),
+            "pgp_keys": sorted(pgp_keys),
             "domains": sorted(domains),
         }
 
-    # Phase 2: Build profile components and attach only corroborated username nodes (never merge separate profile components).
-    for root_id, comp_ents in non_barrier_groups.items():
+    def _comp_rank(item: tuple[int, list[dict]]) -> tuple[int, int, int, int]:
+        rid, cents = item
+        cids = {int(c["id"]) for c in cents}
+        best_r = 0
+        for cid in cids:
+            for rel in adj_rels.get(cid, []):
+                if rel.get("status") != "REFUTED" and rel.get("rel_type") in _IDENTITY_EDGES:
+                    best_r = max(best_r, _STATUS_RANK.get(str(rel.get("status") or ""), 0))
+        has_target = int(any(raw_target_low and str(c["value"]).endswith(f":{raw_target_low}") for c in cents))
+        return (-best_r, -has_target, -len(cents), rid)
+
+    # Phase 2: Build profile components sorted by verified rank so corroborated primary component claims bare username first.
+    for root_id, comp_ents in sorted(non_barrier_groups.items(), key=_comp_rank):
         if not (any(e["kind"] == "profile" for e in comp_ents) or len(comp_ents) >= 2):
             continue
         comp_ids = {int(e["id"]) for e in comp_ents}
@@ -287,11 +378,14 @@ def build_actor_clusters(
             for rel in adj_rels.get(mid_e, []):
                 st = str(rel.get("status") or "")
                 rt = str(rel.get("rel_type") or "")
-                if st not in ("HYPOTHESIS", "VERIFIED") or rt not in ("same_actor", "alias_of", "has_profile"):
+                ok_attach = (rt in _PROFILE_ATTACH_EDGES and st in ("HYPOTHESIS", "VERIFIED")) or (
+                    rt == "has_profile" and st == "VERIFIED"
+                )
+                if not ok_attach:
                     continue
                 other_id = int(rel["dst_id"]) if int(rel["src_id"]) == mid_e else int(rel["src_id"])
                 oe = ent_by_id.get(other_id)
-                if not oe or oe["kind"] != "username" or other_id in blocked_ids:
+                if not oe or oe["kind"] != "username" or other_id in blocked_ids or other_id in claimed_users:
                     continue
                 if any((min(other_id, c), max(other_id, c)) in refuted_pairs for c in comp_ids):
                     continue
@@ -301,27 +395,29 @@ def build_actor_clusters(
         while frontier:
             uid = frontier.pop()
             for rel in adj_rels.get(uid, []):
-                if str(rel.get("status") or "") != "VERIFIED" or str(rel.get("rel_type") or "") not in ("links_to_handle", "same_actor", "alias_of"):
+                if str(rel.get("status") or "") != "VERIFIED" or str(rel.get("rel_type") or "") not in (
+                    "links_to_handle", "same_actor", "alias_of", "same_channel_owner"
+                ):
                     continue
                 other_id = int(rel["dst_id"]) if int(rel["src_id"]) == uid else int(rel["src_id"])
                 oe = ent_by_id.get(other_id)
-                if not oe or oe["kind"] != "username" or other_id in blocked_ids or other_id in attached_users:
+                if not oe or oe["kind"] != "username" or other_id in blocked_ids or other_id in attached_users or other_id in claimed_users:
                     continue
                 if any((min(other_id, c), max(other_id, c)) in refuted_pairs for c in comp_ids):
                     continue
                 attached_users.add(other_id)
                 frontier.append(other_id)
 
-        attached_all_users.update(attached_users)
+        claimed_users.update(attached_users)
         combined = comp_ents + [ent_by_id[u] for u in attached_users]
         if cl := _collect_group(combined, root_id=root_id):
             clusters.append(cl)
 
-    # Emit standalone hop=0 target cluster (e.g., domain or unattached handle) only if it has direct attributes.
+    # Emit standalone hop=0 person/username cluster ONLY when not claimed by a profile cluster.
     for eid, ent in ent_by_id.items():
-        if eid in blocked_ids or eid in attached_all_users or int(ent["hop"]) != 0:
+        if eid in blocked_ids or eid in claimed_users or int(ent["hop"]) != 0:
             continue
-        if str(ent["kind"]) not in ("domain", "username"):
+        if str(ent["kind"]) not in ("username", "person"):
             continue
         if cl := _collect_group([ent], root_id=eid):
             clusters.append(cl)
@@ -331,10 +427,10 @@ def build_actor_clusters(
 
 
 _HIGH_REL_TYPES = frozenset(
-    {"same_actor", "alias_of", "same_avatar", "links_to_handle", "mentions_handle", "has_profile", "has_avatar", "dangling_cname"}
+    {"same_actor", "alias_of", "same_avatar", "same_channel_owner", "links_to_handle", "associate_of", "friend_of", "co_admin_of", "has_profile", "has_avatar"}
 )
 _MED_REL_TYPES = frozenset(
-    {"uses_email", "contains_email", "has_pgp_key", "pgp_uid", "soa_contact_for", "owns_repo", "contributed_to", "uses_tracker", "owns_domain"}
+    {"uses_email", "uses_phone", "contains_email", "contains_phone", "has_pgp_key", "pgp_uid", "located_in", "lived_in", "affiliated_with", "owns_domain", "uses_tracker"}
 )
 
 
@@ -343,6 +439,8 @@ def _rank_unverified_leads(
     entities: list[dict],
     all_rels: list[dict],
     clusters: list[dict],
+    *,
+    target_mode: str = "person",
 ) -> tuple[list[dict], int]:
     """Filter boilerplate LEAD relations and sort remaining leads by investigative signal strength."""
     profile_hit_nodes: set[int] = set()
@@ -372,7 +470,13 @@ def _rank_unverified_leads(
         sid, did = int(r["src_id"]), int(r["dst_id"])
 
         is_noise = False
-        if rt == "variant_of" and sid not in profile_hit_nodes:
+        if rt == "owns_repo":
+            is_noise = True
+        elif sk == "domain" and rt == "mentions_handle":
+            is_noise = True
+        elif sk == "domain" and _is_platform_or_noise_domain(sv) and rt in ("links_to_domain", "contains_email", "uses_tracker"):
+            is_noise = True
+        elif rt == "variant_of" and sid not in profile_hit_nodes:
             is_noise = True
         elif sk == "query" and dk == "domain" and _is_serp_directory_domain(dv):
             is_noise = True
@@ -380,7 +484,9 @@ def _rank_unverified_leads(
             (_is_platform_or_noise_domain(sv) and _is_platform_or_noise_domain(dv)) or _is_boilerplate_domain(dv)
         ):
             is_noise = True
-        elif rt == "links_to_domain" and _is_boilerplate_domain(dv):
+        elif rt == "links_to_domain" and (_is_boilerplate_domain(dv) or _is_platform_or_noise_domain(dv)):
+            is_noise = True
+        elif target_mode == "person" and rt in _INFRA_NOISE_RELS:
             is_noise = True
 
         if is_noise:
@@ -394,7 +500,7 @@ def _rank_unverified_leads(
             score += 40
         if sid in verified_cluster_nodes or did in verified_cluster_nodes:
             score += 25
-        if dk in ("profile", "email", "pgp_key", "repo") or (dk == "domain" and not _is_platform_or_noise_domain(dv)):
+        if dk in ("profile", "email", "phone", "pgp_key") or (dk == "domain" and not _is_platform_or_noise_domain(dv)):
             score += 15
         score += 10 * int(r.get("distinct_primary") or 0)
         score += 5 * int(r.get("distinct_families") or 0)
@@ -436,7 +542,7 @@ def export_markdown(
     assessment: str = "",
     next_pivots: list[str] | None = None,
 ) -> dict:
-    """Export an investigation dossier in Markdown and verify SHA-256 integrity of evidence artifacts."""
+    """Export a clean 9-section intelligence dossier in Markdown with SHA-256 Chain-of-Custody verification."""
     base = (root or Path.cwd()).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     meta = graph.all_meta()
@@ -448,15 +554,32 @@ def export_markdown(
     rels = verified + hyps + leads + refuted
     entities = graph.list_entities(limit=500)
     ev_rows = graph.list_evidence(limit=10000)
+    target_mode = (meta.get("target_mode") or "").strip() or "person"
 
     ev_by_rel: dict[int, list[dict]] = {}
+    ev_by_ent: dict[int, list[dict]] = {}
     unique_ev: dict[str, dict] = {}
     for e in ev_rows:
         if e.get("relation_id") is not None:
             ev_by_rel.setdefault(int(e["relation_id"]), []).append(e)
+        if e.get("entity_id") is not None:
+            ev_by_ent.setdefault(int(e["entity_id"]), []).append(e)
         unique_ev.setdefault(str(e["sha256"]), e)
 
+    clusters = build_actor_clusters(graph, entities=entities, rels=rels)
+    final_assessment, final_pivots = _resolve_analyst_fields(meta, assessment, next_pivots)
     noisy = [e for e in entities if e.get("noise_reason")]
+
+    def _rel_line(r: dict) -> str:
+        evs = ev_by_rel.get(int(r["id"]), [])
+        fams = ", ".join(sorted({str(e["source_family"]) for e in evs})) or "-"
+        shas = ", ".join(f"`{str(e['sha256'])[:12]}`" for e in evs[:4]) or "-"
+        critic = f" | critic: {r['critic_decision']} ({r['critic_reason']})" if r.get("critic_decision") else ""
+        return (
+            f"- **#{r['id']}** `{r['src_kind']}:{r['src_value']}` --`{r['rel_type']}`--> "
+            f"`{r['dst_kind']}:{r['dst_value']}` | conf={r['confidence']:.2f} | "
+            f"sources=[{fams}] | sha256=[{shas}]{critic}"
+        )
 
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     lines = [
@@ -464,10 +587,9 @@ def export_markdown(
         "",
         f"- **Generated (UTC):** `{now_utc}`",
         f"- **Case:** `{graph.case}`",
-        f"- **Target:** `{meta.get('target', '-')}`",
+        f"- **Target:** `{meta.get('target', '-')}` (`{target_mode}`)",
         f"- **Scope:** `{meta.get('scope', '-') or 'unset'}`",
-        f"- **OPSEC Mode:** `{meta.get('opsec_mode', 'passive')}`",
-        f"- **Max Hops:** `{meta.get('max_hops', '2')}`",
+        f"- **OPSEC Mode:** `{meta.get('opsec_mode', 'passive')}` (max_hops=`{meta.get('max_hops', '2')}`)",
     ]
     if brief := (meta.get("operator_brief") or "").strip():
         brief_lines = [ln.strip() for ln in brief.splitlines() if ln.strip()]
@@ -476,73 +598,268 @@ def export_markdown(
         elif brief_lines:
             lines.append("- **Operator Brief (unverified hints):**")
             lines.extend(f"  - {ln}" for ln in brief_lines)
-    lines += [
-        "",
-        "## Executive Summary",
-        "",
-        f"- **Entities:** {summ['entities_total']} ({summ['entities_by_kind']})",
-        f"- **Filtered Noise Entities:** {summ['noise_entities']}",
-        f"- **Relations:** {summ['relations_total']} ({summ['relations_by_status']})",
-        f"- **Evidence Artifacts:** {summ['evidence_artifacts']}",
-        "",
-    ]
-    final_assessment, final_pivots = _resolve_analyst_fields(meta, assessment, next_pivots)
+
+    # 1. Subject Summary & Assessment
+    lines += ["", "## Subject Summary & Assessment", ""]
     if final_assessment:
-        lines += ["## Analyst Assessment", "", final_assessment, ""]
-    lines += ["## Resolved Actor / Target Clusters", ""]
-    clusters = build_actor_clusters(graph, entities=entities, rels=rels)
+        lines += [final_assessment, ""]
+    if clusters:
+        c_main = clusters[0]
+        lines.append(
+            f"- **Primary Subject Cluster:** `{c_main['label']}` [{c_main['status']}] "
+            f"({c_main['member_count']} linked nodes, {len(c_main['profiles'])} profiles)"
+        )
+    lines += [
+        f"- **Graph Coverage:** {summ['entities_total']} entities, {summ['relations_total']} relations "
+        f"({summ['relations_by_status']}), {summ['evidence_artifacts']} evidence artifacts, "
+        f"{summ['noise_entities']} filtered noise nodes",
+    ]
+    if verified:
+        lines += ["", "### Verified Facts", ""]
+        lines.extend(_rel_line(r) for r in verified)
+    if hyps:
+        lines += ["", "### Working Hypotheses", ""]
+        lines.extend(_rel_line(r) for r in hyps[:25])
+
+    # 2. Identity & Aliases
+    lines += ["", "## Identity & Aliases", ""]
     if clusters:
         for idx, cl in enumerate(clusters, 1):
-            lines.append(f"### Cluster {idx}: `{cl['label']}` [{cl['status']}] ({cl['member_count']} nodes)")
-            if cl["handles"]:
-                lines.append(f"- **Handles:** {', '.join(f'`{h}`' for h in cl['handles'])}")
-            if cl["profiles"]:
-                lines.append(f"- **Profiles:** {', '.join(f'`{p}`' for p in cl['profiles'][:15])}")
+            lines.append(f"### Cluster {idx}: `{cl['label']}` [{cl['status']}]")
             if cl["names"]:
-                lines.append(f"- **Names:** {', '.join(cl['names'][:10])}")
-            if cl["locations"]:
-                lines.append(f"- **Locations:** {', '.join(cl['locations'][:10])}")
-            if cl["timezones"]:
-                lines.append(f"- **Observed Timezones:** {', '.join(f'`{t}`' for t in cl['timezones'])}")
-            if cl["emails"]:
-                lines.append(f"- **Emails:** {', '.join(f'`{e}`' for e in cl['emails'][:15])}")
-            if cl["domains"]:
-                lines.append(f"- **Domains:** {', '.join(f'`{d}`' for d in cl['domains'][:15])}")
+                lines.append(f"- **Resolved Names:** {', '.join(cl['names'][:10])}")
+            if cl["handles"]:
+                lines.append(f"- **Handles & Aliases:** {', '.join(f'`{h}`' for h in cl['handles'][:15])}")
+            if cl["bios"]:
+                lines.append(f"- **Bio Quotes:** {' ; '.join(repr(b[:180]) for b in cl['bios'][:4])}")
             lines.append("")
     else:
-        lines += ["_No multi-node actor/target clusters resolved._", ""]
+        lines += [f"- **Target Selector:** `{meta.get('target', '-')}`", ""]
 
-    def _rel_line(r: dict) -> str:
-        evs = ev_by_rel.get(int(r["id"]), [])
-        fams = ", ".join(sorted({str(e["source_family"]) for e in evs})) or "-"
-        shas = ", ".join(f"`{str(e['sha256'])[:12]}`" for e in evs[:4]) or "-"
-        critic = f" · critic: {r['critic_decision']} ({r['critic_reason']})" if r.get("critic_decision") else ""
-        return (
-            f"- **#{r['id']}** `{r['src_kind']}:{r['src_value']}` --`{r['rel_type']}`--> "
-            f"`{r['dst_kind']}:{r['dst_value']}` | conf={r['confidence']:.2f} | "
-            f"sources=[{fams}] | sha256=[{shas}]{critic}"
-        )
+    # 3. Contacts & Identifiers
+    lines += ["## Contacts & Identifiers", ""]
+    phones_all = sorted({p for cl in clusters for p in cl.get("phones", [])} | {
+        str(e["value"]) for e in entities if e["kind"] == "phone" and not e.get("noise_reason")
+    })
+    emails_all = sorted({em for cl in clusters for em in cl.get("emails", [])})
+    if not emails_all:
+        emails_all = sorted({
+            str(e["value"]) for e in entities if e["kind"] == "email" and not e.get("noise_reason")
+        })[:15]
+    bio_links_all = sorted({u for cl in clusters for u in cl.get("bio_links", [])})
+    domains_all = sorted({d for cl in clusters for d in cl.get("domains", [])})
+    pgp_all = sorted({k for cl in clusters for k in cl.get("pgp_keys", [])})
+    messengers = sorted({
+        str((e.get("attrs") or {}).get("url") or "")
+        for e in entities
+        if e["kind"] == "profile" and str(e["value"]).startswith(("telegram:", "vk:"))
+    } | {u for u in bio_links_all if "t.me/" in u or "wa.me/" in u})
 
-    lines += ["## Verified Facts", ""]
-    lines += [_rel_line(r) for r in verified] if verified else ["_None._"]
-    lines += ["", "## Working Hypotheses", ""]
-    lines += [_rel_line(r) for r in hyps] if hyps else ["_None._"]
-    lines += ["", "## Unverified Leads", ""]
-    ranked_leads, dropped_leads = _rank_unverified_leads(leads, entities, rels, clusters)
-    lines += [_rel_line(r) for r in ranked_leads[:50]] if ranked_leads else ["_None._"]
-    if len(ranked_leads) > 50 or dropped_leads:
-        extra = max(0, len(ranked_leads) - 50)
-        lines.append(
-            f"_... {extra} lower-ranked leads and {dropped_leads} filtered boilerplate leads omitted._"
+    phone_meta_by_val = {
+        str(e["value"]): (e.get("attrs") or {})
+        for e in entities
+        if e["kind"] == "phone" and not e.get("noise_reason")
+    }
+    phone_items: list[str] = []
+    for p in phones_all:
+        pa = phone_meta_by_val.get(p) or {}
+        tags = [str(x) for x in (pa.get("region"), pa.get("carrier"), pa.get("line_type")) if x]
+        pv = pa.get("pivot_urls") if isinstance(pa.get("pivot_urls"), dict) else {}
+        pv_str = ", ".join(f"{k}: `{u}`" for k, u in sorted(pv.items()) if u)
+        meta_s = " / ".join(tags)
+        phone_items.append(f"`{p}`" + (f" ({meta_s})" if meta_s else "") + (f" [{pv_str}]" if pv_str else ""))
+    lines.append(f"- **Phone Numbers:** {', '.join(phone_items) if phone_items else '_None observed._'}")
+    lines.append(f"- **Emails:** {', '.join(f'`{em}`' for em in emails_all) if emails_all else '_None observed._'}")
+    lines.append(f"- **Messengers:** {', '.join(f'`{m}`' for m in messengers if m) if any(messengers) else '_None observed._'}")
+    lines.append(
+        f"- **Bio-Aggregators & Websites:** {', '.join(f'`{u}`' for u in bio_links_all[:15]) if bio_links_all else '_None observed._'}"
+    )
+    lines.append(f"- **Owned Personal Domains:** {', '.join(f'`{d}`' for d in domains_all) if domains_all else '_None observed._'}")
+    lines.append(f"- **PGP Keys:** {', '.join(f'`{k}`' for k in pgp_all[:10]) if pgp_all else '_None observed._'}")
+
+    # 4. Social Media & Platform Accounts
+    lines += [
+        "",
+        "## Social Media & Platform Accounts",
+        "",
+        "| Platform | Handle | URL | Status | Evidence SHA-256 |",
+        "|---|---|---|---|---|",
+    ]
+    corroborated_profile_ids = {
+        int(nid)
+        for r in (verified + hyps)
+        for nid in (int(r["src_id"]), int(r["dst_id"]))
+        if r.get("rel_type") in _IDENTITY_EDGES
+    }
+    verified_profile_ids = {
+        int(nid)
+        for r in verified
+        for nid in (int(r["src_id"]), int(r["dst_id"]))
+        if r.get("rel_type") in _IDENTITY_EDGES
+    }
+    refuted_profiles = {
+        int(nid)
+        for r in refuted
+        if r.get("rel_type") in _IDENTITY_EDGES
+        for nid in (int(r["src_id"]), int(r["dst_id"]))
+        if (
+            (r.get("rel_type") == "has_profile" and nid == int(r["dst_id"]) and nid not in verified_profile_ids)
+            or (nid not in corroborated_profile_ids)
         )
-    lines += ["", "## Refuted & Filtered Noise", ""]
+    }
+    profile_rows: list[tuple[int, str, str, str, str, str]] = []
+    for e in entities:
+        if e["kind"] != "profile":
+            continue
+        eid = int(e["id"])
+        if eid in refuted_profiles:
+            continue
+        val = str(e["value"])
+        plat, handle = val.split(":", 1) if ":" in val else ("profile", val)
+        pattrs = e.get("attrs") or {}
+        url = str(pattrs.get("url") or "-").replace("|", "%7C")
+        best_st = "LEAD"
+        shas: set[str] = {str(ev["sha256"])[:12] for ev in ev_by_ent.get(eid, [])}
+        for r in rels:
+            if int(r["src_id"]) == eid or int(r["dst_id"]) == eid:
+                st = str(r.get("status") or "LEAD")
+                if st != "REFUTED" and _STATUS_RANK.get(st, 0) > _STATUS_RANK.get(best_st, 0):
+                    best_st = st
+                for ev in ev_by_rel.get(int(r["id"]), []):
+                    shas.add(str(ev["sha256"])[:12])
+        sha_cell = ", ".join(f"`{s}`" for s in sorted(shas)[:3]) or "-"
+        profile_rows.append((-_STATUS_RANK.get(best_st, 0), plat, handle, url, best_st, sha_cell))
+
+    if profile_rows:
+        for _, plat, handle, url, st, sha_cell in sorted(profile_rows):
+            lines.append(f"| {plat} | `{handle}` | `{url}` | **{st}** | {sha_cell} |")
+    else:
+        lines.append("| - | - | - | - | - |")
+
+    # 5. Geography, Timeline & Activity
+    lines += ["", "## Geography, Timeline & Activity", ""]
+    past_locs = sorted({x for cl in clusters for x in cl.get("past_locations", [])})
+    cur_locs = sorted({x for cl in clusters for x in cl.get("locations", [])})
+    edu_work = sorted({x for cl in clusters for x in cl.get("education_work", [])})
+    tzs = sorted({x for cl in clusters for x in cl.get("timezones", [])})
+    hrs_agg: dict[str, int] = {}
+    for cl in clusters:
+        for hr, cnt in (cl.get("hours") or {}).items():
+            hrs_agg[str(hr)] = hrs_agg.get(str(hr), 0) + int(cnt)
+    lines.append(f"- **Past Locations (Origin / Lived):** {', '.join(past_locs) if past_locs else '_None observed._'}")
+    lines.append(f"- **Current Locations:** {', '.join(cur_locs) if cur_locs else '_None observed._'}")
+    lines.append(f"- **Education & Workplace:** {', '.join(edu_work[:15]) if edu_work else '_None observed._'}")
+    lines.append(f"- **Observed UTC Timezones:** {', '.join(f'`{t}`' for t in tzs) if tzs else '_None observed._'}")
+    if hrs_agg:
+        top_hrs = ", ".join(f"{h}:00 ({c})" for h, c in sorted(hrs_agg.items(), key=lambda kv: (-kv[1], kv[0]))[:8])
+        lines.append(f"- **Peak Activity Hours (UTC):** {top_hrs}")
+
+    geo_ents = [e for e in entities if e["kind"] == "geo"]
+    dev_ents = [e for e in entities if e["kind"] == "device"]
+    if geo_ents or dev_ents:
+        lines += ["", "### Media EXIF & GEOINT", ""]
+        for ge in geo_ents[:20]:
+            ga = ge.get("attrs") or {}
+            coords = str(ga.get("coords") or ge["value"])
+            osm = str(ga.get("osm_url") or "")
+            created = str(ga.get("created") or "-")
+            murl = str(ga.get("media_url") or "-")
+            link_part = f" ([Map]({osm}))" if osm else ""
+            lines.append(f"- **GPS Coordinates:** `{coords}`{link_part} | captured=`{created}` | source=`{murl}`")
+        for de in dev_ents[:20]:
+            da = de.get("attrs") or {}
+            soft = str(da.get("software") or "-")
+            created = str(da.get("created") or "-")
+            tz_off = str(da.get("tz_offset") or "-")
+            lines.append(f"- **Camera / Device:** `{de['value']}` | software=`{soft}` | created=`{created}` | offset=`{tz_off}`")
+
+    # 6. Social Circle, Associates & Friends
+    lines += ["", "## Social Circle, Associates & Friends", ""]
+    self_handles = {meta.get("target", "").strip().lstrip("@").lower()} | {
+        h.lower() for cl in clusters for h in cl.get("handles", [])
+    }
+    assoc_lines: list[str] = []
+    seen_assoc: set[tuple[str, str, str]] = set()
+    for r in verified + hyps + leads:
+        rt = str(r.get("rel_type") or "")
+        if rt not in _SOCIAL_CIRCLE_RELS:
+            continue
+        sk = str(r["src_kind"])
+        dk, dv = str(r["dst_kind"]), str(r["dst_value"])
+        if sk == "domain":
+            continue
+        if rt == "mentions_handle" and dv.lower() in self_handles:
+            continue
+        if dk == "username" and dv.lower() in self_handles and rt != "links_to_handle":
+            continue
+        key = (rt, dv, str(r["status"]))
+        if key in seen_assoc:
+            continue
+        seen_assoc.add(key)
+        assoc_lines.append(_rel_line(r))
+    if assoc_lines:
+        lines.extend(assoc_lines[:30])
+    else:
+        lines.append("_No corroborated associates or social-circle accounts recorded._")
+
+    ranked_leads, dropped_leads = _rank_unverified_leads(
+        leads, entities, rels, clusters, target_mode=target_mode,
+    )
+    lines += ["", "### Unverified Leads", ""]
+    lines += [_rel_line(r) for r in ranked_leads[:25]] if ranked_leads else ["_None._"]
+    if len(ranked_leads) > 25 or dropped_leads:
+        extra = max(0, len(ranked_leads) - 25)
+        lines.append(f"_... {extra} lower-ranked leads and {dropped_leads} filtered boilerplate leads omitted._")
+
+    # 7. Disambiguated Homonyms & Ruled-Out Noise
+    lines += ["", "## Disambiguated Homonyms & Ruled-Out Noise", ""]
     if refuted:
         lines.extend(_rel_line(r) for r in refuted)
     if noisy:
-        lines.extend(f"- noise `{e['kind']}:{e['value']}` ({e['noise_reason']})" for e in noisy[:50])
+        lines.extend(f"- noise `{e['kind']}:{e['value']}` ({e['noise_reason']})" for e in noisy[:30])
     if not refuted and not noisy:
         lines.append("_None._")
 
+    # 8. Recommended Next Pivots
+    lines += ["", "## Recommended Next Pivots", ""]
+    if final_pivots:
+        lines.extend(f"{i}. {p}" for i, p in enumerate(final_pivots, 1))
+    else:
+        lines.append("_None specified._")
+
+    media_pivot_items: list[tuple[str, str]] = []
+    seen_media_urls: set[str] = set()
+    for e in entities:
+        if e["kind"] == "media":
+            u = str((e.get("attrs") or {}).get("url") or "").strip()
+            if u.startswith(("http://", "https://")) and not u.lower().endswith(".pdf") and u not in seen_media_urls:
+                seen_media_urls.add(u)
+                media_pivot_items.append((str(e["value"]), u))
+    for sha, ev in sorted(unique_ev.items()):
+        if ev.get("source_family") == "media_artifact":
+            u = str(ev.get("url") or "").strip()
+            if u.startswith(("http://", "https://")) and not u.lower().endswith(".pdf") and u not in seen_media_urls:
+                seen_media_urls.add(u)
+                media_pivot_items.append((f"`{sha[:12]}`", u))
+    if media_pivot_items:
+        lines += [
+            "",
+            "### Visual / Avatar Reverse-Image Pivots",
+            "",
+            "| Media / SHA-256 | Image URL | Reverse Search Links |",
+            "|---|---|---|",
+        ]
+        for mid_label, murl in media_pivot_items[:20]:
+            links_map = _reverse_image_links(murl)
+            u_cell = murl.replace("|", "%7C")
+            rev_cell = (
+                f"[Yandex Images]({links_map['yandex']}) | "
+                f"[Google Lens]({links_map['google_lens']}) | "
+                f"[TinEye]({links_map['tineye']})"
+            )
+            lines.append(f"| {mid_label} | `{u_cell}` | {rev_cell} |")
+
+    # 9. Chain of Custody
     ok_cnt = bad_cnt = 0
     lines += [
         "",
@@ -572,9 +889,6 @@ def export_markdown(
         )
     if not unique_ev:
         lines.append("| - | - | - | - | - | - | - |")
-    if final_pivots:
-        lines += ["", "## Recommended Next Pivots", ""]
-        lines.extend(f"{i}. {p}" for i, p in enumerate(final_pivots, 1))
 
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     by_status = summ["relations_by_status"]

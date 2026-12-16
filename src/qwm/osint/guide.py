@@ -27,27 +27,37 @@ and an adversarial Defense Counsel critic.
 ---------------------------
   Tier           Target Contact   Model Tools Allowed        Collectors
   ------------   --------------   ------------------------   ------------------------------------------
-  passive        Zero (3rd-party  osint_collect/graph/       handle_variants, username_enum, web_search,
-                 APIs & platforms critic/dossier, read_file, fetch_page (3rd-party), crtsh, wayback,
-                 only)            search (NO bash/write)     github, gitlab, pgp, git_local, gravatar
+  passive        Zero (3rd-party  osint_collect/graph/       handle_variants, username_enum (38+ core sites +
+                 APIs & platforms critic/dossier, read_file, maigret/sherlock), web_search, social_dork,
+                 only)            search (NO bash/write)     fetch_page (3rd-party), media_probe (dHash +
+                                                             EXIF GEOINT), email_intel (Gravatar/Keybase/
+                                                             GitHub commits/PGP/service checks/holehe),
+                                                             phone_intel (phonenumbers + pivot URLs + dorks),
+                                                             breach_check (HIBP/HudsonRock/pastes), shodan
+                                                             (InternetDB), wayback (+ archive.ph timemap),
+                                                             crtsh, github, gitlab, pgp, git_local, gravatar
   semi-passive   DNS/RDAP         Same as passive            + rdap, dns
   active         Direct HTTP      Same + bash (scope-gated)  + http_trackers, direct fetch_page
 
   PGP automatically queries keys.openpgp.org for emails/keyIDs (with fallback to
   keyserver.ubuntu.com) and keyserver.ubuntu.com directly for handles.
+  Optional keys: HIBP_API_KEY (for breach_check), SHODAN_API_KEY (enriches shodan InternetDB).
   Even if bash is enabled in active mode, QWM_OPSEC=passive blocks non-passive hosts.
 
 3. 4-Phase Autonomous Investigative Workflow
 --------------------------------------------
   Inside REPL (`/osint <target>`) or CLI (`qwm --osint <target>`):
-    1) Discovery:   handle_variants -> username_enum (11 platforms + maigret/sherlock)
-                    -> web_search (DuckDuckGo HTML) -> github, gitlab, pgp (or crtsh/wayback)
-    2) Deep Read:   fetch_page reads profiles, t.me/s/<handle> posts, forum threads & comments
-                    to extract secondary anchors (bios, outbound links, emails, @mentions)
+    1) Discovery:   person mode: handle_variants -> username_enum (38+ platforms + maigret/sherlock)
+                    -> social_dork -> github, gitlab, pgp; email_intel & breach_check on emails;
+                    phone_intel on phone numbers;
+                    infra mode: crtsh, wayback (+ archive.ph timemap), shodan (non-CDN IPs), rdap, dns
+    2) Deep Read:   fetch_page reads profiles, t.me/s/<handle> posts, bio-aggregators & search hits;
+                    media_probe computes avatar dHash, extracts EXIF GPS/device anchors, and dossier
+                    generates one-click Yandex/Google Lens/TinEye reverse-image links
     3) Pivoting:    osint_graph(action="pivots") enforces --max-hops and noise filtering;
                     links same-person accounts via rel_type="same_actor" / "alias_of"
     4) Critique:    osint_critic falsifies homonyms/CDNs -> osint_dossier exports reports/
-                    and summarizes Verified Findings, Hypotheses, Leads & SHA-256 evidence.
+                    and summarizes Subject Assessment, Contacts, Geography, Social Circle & SHA-256.
 
   Useful REPL commands: /osint <target>, /opsec <tier>, /scope <text>, /dossier, /osint-guide
 

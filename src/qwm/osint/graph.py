@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_MAX_HOPS = 2
-_PERSON_KINDS = frozenset({"username", "email", "person", "pgp_key", "profile"})
+_PERSON_KINDS = frozenset({"username", "email", "person", "pgp_key", "profile", "phone"})
 _SAFE_SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 
 
@@ -23,11 +23,16 @@ def normalize_collector_target(collector: str, target: str) -> str:
     """Normalize a collector target for consistent per-case deduplication."""
     t = (target or "").strip()
     col = (collector or "").strip().lower()
-    if col in ("handle_variants", "username_enum", "github", "gitlab", "pgp", "gravatar"):
+    if col in ("handle_variants", "username_enum", "github", "gitlab", "pgp", "gravatar", "email_intel", "breach_check"):
         return t.lstrip("@").lower()
-    if col in ("crtsh", "wayback", "dns", "rdap"):
+    if col == "phone_intel":
+        clean_p = re.sub(r"[\s().-]+", "", t)
+        return ("+" + clean_p.lstrip("+")) if clean_p.startswith("+") else clean_p
+    if col in ("crtsh", "wayback", "archive", "dns", "rdap"):
         return t.lower().rstrip(".")
-    if col == "web_search":
+    if col == "shodan":
+        return t.lower()
+    if col in ("web_search", "social_dork"):
         return " ".join(t.split()).lower()
     if col in ("fetch_page", "media_probe", "http_trackers"):
         return t.rstrip("/")
@@ -259,6 +264,10 @@ class OsintGraph:
             return val.lower().rstrip(".")
         if kind == "username":
             return normalize_handle(val)
+        if kind == "phone":
+            lead = "+" if val.startswith("+") else ""
+            digits = re.sub(r"[\s().-]+", "", val.lstrip("+"))
+            return f"{lead}{digits}"
         if kind in ("email", "ip", "asn", "tracker_id", "repo", "profile"):
             return val.lower()
         return val

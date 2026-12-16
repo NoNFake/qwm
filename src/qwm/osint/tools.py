@@ -58,15 +58,19 @@ OSINT_SCHEMAS = [
                     "collector": {
                         "type": "string",
                         "enum": [
-                            "handle_variants", "username_enum", "web_search", "fetch_page", "media_probe",
+                            "handle_variants", "username_enum", "web_search", "social_dork", "fetch_page", "media_probe",
+                            "email_intel", "phone_intel", "shodan", "breach_check",
                             "crtsh", "wayback", "github", "gitlab", "pgp",
                             "git_local", "gravatar", "rdap", "dns", "http_trackers",
                         ],
                     },
-                    "target": {"type": "string", "description": "handle, domain, IP, email, search query, repo path, or URL"},
+                    "target": {"type": "string", "description": "handle, domain, IP, email, phone, search query, repo path, or URL"},
                     "kind": {"type": "string", "enum": ["user", "org"], "description": "for github collector"},
                     "platforms": {"type": "array", "items": {"type": "string"}, "description": "optional platform subset for username_enum"},
-                    "max_results": {"type": "integer", "description": "max search results for web_search (default 10)"},
+                    "hints": {"type": "string", "description": "optional city/country/org keywords for social_dork"},
+                    "variants": {"type": "array", "items": {"type": "string"}, "description": "optional handle permutations for social_dork"},
+                    "max_results": {"type": "integer", "description": "max search results for web_search or social_dork (default 10)"},
+                    "default_region": {"type": "string", "description": "optional ISO-2 country code for phone_intel (e.g. UA, US, DE)"},
                     "force": {"type": "boolean", "description": "bypass per-case collector_runs cache and re-run collector"},
                 },
                 "required": ["collector", "target"],
@@ -118,6 +122,10 @@ OSINT_SCHEMAS = [
                         "type": "array",
                         "items": {"type": "string"},
                         "description": "optional distinct source_family tags corresponding to evidence_sha256",
+                    },
+                    "attrs": {
+                        "type": "object",
+                        "description": "optional structured metadata for add_entity (bio, location, past_location, education, url, phones)",
                     },
                     "limit": {"type": "integer"},
                 },
@@ -199,18 +207,26 @@ async def run_osint_tool(
                 target = str(args.get("target") or "").strip()
                 kind = str(args.get("kind") or "user").strip() or "user"
                 platforms = args.get("platforms") if isinstance(args.get("platforms"), list) else None
+                hints = str(args.get("hints") or "").strip()
+                variants = [str(v).strip() for v in args["variants"] if str(v).strip()] if isinstance(args.get("variants"), list) else None
                 max_results = int(args.get("max_results") or 10)
+                default_region = str(args.get("default_region") or "").strip()
                 if not collector or not target:
                     return "error: 'collector' and 'target' are required"
                 force = bool(args.get("force", False))
                 run_target = normalize_collector_target(collector, target)
                 if collector == "github" and kind != "user":
                     run_target = f"{run_target}|kind={kind}"
+                if collector == "phone_intel" and default_region:
+                    run_target = f"{run_target}|region={default_region.upper()}"
                 if collector == "username_enum" and platforms:
                     run_target = (
                         f"{run_target}|platforms="
                         f"{','.join(sorted(str(p).strip().lower() for p in platforms if str(p).strip()))}"
                     )
+                if collector == "social_dork" and (hints or variants):
+                    v_key = ",".join(sorted(v.lower() for v in (variants or [])))
+                    run_target = f"{run_target}|hints={hints.lower()}|vars={v_key}"
                 if not force:
                     prev = graph.get_collector_run(collector, run_target)
                     if prev is not None:
@@ -228,7 +244,10 @@ async def run_osint_tool(
                     session,
                     kind=kind,
                     platforms=platforms,
+                    hints=hints,
+                    variants=variants,
                     max_results=max_results,
+                    default_region=default_region,
                     opsec=opsec_mode,
                     scope=scope,
                     max_hops=max_hops,
@@ -297,7 +316,8 @@ async def run_osint_tool(
                     ev = str(args.get("value") or "").strip()
                     if not ek or not ev:
                         return "error: 'kind' and 'value' required"
-                    eid, created = graph.add_entity(ek, ev, hop=0)
+                    e_attrs = args.get("attrs") if isinstance(args.get("attrs"), dict) else None
+                    eid, created = graph.add_entity(ek, ev, hop=0, attrs=e_attrs)
                     res = f"entity #{eid} {'created' if created else 'updated'}: {ek}:{ev}"
                 elif action == "add_relation":
                     sk, sv = str(args.get("src_kind") or "").strip(), str(args.get("src_value") or "").strip()
