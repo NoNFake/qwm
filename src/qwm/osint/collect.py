@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 from fnmatch import fnmatch
@@ -49,6 +50,7 @@ PASSIVE_PROVIDER_HOSTS = frozenset(
         "gravatar.com",
         "www.gravatar.com",
         "html.duckduckgo.com",
+        "api.search.brave.com",
         "t.me",
         "www.reddit.com",
         "dev.to",
@@ -62,40 +64,6 @@ PASSIVE_PROVIDER_HOSTS = frozenset(
 )
 SEMI_PASSIVE_PROVIDER_HOSTS = PASSIVE_PROVIDER_HOSTS | frozenset(
     {"rdap.org", "dns.google", "cloudflare-dns.com", "dns9.quad9.net"}
-)
-THIRD_PARTY_READ_HOSTS = frozenset(
-    {
-        "github.com",
-        "gist.github.com",
-        "gitlab.com",
-        "t.me",
-        "reddit.com",
-        "www.reddit.com",
-        "old.reddit.com",
-        "steamcommunity.com",
-        "habr.com",
-        "keybase.io",
-        "medium.com",
-        "dev.to",
-        "news.ycombinator.com",
-        "pypi.org",
-        "web.archive.org",
-        "archive.today",
-        "archive.ph",
-        "pastebin.com",
-        "stackoverflow.com",
-        "vk.com",
-        "youtube.com",
-        "youtu.be",
-        "bsky.app",
-        "mastodon.social",
-        "codeberg.org",
-        "bitbucket.org",
-        "npmjs.com",
-        "crates.io",
-        "gravatar.com",
-        "html.duckduckgo.com",
-    }
 )
 
 _LAST_HIT: dict[str, float] = {}
@@ -1785,13 +1753,16 @@ async def collect_handle_variants(
 
 
 class _HtmlExtractor(HTMLParser):
-    """Lightweight stdlib HTML text, meta tag, and outbound link extractor."""
+    """Lightweight stdlib HTML text, meta tag, SPA JSON (__NEXT_DATA__ / ld+json), and outbound link extractor."""
 
     def __init__(self, max_chars: int = 3500):
         super().__init__(convert_charrefs=True)
         self.max_chars = max_chars
         self._skip_depth = 0
         self._in_title = False
+        self._capture_script = False
+        self._script_buf: list[str] = []
+        self.spa_payloads: list[dict | list] = []
         self.title = ""
         self.meta: dict[str, str] = {}
         self.links: list[str] = []
@@ -1801,12 +1772,21 @@ class _HtmlExtractor(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
-        if t in ("script", "style", "noscript", "svg"):
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t == "script":
+            sid = attr_map.get("id", "")
+            stype = attr_map.get("type", "").lower()
+            if sid == "__NEXT_DATA__" or "ld+json" in stype:
+                self._capture_script = True
+                self._script_buf = []
+                return
+            self._skip_depth += 1
+            return
+        if t in ("style", "noscript", "svg"):
             self._skip_depth += 1
             return
         if t == "title":
             self._in_title = True
-        attr_map = {k.lower(): (v or "") for k, v in attrs}
         if t == "meta":
             key = (attr_map.get("name") or attr_map.get("property") or "").lower()
             val = attr_map.get("content", "").strip()
@@ -1820,12 +1800,26 @@ class _HtmlExtractor(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
+        if t == "script" and self._capture_script:
+            raw_json = "".join(self._script_buf).strip()
+            self._capture_script = False
+            self._script_buf = []
+            if raw_json:
+                with contextlib.suppress(ValueError):
+                    parsed = json.loads(raw_json)
+                    if isinstance(parsed, (dict, list)):
+                        self.spa_payloads.append(parsed)
+            return
         if t in ("script", "style", "noscript", "svg") and self._skip_depth > 0:
             self._skip_depth -= 1
         elif t == "title":
             self._in_title = False
 
     def handle_data(self, data: str) -> None:
+        if self._capture_script:
+            if sum(len(x) for x in self._script_buf) < 200_000:
+                self._script_buf.append(data)
+            return
         if self._skip_depth > 0:
             return
         if self._in_title:
@@ -1841,6 +1835,65 @@ class _HtmlExtractor(HTMLParser):
 
     def text(self) -> str:
         return "\n".join(self._parts)
+
+
+_SPA_INTEREST_KEYS = frozenset(
+    {
+        "name",
+        "alternatename",
+        "headline",
+        "description",
+        "bio",
+        "about",
+        "summary",
+        "location",
+        "jobtitle",
+        "email",
+        "url",
+        "sameas",
+        "username",
+        "handle",
+        "screen_name",
+    }
+)
+
+
+def _extract_spa_data(payloads: list[dict | list]) -> tuple[list[str], list[str]]:
+    """Extract readable profile/schema fields and outbound URLs from __NEXT_DATA__ / ld+json payloads."""
+    facts: list[str] = []
+    urls: list[str] = []
+    seen_facts: set[str] = set()
+    seen_urls: set[str] = set()
+    nodes = 0
+
+    def _walk(obj, key_hint: str = "", depth: int = 0) -> None:
+        nonlocal nodes
+        if depth > 10 or nodes > 600:
+            return
+        nodes += 1
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                _walk(v, str(k), depth + 1)
+        elif isinstance(obj, list):
+            for item in obj[:50]:
+                _walk(item, key_hint, depth + 1)
+        elif isinstance(obj, str):
+            val = " ".join(obj.split()).strip()
+            if not val:
+                return
+            if val.startswith(("http://", "https://")) and len(val) < 300 and val not in seen_urls:
+                seen_urls.add(val)
+                urls.append(val)
+            klow = key_hint.lower()
+            if klow in _SPA_INTEREST_KEYS and len(val) <= 300:
+                line = f"{key_hint}: {val}"
+                if line not in seen_facts:
+                    seen_facts.add(line)
+                    facts.append(line)
+
+    for pl in payloads:
+        _walk(pl)
+    return facts[:30], urls[:30]
 
 
 def _extract_clues(text: str, links: list[str]) -> dict[str, list[str]]:
@@ -2019,13 +2072,84 @@ def _parse_platform_hit(plat: str, url: str, kind: str, status: int, raw: bytes,
     }
 
 
+async def _run_enum_cli(h: str, known: set[str]) -> list[dict]:
+    """Run local maigret (JSON) or sherlock CLI if present on PATH and parse hits."""
+    extra_hits: list[dict] = []
+    if maigret_bin := shutil.which("maigret"):
+        with tempfile.TemporaryDirectory(prefix="qwm-maigret-") as tmpdir:
+            cmd = [maigret_bin, h, "--json", "simple", "--folderoutput", tmpdir, "--no-progressbar"]
+            with contextlib.suppress(OSError, asyncio.TimeoutError):
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+                )
+                out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
+                parsed_json = False
+                for jpath in Path(tmpdir).glob("*.json"):
+                    with contextlib.suppress(OSError, ValueError):
+                        data = json.loads(jpath.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(data, dict):
+                            parsed_json = True
+                            for site, info in data.items():
+                                if not isinstance(info, dict):
+                                    continue
+                                st = str(info.get("status") or info.get("status_text") or "").lower()
+                                u = str(info.get("url_user") or info.get("url") or "").strip()
+                                if u.startswith(("http://", "https://")) and ("claim" in st or not st) and u not in known:
+                                    known.add(u)
+                                    extra_hits.append(
+                                        {
+                                            "platform": str(site).lower(),
+                                            "url": u,
+                                            "display_name": h,
+                                            "bio": "found via maigret",
+                                            "avatar_url": "",
+                                            "outbound_links": [],
+                                        }
+                                    )
+                if not parsed_json:
+                    for m in re.findall(r"https?://[^\s)\"'>]+", out_b.decode("utf-8", errors="replace")):
+                        if m not in known:
+                            known.add(m)
+                            extra_hits.append(
+                                {
+                                    "platform": (urlsplit(m).hostname or "maigret").removeprefix("www."),
+                                    "url": m,
+                                    "display_name": h,
+                                    "bio": "found via maigret",
+                                    "avatar_url": "",
+                                    "outbound_links": [],
+                                }
+                            )
+    elif sherlock_bin := shutil.which("sherlock"):
+        cmd = [sherlock_bin, h, "--print-found", "--no-color"]
+        with contextlib.suppress(OSError, asyncio.TimeoutError):
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+            )
+            out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
+            for m in re.findall(r"https?://[^\s)\"'>]+", out_b.decode("utf-8", errors="replace")):
+                if m not in known:
+                    known.add(m)
+                    extra_hits.append(
+                        {
+                            "platform": (urlsplit(m).hostname or "sherlock").removeprefix("www."),
+                            "url": m,
+                            "display_name": h,
+                            "bio": "found via sherlock",
+                            "avatar_url": "",
+                            "outbound_links": [],
+                        }
+                    )
+    return extra_hits
+
+
 async def collect_username_enum(
     handle: str,
     graph: OsintGraph,
     session,
     *,
     platforms: list[str] | None = None,
-    use_cli: bool = False,
+    use_cli: bool = True,
     opsec: str = "passive",
     scope: str = "",
     max_hops: int = DEFAULT_MAX_HOPS,
@@ -2066,23 +2190,8 @@ async def collect_username_enum(
 
     # Optional local maigret/sherlock CLI supplement when installed and not mocked
     if use_cli and fetch_fn is None:
-        if bin_path := (shutil.which("maigret") or shutil.which("sherlock")):
-            tool_name = Path(bin_path).name
-            cmd = [bin_path, h, "--print-found", "--no-color"] if "sherlock" in tool_name else [bin_path, h, "--no-progressbar"]
-            with contextlib.suppress(OSError, asyncio.TimeoutError):
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-                )
-                out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=45)
-                known = {hit["url"] for hit in hits}
-                for m in re.findall(r"https?://[^\s)\"'>]+", out_b.decode("utf-8", errors="replace")):
-                    if m not in known:
-                        known.add(m)
-                        hits.append({
-                            "platform": (urlsplit(m).hostname or tool_name).removeprefix("www."),
-                            "url": m, "display_name": h, "bio": f"found via {tool_name}",
-                            "avatar_url": "", "outbound_links": [],
-                        })
+        known = {hit["url"] for hit in hits}
+        hits.extend(await _run_enum_cli(h, known))
 
     ev = save_evidence(
         json.dumps({"handle": h, "hits": hits}, ensure_ascii=False),
@@ -2202,6 +2311,63 @@ class _DdgParser(HTMLParser):
         return [r for r in self.results if r["url"].startswith(("http://", "https://"))]
 
 
+_DDG_CAPTCHA_MARKERS = (
+    "anomaly.js",
+    "bots use duckduckgo",
+    "challenge-form",
+    "please complete the following challenge",
+    "g-recaptcha",
+    "ddg-captcha",
+)
+
+
+def _is_ddg_captcha(status: int, html_text: str) -> bool:
+    if status in (202, 429):
+        return True
+    low = html_text.lower()
+    return any(m in low for m in _DDG_CAPTCHA_MARKERS)
+
+
+async def _fallback_web_search(
+    q: str, max_results: int, session, *, fetch_fn=None, cache_dir: Path | None = None
+) -> tuple[list[dict], bytes, str, str] | None:
+    """Try configured QWM_SEARXNG_URL or BRAVE_API_KEY JSON search APIs when DDG rate-limits."""
+    if searx := os.environ.get("QWM_SEARXNG_URL", "").strip():
+        s_url = f"{searx.rstrip('/')}/search?q={quote(q)}&format=json"
+        with contextlib.suppress(aiohttp.ClientError, TimeoutError, OSError, ValueError):
+            raw, status, _ = await _cached_fetch(s_url, session, fetch_fn=fetch_fn, cache_dir=cache_dir)
+            if status < 400:
+                data = json.loads(raw.decode("utf-8", errors="replace"))
+                rows = [
+                    {
+                        "url": str(r.get("url") or ""),
+                        "title": str(r.get("title") or ""),
+                        "snippet": str(r.get("content") or r.get("snippet") or "")[:300],
+                    }
+                    for r in (data.get("results") or [])
+                    if isinstance(r, dict) and str(r.get("url") or "").startswith(("http://", "https://"))
+                ]
+                return rows[:max_results], raw, s_url, "searxng"
+    if brave_key := os.environ.get("BRAVE_API_KEY", "").strip():
+        b_url = f"https://api.search.brave.com/res/v1/web/search?q={quote(q)}&count={min(max_results, 20)}"
+        hdrs = {"X-Subscription-Token": brave_key, "Accept": "application/json"}
+        with contextlib.suppress(aiohttp.ClientError, TimeoutError, OSError, ValueError):
+            raw, status, _ = await _cached_fetch(b_url, session, fetch_fn=fetch_fn, cache_dir=cache_dir, headers=hdrs)
+            if status < 400:
+                data = json.loads(raw.decode("utf-8", errors="replace"))
+                rows = [
+                    {
+                        "url": str(r.get("url") or ""),
+                        "title": str(r.get("title") or ""),
+                        "snippet": str(r.get("description") or "")[:300],
+                    }
+                    for r in ((data.get("web") or {}).get("results") or [])
+                    if isinstance(r, dict) and str(r.get("url") or "").startswith(("http://", "https://"))
+                ]
+                return rows[:max_results], raw, b_url, "brave"
+    return None
+
+
 async def collect_web_search(
     query: str,
     graph: OsintGraph,
@@ -2215,26 +2381,63 @@ async def collect_web_search(
     case: str | None = None,
     fetch_fn=None,
 ) -> dict:
-    """Run passive web search via DuckDuckGo HTML endpoint, cache raw HTML, and extract links/clues."""
+    """Run passive web search via DuckDuckGo (with captcha detection + SearXNG/Brave fallback)."""
     if err := check_opsec("web_search", opsec, target=query, scope=scope):
         return _fail(err, err)
     q = query.strip()
     if not q:
         return _fail("empty search query")
 
+    limit = max(1, min(int(max_results), 25))
+    cdir = _cache_dir(root)
     url = f"https://html.duckduckgo.com/html/?q={quote(q)}"
-    try:
-        raw, status, _ = await _cached_fetch(url, session, fetch_fn=fetch_fn, cache_dir=_cache_dir(root))
-    except (aiohttp.ClientError, TimeoutError, OSError) as e:
-        return _fail(f"web_search network error: {e}")
-    if status >= 400:
-        return _fail(f"web_search HTTP {status}")
+    hits: list[dict] = []
+    ev_raw = b""
+    ev_url = url
+    ev_ext = "html"
+    provider = "duckduckgo"
+    ddg_blocked = False
 
-    ev = save_evidence(raw, source_family="web_search", tier="secondary", url=url, ext="html", root=root, case=case or graph.case)
-    parser = _DdgParser()
-    with contextlib.suppress(ValueError):
-        parser.feed(raw.decode("utf-8", errors="replace"))
-    hits = parser.finalize()[: max(1, min(int(max_results), 25))]
+    try:
+        raw, status, _ = await _cached_fetch(url, session, fetch_fn=fetch_fn, cache_dir=cdir)
+        html_text = raw.decode("utf-8", errors="replace")
+        if _is_ddg_captcha(status, html_text):
+            ddg_blocked = True
+            ev_raw = raw
+        elif status >= 400:
+            return _fail(f"web_search HTTP {status}")
+        else:
+            ev_raw = raw
+            parser = _DdgParser()
+            with contextlib.suppress(ValueError):
+                parser.feed(html_text)
+            hits = parser.finalize()[:limit]
+    except (aiohttp.ClientError, TimeoutError, OSError) as e:
+        fb = await _fallback_web_search(q, limit, session, fetch_fn=fetch_fn, cache_dir=cdir)
+        if not fb:
+            return _fail(f"web_search network error: {e}")
+        hits, ev_raw, ev_url, provider = fb
+        ev_ext = "json"
+
+    if ddg_blocked:
+        fb = await _fallback_web_search(q, limit, session, fetch_fn=fetch_fn, cache_dir=cdir)
+        if fb:
+            hits, ev_raw, ev_url, provider = fb
+            ev_ext = "json"
+        else:
+            save_evidence(
+                ev_raw, source_family="web_search", tier="secondary", url=url, ext="html", root=root, case=case or graph.case
+            )
+            res = _fail(
+                f"web_search({q!r}): rate_limited (DuckDuckGo bot/captcha challenge); configure QWM_SEARXNG_URL or BRAVE_API_KEY",
+                blocked="rate_limited",
+            )
+            res["status"] = "rate_limited"
+            return res
+
+    ev = save_evidence(
+        ev_raw, source_family="web_search", tier="secondary", url=ev_url, ext=ev_ext, root=root, case=case or graph.case
+    )
 
     seed_kind = "email" if _EMAIL_RE.fullmatch(q) else ("domain" if _clean_domain(q) else "query")
     seed_id, _ = graph.add_entity(seed_kind, q, hop=0)
@@ -2248,9 +2451,9 @@ async def collect_web_search(
             added_e += int(d_cr)
             graph.add_relation(
                 seed_id, did, "mentioned_in",
-                attrs={"url": hit["url"], "title": hit["title"][:160]},
+                attrs={"url": hit["url"], "title": hit["title"][:160], "provider": provider},
                 evidence_meta=ev,
-                summary=f"DuckDuckGo hit: {hit['url']}",
+                summary=f"{provider} hit: {hit['url']}",
             )
             added_r += 1
         clues = _extract_clues(f"{hit['title']} {hit['snippet']}", [hit["url"]])
@@ -2267,7 +2470,7 @@ async def collect_web_search(
         lines.append(f"[{idx}] {hit['title'] or '(no title)'}\n    {hit['url']}\n    {hit['snippet']}")
 
     return _ok(
-        f"web_search({q!r}): {len(hits)} results (+{added_e} entities)",
+        f"web_search({q!r}, {provider}): {len(hits)} results (+{added_e} entities)",
         added_e,
         added_r,
         ev["sha256"],
@@ -2275,9 +2478,32 @@ async def collect_web_search(
     )
 
 
-def _is_third_party_host(host: str) -> bool:
+def _is_target_host(host: str, scope: str, graph: OsintGraph) -> bool:
+    """Return True if host belongs to the authorized target scope or a target domain/IP in the graph."""
     low = host.lower().rstrip(".")
-    return any(low == root or low.endswith(f".{root}") for root in THIRD_PARTY_READ_HOSTS)
+    if scope.strip() and _host_in_scope(low, scope):
+        return True
+    target_meta = graph.get_meta("target", "").strip()
+    if target_meta:
+        thost = (
+            urlsplit(target_meta).hostname if "://" in target_meta else target_meta.split("/")[0].split(":")[0]
+        ) or ""
+        tclean = _clean_domain(thost)
+        if tclean and (low == tclean or low.endswith(f".{tclean}")):
+            return True
+    rows = graph.conn.execute("SELECT kind, value FROM entities WHERE hop = 0 AND kind IN ('domain', 'ip')").fetchall()
+    for row in rows:
+        kind, val = str(row["kind"]), str(row["value"]).lower().rstrip(".")
+        if kind == "domain" and (low == val or low.endswith(f".{val}")):
+            return True
+        if kind == "ip" and low == val:
+            return True
+    return False
+
+
+def _sanitize_untrusted_text(text: str) -> str:
+    """Escape prompt-injection tag boundaries inside fetched web content."""
+    return re.sub(r"(?i)</?untrusted_web_data\b", "[escaped-tag", text)
 
 
 async def collect_fetch_page(
@@ -2292,7 +2518,7 @@ async def collect_fetch_page(
     case: str | None = None,
     fetch_fn=None,
 ) -> dict:
-    """Fetch a public webpage with SSRF/OPSEC checks, save SHA-256 evidence, and return clean text + clues."""
+    """Fetch a public webpage with SSRF/scope-blocklist checks, SPA extraction, SHA-256 capture, and tag isolation."""
     if err := check_opsec("fetch_page", opsec, target=target_url, scope=scope):
         return _fail(err, err)
     raw_u = target_url.strip()
@@ -2310,12 +2536,14 @@ async def collect_fetch_page(
         if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
             return _fail(f"blocked: SSRF guard disallows non-public IP '{host}'")
 
-    # OPSEC enforcement: third-party platforms are passive; direct target domains require active + scope
-    if not _is_third_party_host(host):
+    # Scope-blocklist OPSEC enforcement:
+    # Target hosts matching --scope or hop=0 target domains/IPs require active mode + scope;
+    # all other public 3rd-party sites (blogs, forums, pastebins, social previews) are allowed in passive/semi-passive.
+    if _is_target_host(host, scope, graph):
         if opsec != "active":
             return _fail(
-                f"blocked by OPSEC mode ({opsec}): direct fetch of '{host}' requires '--opsec active' and --scope; "
-                "use web_search/wayback or 3rd-party platform URLs in passive mode"
+                f"blocked by OPSEC mode ({opsec}): direct fetch of target host '{host}' requires '--opsec active' and --scope; "
+                "use web_search/wayback or 3rd-party URLs in passive mode"
             )
         if not scope.strip() or not _host_in_scope(host, scope):
             return _fail(f"blocked: host '{host}' is outside authorized scope '{scope}'")
@@ -2333,7 +2561,13 @@ async def collect_fetch_page(
     with contextlib.suppress(ValueError):
         ext.feed(html)
     visible = ext.text()
-    clues = _extract_clues(visible + "\n" + html, ext.links)
+    spa_facts, spa_urls = _extract_spa_data(ext.spa_payloads)
+    for su in spa_urls:
+        if su not in ext._link_seen:
+            ext._link_seen.add(su)
+            ext.links.append(su)
+    spa_blob = "\n".join(spa_facts)
+    clues = _extract_clues(visible + "\n" + spa_blob + "\n" + html, ext.links)
 
     clean_h = _clean_domain(host)
     added_e = added_r = 0
@@ -2367,15 +2601,21 @@ async def collect_fetch_page(
 
     title = ext.title.strip() or ext.meta.get("og:title", "")
     desc = ext.meta.get("description") or ext.meta.get("og:description") or ""
+    safe_url = url.replace('"', "%22")
+    body_parts = [visible[:3500]]
+    if spa_blob:
+        body_parts.append("--- spa_structured_data ---\n" + spa_blob[:1500])
+    isolated_body = _sanitize_untrusted_text("\n".join(p for p in body_parts if p))
     detail_lines = [
         f"url: {url}",
-        f"title: {title or '-'}",
-        f"description: {desc or '-'}",
+        f"title: {_sanitize_untrusted_text(title or '-')}",
+        f"description: {_sanitize_untrusted_text(desc or '-')}",
         f"emails: {clues['emails'][:10]}",
         f"handles: {clues['handles'][:12]}",
         f"outbound_links: {ext.links[:15]}",
-        "--- page_text ---",
-        visible[:3500],
+        f'<untrusted_web_data url="{safe_url}" sha256="{ev["sha256"]}">',
+        isolated_body,
+        "</untrusted_web_data>",
     ]
     return _ok(
         f"fetch_page({url}): HTTP {status}, {len(ext.links)} links, {len(clues['handles'])} handles, {len(clues['emails'])} emails",
