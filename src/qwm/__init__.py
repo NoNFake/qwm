@@ -241,8 +241,18 @@ def _summary(name: str, result: str) -> str:
 _DSML_OPEN = r"<[|｜]DSML[|｜]\s*(?:tool_)?calls\s*>"
 _DSML_TAIL = r"<[|｜]DSML[|｜]\s*invoke\b.*?(?:</[|｜]DSML[|｜]\s*invoke\s*>|$)"
 _DSML_INVOKE = r"<[|｜]DSML[|｜]\s*invoke\s+name=\"([^\"]+)\"[^>]*>(.*?)</[|｜]DSML[|｜]\s*invoke\s*>"
-_DSML_PARAM = r"<[|｜]DSML[|｜]\s*parameter\s+name=\"([^\"]+)\">(.*?)</[|｜]DSML[|｜]\s*parameter\s*>"
+_DSML_PARAM = r"<[|｜]DSML[|｜]\s*parameter\s+name=\"([^\"]+)\"([^>]*)>(.*?)</[|｜]DSML[|｜]\s*parameter\s*>"
 _DSML_STRAY = r"</?[|｜]DSML[|｜][^>]*>"
+
+
+def _dsml_val(attrs: str, body: str):
+    val = body.strip()
+    if re.search(r'string\s*=\s*"false"', attrs, re.I):
+        try:
+            return json.loads(val)
+        except ValueError:
+            return val
+    return val
 
 
 def _dsml(text: str) -> tuple[str, list[dict]]:
@@ -252,14 +262,15 @@ def _dsml(text: str) -> tuple[str, list[dict]]:
             "id": f"dsml-{i}",
             "type": "function",
             "function": {
-                "name": m.group(1),
+                "name": m.group(1).strip(),
                 "arguments": json.dumps(
-                    {p.group(1): p.group(2).strip() for p in re.finditer(_DSML_PARAM, m.group(2), re.S)},
+                    {p.group(1): _dsml_val(p.group(2), p.group(3)) for p in re.finditer(_DSML_PARAM, m.group(2), re.S)},
                     ensure_ascii=False,
                 ),
             },
         }
         for i, m in enumerate(re.finditer(_DSML_INVOKE, text, re.S))
+        if m.group(1).strip()
     ]
     clean = re.sub(_DSML_OPEN + r".*?(?:</[|｜]DSML[|｜]\s*(?:tool_)?calls\s*>|$)", "", text, flags=re.S)
     clean = re.sub(_DSML_TAIL, "", clean, flags=re.S)
@@ -564,6 +575,11 @@ async def turn(
             say(_chat._wrap_text(clean))
         fresh()
         say(f"{gap}\033[2m{reply.line(stats['cost'], stats.get('ctx', 0))}\033[0m")
+        if reply.incomplete == "dsml_loop":
+            say("\033[2m[stopped: aborted DSML repetition loop; retry or lower /effort]\033[0m")
+            if clean:
+                messages.append({"role": "assistant", "content": clean})
+            return
         if final:
             # no tools were offered on this round, so a call written anyway is not run
             if leaked:

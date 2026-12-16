@@ -416,6 +416,54 @@ def feed(chunk: dict, text: list, think: list, calls: dict, emit=_print) -> None
             if fn.get("arguments"):
                 slot["function"]["arguments"] += fn["arguments"]
 
+_DSML_MARK_RE = re.compile(r"</?[|｜]DSML[|｜]")
+_DSML_BLOCK_RE = re.compile(r"<[|｜]DSML[|｜]\s*(?:tool_)?calls\s*>")
+_DSML_INVOKE_OPEN_RE = re.compile(r"<[|｜]DSML[|｜]\s*invoke\b")
+_DSML_PREFIXES = ("<|DSML|", "<｜DSML｜", "</|DSML|", "</｜DSML｜")
+_MAX_DSML_BLOCKS = 3
+_MAX_DSML_INVOKES = 20
+
+
+class _DsmlFilter:
+    """Suppress leaked DSML markup per stream channel while holding back only minimal '<...' prefixes."""
+
+    def __init__(self, sink):
+        self._sink = sink
+        self._buf = {False: "", True: ""}
+        self._muted = {False: False, True: False}
+
+    def feed(self, s: str, dim: bool = False) -> None:
+        if not s or self._muted[dim]:
+            return
+        buf = self._buf[dim] + s
+        if m := _DSML_MARK_RE.search(buf):
+            if m.start() > 0:
+                self._sink(buf[:m.start()], dim)
+            self._buf[dim] = ""
+            self._muted[dim] = True
+            return
+        hold = 0
+        tail = buf[-9:]
+        idx = tail.rfind("<")
+        if idx != -1:
+            cand = tail[idx:]
+            if any(p.startswith(cand) for p in _DSML_PREFIXES):
+                hold = len(cand)
+        if hold:
+            if len(buf) > hold:
+                self._sink(buf[:-hold], dim)
+            self._buf[dim] = buf[-hold:]
+        else:
+            self._sink(buf, dim)
+            self._buf[dim] = ""
+
+    def flush(self) -> None:
+        for dim in (True, False):
+            if not self._muted[dim] and self._buf[dim]:
+                self._sink(self._buf[dim], dim)
+            self._buf[dim] = ""
+
+
 def _headers(key: str, sid: str) -> dict[str, str]:
     hdrs = {"Authorization": f"Bearer {key}", "User-Agent": "qwm"}
     if "opencode.ai" in BASE:
@@ -504,6 +552,9 @@ async def stream(
             a0 = time.monotonic()
             ttft = 0.0
             text, think, calls, usage, incomplete = [], [], {}, None, ""
+            dsml_filter = _DsmlFilter(on_emit)
+            dsml_blocks = dsml_invokes = 0
+            tail_text = tail_think = ""
             try:
                 async with session.post(
                     endpoint,
@@ -526,44 +577,65 @@ async def stream(
                             continue
                         raise RuntimeError(msg)
 
-
-
-                    async for raw in r.content:
-                        line = raw.decode(errors="replace").strip()
-                        if not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            break
-                        try:
-                            chunk = json.loads(data)
-                        except ValueError:
-                            continue
-                        typ = chunk.get("type")
-                        if typ in ("error", "response.failed"):
-                            stop_spin()
-                            err = chunk.get("error") or (chunk.get("response") or {}).get("error") or {}
-                            raise RuntimeError(f"{err.get('code') or err.get('type') or typ}: {err.get('message') or chunk}")
-                        if chunk.get("usage"):
-                            usage = chunk["usage"]
-                        elif typ in ("response.completed", "response.incomplete"):
-                            resp_obj = chunk.get("response") or {}
-                            usage = _norm_usage(resp_obj.get("usage"))
-                            if typ == "response.incomplete":
-                                incomplete = str((resp_obj.get("incomplete_details") or {}).get("reason") or "incomplete")
-                        if ttft == 0.0 and (
-                            (chunk.get("choices") or [{}])[0].get("delta")
-                            or typ in (
-                                "response.output_item.added",
-                                "response.reasoning_summary_text.delta",
-                                "response.reasoning_text.delta",
-                                "response.output_text.delta",
-                                "response.function_call_arguments.delta",
-                            )
-                        ):
-                            ttft = time.monotonic() - a0
-                        feed(chunk, text, think, calls, on_emit)
-                if not text and not calls and empty_retries == 0:
+                    try:
+                        async for raw in r.content:
+                            line = raw.decode(errors="replace").strip()
+                            if not line.startswith("data:"):
+                                continue
+                            data = line[5:].strip()
+                            if data == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(data)
+                            except ValueError:
+                                continue
+                            typ = chunk.get("type")
+                            if typ in ("error", "response.failed"):
+                                stop_spin()
+                                err = chunk.get("error") or (chunk.get("response") or {}).get("error") or {}
+                                raise RuntimeError(f"{err.get('code') or err.get('type') or typ}: {err.get('message') or chunk}")
+                            if chunk.get("usage"):
+                                usage = chunk["usage"]
+                            elif typ in ("response.completed", "response.incomplete"):
+                                resp_obj = chunk.get("response") or {}
+                                usage = _norm_usage(resp_obj.get("usage"))
+                                if typ == "response.incomplete":
+                                    incomplete = str((resp_obj.get("incomplete_details") or {}).get("reason") or "incomplete")
+                            if ttft == 0.0 and (
+                                (chunk.get("choices") or [{}])[0].get("delta")
+                                or typ in (
+                                    "response.output_item.added",
+                                    "response.reasoning_summary_text.delta",
+                                    "response.reasoning_text.delta",
+                                    "response.output_text.delta",
+                                    "response.function_call_arguments.delta",
+                                )
+                            ):
+                                ttft = time.monotonic() - a0
+                            prev_t, prev_k = len(text), len(think)
+                            feed(chunk, text, think, calls, dsml_filter.feed)
+                            for is_think, added_s in (
+                                (False, "".join(text[prev_t:])),
+                                (True, "".join(think[prev_k:])),
+                            ):
+                                if not added_s:
+                                    continue
+                                prev_tail = tail_think if is_think else tail_text
+                                combined = prev_tail + added_s
+                                cut = len(prev_tail)
+                                dsml_blocks += sum(1 for m in _DSML_BLOCK_RE.finditer(combined) if m.end() > cut)
+                                dsml_invokes += sum(1 for m in _DSML_INVOKE_OPEN_RE.finditer(combined) if m.end() > cut)
+                                new_tail = combined[-28:]
+                                if is_think:
+                                    tail_think = new_tail
+                                else:
+                                    tail_text = new_tail
+                            if dsml_blocks >= _MAX_DSML_BLOCKS or dsml_invokes >= _MAX_DSML_INVOKES:
+                                incomplete = "dsml_loop"
+                                break
+                    finally:
+                        dsml_filter.flush()
+                if not text and not calls and empty_retries == 0 and incomplete != "dsml_loop":
                     empty_retries += 1
                     if incomplete == "max_output_tokens":
                         for tok_k in ("max_output_tokens", "max_tokens"):
