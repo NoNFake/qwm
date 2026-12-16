@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
 from fnmatch import fnmatch
 from html.parser import HTMLParser
 from pathlib import Path
@@ -18,7 +19,7 @@ import aiohttp
 
 from . import DEFAULT_MAX_HOPS, OPSEC_MODES, OPSEC_RANK
 from .evidence import save_evidence
-from .graph import OsintGraph
+from .graph import OsintGraph, detect_noise
 
 COLLECTOR_OPSEC: dict[str, str] = {
     "crtsh": "passive",
@@ -60,7 +61,7 @@ PASSIVE_PROVIDER_HOSTS = frozenset(
     }
 )
 SEMI_PASSIVE_PROVIDER_HOSTS = PASSIVE_PROVIDER_HOSTS | frozenset(
-    {"rdap.org", "dns.google", "cloudflare-dns.com"}
+    {"rdap.org", "dns.google", "cloudflare-dns.com", "dns9.quad9.net"}
 )
 THIRD_PARTY_READ_HOSTS = frozenset(
     {
@@ -824,6 +825,166 @@ async def collect_rdap(
     )
 
 
+_DOH_RESOLVERS: tuple[tuple[str, dict[str, str]], ...] = (
+    ("https://dns.google/resolve", {"Accept": "application/dns-json"}),
+    ("https://cloudflare-dns.com/dns-query", {"Accept": "application/dns-json"}),
+    ("https://dns9.quad9.net:5053/dns-query", {"Accept": "application/dns-json"}),
+)
+_CLOUD_TAKEOVER_SUFFIXES: tuple[str, ...] = (
+    ".github.io",
+    ".herokuapp.com",
+    ".s3.amazonaws.com",
+    ".s3-website-",
+    ".cloudfront.net",
+    ".azurewebsites.net",
+    ".cloudapp.net",
+    ".trafficmanager.net",
+    ".netlify.app",
+    ".vercel.app",
+    ".pantheonsite.io",
+    ".ghost.io",
+    ".myshopify.com",
+    ".zendesk.com",
+    ".unbouncepages.com",
+    ".surge.sh",
+    ".bitbucket.io",
+    ".fastly.net",
+)
+_SAAS_TXT_MAP: tuple[tuple[str, str], ...] = (
+    ("google-site-verification=", "google-workspace"),
+    ("atlassian-domain-verification=", "atlassian"),
+    ("MS=", "microsoft-365"),
+    ("facebook-domain-verification=", "meta"),
+    ("apple-domain-verification=", "apple"),
+    ("docusign=", "docusign"),
+    ("stripe-verification=", "stripe"),
+    ("slack-domain-verification=", "slack"),
+    ("hubspot-developer-verification=", "hubspot"),
+    ("adobe-idp-site-verification=", "adobe"),
+    ("openai-domain-verification=", "openai"),
+    ("anthropic-domain-verification=", "anthropic"),
+    ("ZOOM_verify_", "zoom"),
+    ("have-i-been-pwned-verification=", "hibp"),
+    ("docker-verification=", "docker"),
+    ("miro-verification=", "miro"),
+    ("notion-domain-verification=", "notion"),
+)
+_COMMON_SRV: tuple[str, ...] = (
+    "_sip._tls",
+    "_sips._tcp",
+    "_xmpp-client._tcp",
+    "_xmpp-server._tcp",
+    "_autodiscover._tcp",
+    "_caldavs._tcp",
+    "_carddavs._tcp",
+    "_imaps._tcp",
+    "_submission._tcp",
+)
+
+
+def _join_txt_data(raw_data: str) -> str:
+    """Join multi-string quoted TXT segments returned by DoH JSON."""
+    s = str(raw_data or "").strip()
+    if '"' in s:
+        chunks = re.findall(r'"((?:[^"\\]|\\.)*)"', s)
+        if chunks:
+            return "".join(c.replace('\\"', '"') for c in chunks).strip()
+    return s.strip('"').strip()
+
+
+def _soa_rname_to_email(rname: str) -> str:
+    """Convert DNS SOA rname (e.g. hostmaster.acme.example.) into an email address."""
+    raw = str(rname or "").strip().rstrip(".")
+    if not raw or "." not in raw:
+        return ""
+    if "@" in raw:
+        return raw.lower()
+    # Respect backslash-escaped dots in the local part if present
+    parts = re.split(r"(?<!\\)\.", raw, maxsplit=1)
+    if len(parts) != 2 or not parts[0] or not parts[1] or "." not in parts[1]:
+        return ""
+    local = parts[0].replace(r"\.", ".")
+    candidate = f"{local}@{parts[1]}".lower()
+    return candidate if _EMAIL_RE.fullmatch(candidate) else ""
+
+
+def _is_cloud_takeover_host(host: str) -> bool:
+    low = host.lower().rstrip(".")
+    return any(low.endswith(sfx) or (sfx == ".s3-website-" and sfx in low) for sfx in _CLOUD_TAKEOVER_SUFFIXES)
+
+
+async def _doh_query(
+    name: str,
+    rtype: str,
+    session,
+    *,
+    fetch_fn=None,
+    cache_dir: Path | None = None,
+) -> tuple[dict, str | None]:
+    """Query DoH across fallback resolvers (dns.google -> cloudflare -> quad9) on 429/5xx/timeouts."""
+    last_err: str | None = None
+    for base_url, headers in _DOH_RESOLVERS:
+        url = f"{base_url}?name={quote(name)}&type={rtype}"
+        try:
+            raw, status, _ = await _cached_fetch(
+                url, session, fetch_fn=fetch_fn, cache_dir=cache_dir, headers=headers
+            )
+        except (aiohttp.ClientError, TimeoutError, OSError) as e:
+            last_err = str(e)
+            continue
+        if status == 429 or status >= 500:
+            last_err = f"HTTP {status} from {urlsplit(base_url).hostname}"
+            continue
+        if status >= 400:
+            return {}, None
+        try:
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+            if isinstance(payload, dict):
+                return payload, None
+        except ValueError:
+            last_err = f"invalid JSON from {urlsplit(base_url).hostname}"
+            continue
+    return {}, last_err
+
+
+async def detect_dns_wildcard(
+    domain: str,
+    session,
+    *,
+    fetch_fn=None,
+    cache_dir: Path | None = None,
+) -> frozenset[str]:
+    """Probe two random non-existent subdomains to fingerprint wildcard DNS targets."""
+    probe_sets: list[set[str]] = []
+    for _ in range(2):
+        probe_host = f"{uuid.uuid4().hex[:12]}.{domain}"
+        vals: set[str] = set()
+        for rtype in ("A", "AAAA", "CNAME"):
+            payload, _ = await _doh_query(probe_host, rtype, session, fetch_fn=fetch_fn, cache_dir=cache_dir)
+            for ans in payload.get("Answer") or []:
+                if not isinstance(ans, dict):
+                    continue
+                val = str(ans.get("data") or "").strip().strip('"')
+                if rtype in ("A", "AAAA"):
+                    with contextlib.suppress(ValueError):
+                        vals.add(str(ipaddress.ip_address(val)))
+                else:
+                    cn = _clean_domain(val)
+                    if cn:
+                        vals.add(cn)
+        probe_sets.append(vals)
+    if len(probe_sets) == 2 and probe_sets[0] and probe_sets[1]:
+        return frozenset(probe_sets[0] & probe_sets[1])
+    return frozenset()
+
+
+def _parse_caa_record(val: str) -> tuple[str, str]:
+    m = re.match(r'^\d+\s+([A-Za-z0-9_-]+)\s+"?([^"]+)"?$', val.strip())
+    if not m:
+        return "", ""
+    return m.group(1).lower(), m.group(2).strip().rstrip(".").lower()
+
+
 async def collect_dns(
     domain: str,
     graph: OsintGraph,
@@ -836,7 +997,7 @@ async def collect_dns(
     case: str | None = None,
     fetch_fn=None,
 ) -> dict:
-    """Resolve A/AAAA/MX/NS/TXT/CNAME records via dns.google DoH and parse SPF/verification TXT records."""
+    """Resolve DNS via multi-DoH fallback with wildcard filtering, CNAME chains, recursive SPF, SOA/CAA/SRV/PTR."""
     if err := check_opsec("dns", opsec, target=domain, scope=scope):
         return _fail(err, err)
     dom = _clean_domain(domain)
@@ -846,18 +1007,17 @@ async def collect_dns(
     if seed_id is None:
         return _fail(perr, perr)
 
-    rtypes = ("A", "AAAA", "MX", "NS", "TXT", "CNAME")
+    cdir = _cache_dir(root)
+    wildcard_fp = await detect_dns_wildcard(dom, session, fetch_fn=fetch_fn, cache_dir=cdir)
+
+    rtypes = ("A", "AAAA", "MX", "NS", "TXT", "CNAME", "SOA", "CAA")
     bundles: dict[str, dict] = {}
     for rtype in rtypes:
-        url = f"https://dns.google/resolve?name={quote(dom)}&type={rtype}"
-        try:
-            raw, status, _ = await _cached_fetch(url, session, fetch_fn=fetch_fn, cache_dir=_cache_dir(root))
-        except (aiohttp.ClientError, TimeoutError, OSError) as e:
-            return _fail(f"dns network error on {rtype}: {e}")
-        if status >= 400:
-            continue
-        with contextlib.suppress(ValueError):
-            bundles[rtype] = json.loads(raw.decode("utf-8", errors="replace"))
+        payload, derr = await _doh_query(dom, rtype, session, fetch_fn=fetch_fn, cache_dir=cdir)
+        if derr and not bundles and rtype == "A":
+            return _fail(f"dns network error on {rtype}: {derr}")
+        if payload:
+            bundles[rtype] = payload
 
     ev_url = f"https://dns.google/resolve?name={quote(dom)}"
     ev = save_evidence(
@@ -872,26 +1032,68 @@ async def collect_dns(
 
     added_e = added_r = 0
     spf_includes: list[str] = []
+    spf_cidrs: list[str] = []
     txt_verifications: list[str] = []
+    services_seen: list[str] = []
     ips_seen: list[str] = []
+    dangling_cnames: list[str] = []
+    soa_emails: list[str] = []
+    caa_records: list[str] = []
+    srv_records: list[str] = []
+    ptr_hosts: list[str] = []
+    wildcard_filtered: list[str] = []
+    raw_spfs: list[str] = []
+    cname_seeds: list[tuple[int, str, str]] = []
+
+    def _add_ip(src_id: int, ip_val: str, rtype: str) -> None:
+        nonlocal added_e, added_r
+        with contextlib.suppress(ValueError):
+            ip_s = str(ipaddress.ip_address(ip_val))
+            ips_seen.append(ip_s)
+            iid, created = graph.add_entity("ip", ip_s, hop=seed_hop + 1)
+            added_e += int(created)
+            graph.add_relation(
+                src_id, iid, "resolves_to", attrs={"rtype": rtype}, evidence_meta=ev, summary=f"DNS {rtype} -> {ip_s}"
+            )
+            added_r += 1
+
+    def _process_txt(raw_val: str) -> None:
+        nonlocal added_e, added_r
+        joined = _join_txt_data(raw_val)
+        if not joined:
+            return
+        if "v=spf1" in joined.lower():
+            raw_spfs.append(joined)
+        for prefix, svc_name in _SAAS_TXT_MAP:
+            if prefix in joined:
+                txt_verifications.append(joined[:120])
+                services_seen.append(svc_name)
+                svcid, created = graph.add_entity(
+                    "service", svc_name, hop=seed_hop + 1, attrs={"verification": joined[:120]}
+                )
+                added_e += int(created)
+                graph.add_relation(
+                    seed_id,
+                    svcid,
+                    "uses_service",
+                    evidence_meta=ev,
+                    summary=f"DNS TXT verification ({svc_name})",
+                )
+                added_r += 1
+                break
 
     for rtype, payload in bundles.items():
         for ans in payload.get("Answer") or []:
             if not isinstance(ans, dict):
                 continue
-            val = str(ans.get("data") or "").strip().strip('"')
+            raw_val = str(ans.get("data") or "").strip()
+            if not raw_val:
+                continue
+            val = _join_txt_data(raw_val) if rtype == "TXT" else raw_val.strip().strip('"')
             if not val:
                 continue
             if rtype in ("A", "AAAA"):
-                with contextlib.suppress(ValueError):
-                    ip_s = str(ipaddress.ip_address(val))
-                    ips_seen.append(ip_s)
-                    iid, created = graph.add_entity("ip", ip_s, hop=seed_hop + 1)
-                    added_e += int(created)
-                    graph.add_relation(
-                        seed_id, iid, "resolves_to", attrs={"rtype": rtype}, evidence_meta=ev, summary=f"DNS {rtype} -> {ip_s}"
-                    )
-                    added_r += 1
+                _add_ip(seed_id, val, rtype)
             elif rtype == "MX":
                 mx_host = _clean_domain(val.split()[-1])
                 if mx_host:
@@ -913,44 +1115,269 @@ async def collect_dns(
                     added_e += int(created)
                     graph.add_relation(seed_id, cid, "cname_to", evidence_meta=ev, summary=f"DNS CNAME -> {cn}")
                     added_r += 1
+                    cname_seeds.append((seed_id, dom, cn))
             elif rtype == "TXT":
-                if "v=spf1" in val.lower():
-                    for inc in re.findall(r"\binclude:([A-Za-z0-9_.-]+)", val, flags=re.I):
-                        inc_dom = _clean_domain(inc)
-                        if inc_dom:
-                            spf_includes.append(inc_dom)
-                            sid2, created = graph.add_entity("domain", inc_dom, hop=seed_hop + 1)
-                            added_e += int(created)
-                            graph.add_relation(
-                                seed_id,
-                                sid2,
-                                "spf_includes",
-                                evidence_meta=ev,
-                                summary=f"SPF include:{inc_dom}",
-                            )
-                            added_r += 1
-                if any(
-                    prefix in val
-                    for prefix in (
-                        "google-site-verification=",
-                        "atlassian-domain-verification=",
-                        "MS=",
-                        "facebook-domain-verification=",
-                        "apple-domain-verification=",
+                _process_txt(raw_val)
+            elif rtype == "SOA":
+                parts = val.split()
+                if len(parts) >= 2:
+                    mname = _clean_domain(parts[0])
+                    if mname:
+                        mid, created = graph.add_entity("domain", mname, hop=seed_hop + 1)
+                        added_e += int(created)
+                        graph.add_relation(mid, seed_id, "soa_mname", evidence_meta=ev, summary=f"DNS SOA mname {mname}")
+                        added_r += 1
+                    soa_email = _soa_rname_to_email(parts[1])
+                    if soa_email:
+                        soa_emails.append(soa_email)
+                        eid, created = graph.add_entity("email", soa_email, hop=seed_hop + 1)
+                        added_e += int(created)
+                        graph.add_relation(
+                            eid, seed_id, "soa_contact_for", evidence_meta=ev, summary=f"DNS SOA contact {soa_email}"
+                        )
+                        added_r += 1
+            elif rtype == "CAA":
+                caa_records.append(val[:120])
+                tag, ca_val = _parse_caa_record(val)
+                if tag in ("issue", "issuewild") and ca_val and ca_val != ";":
+                    ca_dom = _clean_domain(ca_val.split(";")[0])
+                    if ca_dom:
+                        caid, created = graph.add_entity("domain", ca_dom, hop=seed_hop + 1)
+                        added_e += int(created)
+                        graph.add_relation(
+                            seed_id,
+                            caid,
+                            "caa_allows",
+                            attrs={"tag": tag},
+                            evidence_meta=ev,
+                            summary=f"DNS CAA {tag} {ca_dom}",
+                        )
+                        added_r += 1
+
+    # Recursive SPF resolution (include: / redirect= up to depth 3, plus ip4:/ip6: CIDRs)
+    spf_queue: list[tuple[int, str, str, int]] = [(seed_id, dom, txt, 0) for txt in raw_spfs]
+    visited_spf: set[str] = {dom}
+    while spf_queue:
+        src_id, _cur_dom, spf_txt, depth = spf_queue.pop(0)
+        for cidr_raw in re.findall(r"\bip[46]:([^\s]+)", spf_txt, flags=re.I):
+            with contextlib.suppress(ValueError):
+                net = ipaddress.ip_network(cidr_raw.strip(), strict=False)
+                cidr_s = str(net)
+                if cidr_s not in spf_cidrs:
+                    spf_cidrs.append(cidr_s)
+                if net.num_addresses == 1:
+                    ip_s = str(net.network_address)
+                    iid, created = graph.add_entity("ip", ip_s, hop=seed_hop + 1)
+                    added_e += int(created)
+                    graph.add_relation(src_id, iid, "spf_allows", evidence_meta=ev, summary=f"SPF allows {ip_s}")
+                    added_r += 1
+                else:
+                    cid_ent, created = graph.add_entity("cidr", cidr_s, hop=seed_hop + 1)
+                    added_e += int(created)
+                    graph.add_relation(src_id, cid_ent, "spf_allows", evidence_meta=ev, summary=f"SPF CIDR {cidr_s}")
+                    added_r += 1
+
+        if depth >= 3:
+            continue
+        targets = re.findall(r"\b(?:include:|redirect=)([A-Za-z0-9_.-]+)", spf_txt, flags=re.I)
+        for inc in targets:
+            inc_dom = _clean_domain(inc)
+            if not inc_dom:
+                continue
+            spf_includes.append(inc_dom)
+            sid2, created = graph.add_entity("domain", inc_dom, hop=seed_hop + 1)
+            added_e += int(created)
+            graph.add_relation(
+                src_id, sid2, "spf_includes", evidence_meta=ev, summary=f"SPF include/redirect {inc_dom}"
+            )
+            added_r += 1
+            if inc_dom not in visited_spf:
+                visited_spf.add(inc_dom)
+                sub_txt_payload, _ = await _doh_query(inc_dom, "TXT", session, fetch_fn=fetch_fn, cache_dir=cdir)
+                for ans in sub_txt_payload.get("Answer") or []:
+                    if isinstance(ans, dict):
+                        sub_val = _join_txt_data(str(ans.get("data") or ""))
+                        if "v=spf1" in sub_val.lower():
+                            spf_queue.append((sid2, inc_dom, sub_val, depth + 1))
+
+    # Candidate subdomains already in graph: apply wildcard DNS filter and gather CNAMEs/IPs
+    sub_rows = graph.conn.execute(
+        "SELECT id, value, hop FROM entities WHERE kind='domain' AND value LIKE ? LIMIT 20",
+        (f"%.{dom}",),
+    ).fetchall()
+    for srow in sub_rows:
+        sub_id, sub_dom, sub_hop = int(srow["id"]), str(srow["value"]), int(srow["hop"])
+        if sub_dom == dom:
+            continue
+        sub_vals: set[str] = set()
+        sub_ips: list[tuple[str, str]] = []
+        sub_cnames: list[str] = []
+        for rt in ("A", "AAAA", "CNAME"):
+            spay, _ = await _doh_query(sub_dom, rt, session, fetch_fn=fetch_fn, cache_dir=cdir)
+            for ans in spay.get("Answer") or []:
+                if not isinstance(ans, dict):
+                    continue
+                val = str(ans.get("data") or "").strip().strip('"')
+                if rt in ("A", "AAAA"):
+                    with contextlib.suppress(ValueError):
+                        ip_s = str(ipaddress.ip_address(val))
+                        sub_vals.add(ip_s)
+                        sub_ips.append((rt, ip_s))
+                else:
+                    cn = _clean_domain(val)
+                    if cn:
+                        sub_vals.add(cn)
+                        sub_cnames.append(cn)
+        if not sub_vals:
+            continue
+        if wildcard_fp and sub_vals.issubset(wildcard_fp):
+            # Keep only if subdomain has unique MX / TXT / SRV records
+            has_unique = False
+            for rt in ("MX", "TXT", "SRV"):
+                upay, _ = await _doh_query(sub_dom, rt, session, fetch_fn=fetch_fn, cache_dir=cdir)
+                if upay.get("Answer"):
+                    has_unique = True
+                    break
+            if not has_unique:
+                wildcard_filtered.append(sub_dom)
+                graph.add_entity("domain", sub_dom, hop=sub_hop, attrs={"wildcard_filtered": True})
+                continue
+        for rt, ip_s in sub_ips:
+            _add_ip(sub_id, ip_s, rt)
+        for cn in sub_cnames:
+            cid, created = graph.add_entity("domain", cn, hop=min(max_hops, sub_hop + 1))
+            added_e += int(created)
+            graph.add_relation(sub_id, cid, "cname_to", evidence_meta=ev, summary=f"DNS CNAME -> {cn}")
+            added_r += 1
+            cname_seeds.append((sub_id, sub_dom, cn))
+
+    # Follow CNAME chains (up to 5 hops) & flag dangling cloud CNAMEs terminating in NXDOMAIN
+    for orig_id, orig_dom, first_cn in cname_seeds:
+        cur_id = orig_id
+        cur_host = first_cn
+        visited_cn = {orig_dom, first_cn}
+        leaf_host = first_cn
+        # Advance first hop entity id
+        first_ent = graph.get_entity("domain", first_cn)
+        if first_ent:
+            cur_id = int(first_ent["id"])
+        for _ in range(4):
+            cn_pay, _ = await _doh_query(cur_host, "CNAME", session, fetch_fn=fetch_fn, cache_dir=cdir)
+            next_cn = ""
+            for ans in cn_pay.get("Answer") or []:
+                if isinstance(ans, dict):
+                    cand = _clean_domain(str(ans.get("data") or ""))
+                    if cand and cand not in visited_cn:
+                        next_cn = cand
+                        break
+            if not next_cn:
+                break
+            visited_cn.add(next_cn)
+            nid, created = graph.add_entity("domain", next_cn, hop=seed_hop + 1)
+            added_e += int(created)
+            graph.add_relation(cur_id, nid, "cname_to", evidence_meta=ev, summary=f"DNS CNAME chain -> {next_cn}")
+            added_r += 1
+            cur_id, cur_host, leaf_host = nid, next_cn, next_cn
+        a_pay, _ = await _doh_query(leaf_host, "A", session, fetch_fn=fetch_fn, cache_dir=cdir)
+        if a_pay and int(a_pay.get("Status", 0)) == 3 and _is_cloud_takeover_host(leaf_host):
+            dangling_cnames.append(f"{orig_dom}->{leaf_host}")
+            leaf_ent = graph.get_entity("domain", leaf_host)
+            leaf_id = int(leaf_ent["id"]) if leaf_ent else cur_id
+            graph.add_relation(
+                orig_id,
+                leaf_id,
+                "dangling_cname",
+                attrs={"dangling_cname": True, "takeover_surface": leaf_host},
+                evidence_meta=ev,
+                summary=f"Dangling CNAME NXDOMAIN takeover surface: {orig_dom} -> {leaf_host}",
+            )
+            added_r += 1
+
+    # Common SRV lookups
+    for prefix in _COMMON_SRV:
+        srv_name = f"{prefix}.{dom}"
+        srv_pay, _ = await _doh_query(srv_name, "SRV", session, fetch_fn=fetch_fn, cache_dir=cdir)
+        for ans in srv_pay.get("Answer") or []:
+            if not isinstance(ans, dict):
+                continue
+            parts = str(ans.get("data") or "").strip().split()
+            if len(parts) >= 4:
+                port = parts[2]
+                target_dom = _clean_domain(parts[3])
+                if target_dom:
+                    srv_records.append(f"{prefix}:{port}->{target_dom}")
+                    tid, created = graph.add_entity("domain", target_dom, hop=seed_hop + 1)
+                    added_e += int(created)
+                    graph.add_relation(
+                        seed_id,
+                        tid,
+                        "srv_target",
+                        attrs={"srv": prefix, "port": port},
+                        evidence_meta=ev,
+                        summary=f"DNS SRV {prefix}:{port} -> {target_dom}",
                     )
-                ):
-                    txt_verifications.append(val[:120])
+                    added_r += 1
 
-    if spf_includes or txt_verifications:
-        graph.add_entity(
-            "domain",
-            dom,
-            hop=seed_hop,
-            attrs={"spf_includes": sorted(set(spf_includes)), "txt_verifications": sorted(set(txt_verifications))},
-        )
+    # Reverse PTR lookups on non-CDN public IPs
+    for ip_s in sorted(set(ips_seen))[:10]:
+        if detect_noise("ip", ip_s):
+            continue
+        with contextlib.suppress(ValueError):
+            rev_name = ipaddress.ip_address(ip_s).reverse_pointer
+            ptr_pay, _ = await _doh_query(rev_name, "PTR", session, fetch_fn=fetch_fn, cache_dir=cdir)
+            ip_ptrs: list[str] = []
+            ip_ent = graph.get_entity("ip", ip_s)
+            for ans in ptr_pay.get("Answer") or []:
+                if not isinstance(ans, dict):
+                    continue
+                ptr_dom = _clean_domain(str(ans.get("data") or ""))
+                if ptr_dom:
+                    ip_ptrs.append(ptr_dom)
+                    ptr_hosts.append(f"{ip_s}->{ptr_dom}")
+                    pid, created = graph.add_entity("domain", ptr_dom, hop=seed_hop + 1)
+                    added_e += int(created)
+                    if ip_ent:
+                        graph.add_relation(
+                            int(ip_ent["id"]), pid, "ptr_for", evidence_meta=ev, summary=f"PTR {ip_s} -> {ptr_dom}"
+                        )
+                        added_r += 1
+            if ip_ptrs:
+                graph.add_entity("ip", ip_s, hop=seed_hop + 1, attrs={"ptr_records": sorted(set(ip_ptrs))})
 
+    dom_attrs: dict = {}
+    if spf_includes:
+        dom_attrs["spf_includes"] = sorted(set(spf_includes))
+    if spf_cidrs:
+        dom_attrs["spf_cidrs"] = sorted(set(spf_cidrs))
+    if txt_verifications:
+        dom_attrs["txt_verifications"] = sorted(set(txt_verifications))
+    if services_seen:
+        dom_attrs["saas_services"] = sorted(set(services_seen))
+    if soa_emails:
+        dom_attrs["soa_emails"] = sorted(set(soa_emails))
+    if caa_records:
+        dom_attrs["caa_records"] = sorted(set(caa_records))
+    if srv_records:
+        dom_attrs["srv_records"] = sorted(set(srv_records))
+    if wildcard_fp:
+        dom_attrs["wildcard_fingerprint"] = sorted(wildcard_fp)
+    if wildcard_filtered:
+        dom_attrs["wildcard_filtered"] = sorted(set(wildcard_filtered))
+    if dangling_cnames:
+        dom_attrs["dangling_cnames"] = sorted(set(dangling_cnames))
+    if dom_attrs:
+        graph.add_entity("domain", dom, hop=seed_hop, attrs=dom_attrs)
+
+    flags = []
+    if dangling_cnames:
+        flags.append(f"DANGLING_CNAME={dangling_cnames}")
+    if wildcard_filtered:
+        flags.append(f"wildcard_filtered={len(wildcard_filtered)}")
+    if ptr_hosts:
+        flags.append(f"PTR={len(ptr_hosts)}")
+    flag_str = f", {'; '.join(flags)}" if flags else ""
     return _ok(
-        f"dns({dom}): IPs={ips_seen[:5]}, spf_includes={len(spf_includes)}, txt_verif={len(txt_verifications)}, +{added_e} entities",
+        f"dns({dom}): IPs={ips_seen[:5]}, spf_includes={len(spf_includes)}, txt_verif={len(txt_verifications)}, +{added_e} entities{flag_str}",
         added_e,
         added_r,
         ev["sha256"],
