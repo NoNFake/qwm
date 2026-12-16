@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -34,6 +35,7 @@ COLLECTOR_OPSEC: dict[str, str] = {
     "username_enum": "passive",
     "web_search": "passive",
     "fetch_page": "passive",
+    "media_probe": "passive",
     "rdap": "semi-passive",
     "dns": "semi-passive",
     "http_trackers": "active",
@@ -439,27 +441,68 @@ async def collect_github(
         return _fail(f"github error: {e}")
 
     profile = json.loads(p_raw.decode("utf-8", errors="replace"))
-    combined = json.dumps({"profile": profile, "repos": repos, "events": events}, ensure_ascii=False)
+    non_fork_repos = [
+        rp for rp in (repos if isinstance(repos, list) else [])
+        if isinstance(rp, dict) and not rp.get("fork") and isinstance(rp.get("full_name"), str)
+    ][:5]
+    commit_samples: dict[str, list] = {}
+    cdir = _cache_dir(root)
+    for rp in non_fork_repos:
+        fn = rp["full_name"].strip()
+        c_url = f"https://api.github.com/repos/{fn}/commits?per_page=30"
+        with contextlib.suppress(aiohttp.ClientError, TimeoutError, OSError, ValueError):
+            c_raw, c_st, _ = await _cached_fetch(c_url, session, fetch_fn=fetch_fn, cache_dir=cdir, headers=headers)
+            if c_st < 400:
+                c_data = json.loads(c_raw.decode("utf-8", errors="replace"))
+                if isinstance(c_data, list):
+                    commit_samples[fn] = c_data
+
+    combined = json.dumps(
+        {"profile": profile, "repos": repos, "events": events, "commit_samples": commit_samples},
+        ensure_ascii=False,
+    )
     ev = save_evidence(combined, source_family="code_host", tier="primary", url=prof_url, ext="json", root=root, case=case or graph.case)
 
     hour_hist: dict[str, int] = {}
+    tz_hist: dict[str, int] = {}
     emails: set[str] = set()
-    if isinstance(profile.get("email"), str) and _EMAIL_RE.fullmatch(profile["email"].strip()):
-        emails.add(profile["email"].strip().lower())
+
+    def _record_email(raw_em: object) -> None:
+        em = str(raw_em or "").strip().lower()
+        if _EMAIL_RE.fullmatch(em) and not em.endswith("noreply.github.com"):
+            emails.add(em)
+
+    def _record_ts(ts_raw: object) -> None:
+        ts = str(ts_raw or "").strip()
+        if m := _ISO_TZ_RE.search(ts):
+            hour_hist[m.group(1)] = hour_hist.get(m.group(1), 0) + 1
+            if tz := m.group(2):
+                norm_tz = "+00:00" if tz == "Z" else tz
+                tz_hist[norm_tz] = tz_hist.get(norm_tz, 0) + 1
+
+    _record_email(profile.get("email"))
 
     for item in events if isinstance(events, list) else []:
         if not isinstance(item, dict):
             continue
-        ts = str(item.get("created_at") or "")
-        if m := _ISO_TZ_RE.search(ts):
-            hour_hist[m.group(1)] = hour_hist.get(m.group(1), 0) + 1
+        _record_ts(item.get("created_at"))
         payload = item.get("payload") or {}
         for c in payload.get("commits") or []:
             if not isinstance(c, dict):
                 continue
-            em = str((c.get("author") or {}).get("email") or "").strip().lower()
-            if _EMAIL_RE.fullmatch(em):
-                emails.add(em)
+            _record_email((c.get("author") or {}).get("email"))
+            _record_email((c.get("committer") or {}).get("email"))
+
+    for c_list in commit_samples.values():
+        for c in c_list:
+            if not isinstance(c, dict):
+                continue
+            cobj = c.get("commit") if isinstance(c.get("commit"), dict) else c
+            for role in ("author", "committer"):
+                meta = cobj.get(role) or {}
+                if isinstance(meta, dict):
+                    _record_email(meta.get("email"))
+                    _record_ts(meta.get("date"))
 
     seed_attrs = {
         "name": profile.get("name") or "",
@@ -467,6 +510,7 @@ async def collect_github(
         "location": profile.get("location") or "",
         "blog": profile.get("blog") or "",
         "hour_histogram": hour_hist,
+        "tz_histogram": tz_hist,
     }
     if raw_q != q:
         seed_attrs["aliases"] = [raw_q]
@@ -506,8 +550,9 @@ async def collect_github(
             graph.add_relation(seed_id, rid, "owns_repo", evidence_meta=ev, summary=f"GitHub repository {fn}")
             added_r += 1
 
+    tz_note = f", tz={dict(sorted(tz_hist.items()))}" if tz_hist else ""
     return _ok(
-        f"github({gh_kind}:{q}): {len(repo_names)} repos, {len(emails)} emails, active UTC hours={dict(sorted(hour_hist.items()))}",
+        f"github({gh_kind}:{q}): {len(repo_names)} repos, {len(emails)} emails, active UTC hours={dict(sorted(hour_hist.items()))}{tz_note}",
         added_e,
         added_r,
         ev["sha256"],
@@ -2626,6 +2671,193 @@ async def collect_fetch_page(
     )
 
 
+_EXIF_KEEP_KEYS = frozenset(
+    {
+        "Make",
+        "Model",
+        "Software",
+        "CreateDate",
+        "ModifyDate",
+        "DateTimeOriginal",
+        "GPSLatitude",
+        "GPSLongitude",
+        "Author",
+        "Creator",
+        "Producer",
+        "OffsetTime",
+        "OffsetTimeOriginal",
+    }
+)
+
+
+def _detect_media_ext(url: str, raw: bytes) -> str:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "webp"
+    if raw.startswith(b"%PDF-"):
+        return "pdf"
+    suf = Path(urlsplit(url).path).suffix.lstrip(".").lower()
+    if suf and suf.isalnum() and len(suf) <= 8:
+        return suf
+    return "bin"
+
+
+def _compute_dhash(raw: bytes) -> str:
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as img:
+            gray = img.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
+            pixels = list(gray.getdata())
+        bits = 0
+        for row in range(8):
+            base = row * 9
+            for col in range(8):
+                bits = (bits << 1) | (1 if pixels[base + col] > pixels[base + col + 1] else 0)
+        return f"dhash:{bits:016x}"
+    except Exception:
+        return f"bhash:{hashlib.sha256(raw).hexdigest()[:16]}"
+
+
+def _hashes_similar(h1: str, h2: str, max_dist: int = 6) -> tuple[bool, int]:
+    if not h1 or not h2:
+        return False, 64
+    if h1.startswith("dhash:") and h2.startswith("dhash:"):
+        with contextlib.suppress(ValueError):
+            dist = (int(h1.split(":", 1)[1], 16) ^ int(h2.split(":", 1)[1], 16)).bit_count()
+            return dist <= max_dist, dist
+    return (h1 == h2), (0 if h1 == h2 else 64)
+
+
+async def _extract_exif(path: Path) -> dict:
+    exif_bin = shutil.which("exiftool")
+    if not exif_bin or not path.is_file():
+        return {}
+    with contextlib.suppress(OSError, asyncio.TimeoutError, ValueError):
+        proc = await asyncio.create_subprocess_exec(
+            exif_bin, "-j", "-n", str(path), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+        )
+        out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+        parsed = json.loads(out_b.decode("utf-8", errors="replace"))
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+            return {k: parsed[0][k] for k in _EXIF_KEEP_KEYS if k in parsed[0] and parsed[0][k] not in ("", None)}
+    return {}
+
+
+async def collect_media_probe(
+    target_url: str,
+    graph: OsintGraph,
+    session,
+    *,
+    opsec: str = "passive",
+    scope: str = "",
+    max_hops: int = DEFAULT_MAX_HOPS,
+    root: Path | None = None,
+    case: str | None = None,
+    fetch_fn=None,
+) -> dict:
+    """Download public avatar/media, extract optional EXIF metadata, compute dHash, and flag same_avatar matches."""
+    if err := check_opsec("media_probe", opsec, target=target_url, scope=scope):
+        return _fail(err, err)
+    raw_u = target_url.strip()
+    url = raw_u if "://" in raw_u else f"https://{raw_u}"
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return _fail(f"invalid http(s) URL: {target_url!r}")
+    host = parts.hostname.lower().rstrip(".")
+
+    if host in ("localhost", "0.0.0.0"):
+        return _fail(f"blocked: SSRF guard disallows local host '{host}'")
+    with contextlib.suppress(ValueError):
+        ip = ipaddress.ip_address(host)
+        if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            return _fail(f"blocked: SSRF guard disallows non-public IP '{host}'")
+
+    if _is_target_host(host, scope, graph):
+        if opsec != "active":
+            return _fail(
+                f"blocked by OPSEC mode ({opsec}): direct media fetch of target host '{host}' requires '--opsec active' and --scope"
+            )
+        if not scope.strip() or not _host_in_scope(host, scope):
+            return _fail(f"blocked: host '{host}' is outside authorized scope '{scope}'")
+
+    try:
+        raw, status, _ = await _cached_fetch(url, session, fetch_fn=fetch_fn, cache_dir=_cache_dir(root), timeout=20.0)
+    except (aiohttp.ClientError, TimeoutError, OSError) as e:
+        return _fail(f"media_probe error: {e}")
+    if status >= 400:
+        return _fail(f"media_probe HTTP {status} for {url}")
+    if len(raw) > 10_000_000:
+        return _fail(f"media_probe rejected oversized artifact ({len(raw)} bytes > 10MB)")
+
+    ext = _detect_media_ext(url, raw)
+    ev = save_evidence(raw, source_family="media_artifact", tier="primary", url=url, ext=ext, root=root, case=case or graph.case)
+    dhash = _compute_dhash(raw)
+    exif = await _extract_exif(Path(ev["abs_path"])) if fetch_fn is None else {}
+
+    media_val = f"media:{ev['sha256'][:16]}"
+    mid, created = graph.add_entity(
+        "media",
+        media_val,
+        hop=1,
+        attrs={"url": url, "dhash": dhash, "exif": exif, "size": len(raw)},
+    )
+    added_e = int(created)
+    added_r = 0
+
+    matched_profiles: list[dict] = []
+    other_hashed: list[tuple[dict, str]] = []
+    for prof in graph.list_entities(kind="profile", limit=500):
+        pattrs = prof.get("attrs") or {}
+        if str(pattrs.get("avatar_url") or "") == url:
+            matched_profiles.append(prof)
+            graph.add_entity("profile", prof["value"], hop=prof["hop"], attrs={"avatar_dhash": dhash})
+            graph.add_relation(int(prof["id"]), mid, "has_avatar", evidence_meta=ev, summary=f"Avatar {dhash} -> {url}")
+            added_r += 1
+        elif oh := str(pattrs.get("avatar_dhash") or ""):
+            other_hashed.append((prof, oh))
+
+    for med in graph.list_entities(kind="media", limit=500):
+        if int(med["id"]) == mid:
+            continue
+        if oh := str((med.get("attrs") or {}).get("dhash") or ""):
+            other_hashed.append((med, oh))
+
+    same_matches: list[str] = []
+    sources_for_match: list[dict] = matched_profiles or [{"id": mid, "kind": "media", "value": media_val}]
+    for src_ent in sources_for_match:
+        src_id = int(src_ent["id"])
+        for cand_ent, oh in other_hashed:
+            if int(cand_ent["id"]) == src_id:
+                continue
+            ok_sim, dist = _hashes_similar(dhash, oh, max_dist=6)
+            if ok_sim:
+                graph.add_relation(
+                    src_id,
+                    int(cand_ent["id"]),
+                    "same_avatar",
+                    attrs={"dhash": dhash, "other_hash": oh, "distance": dist},
+                    evidence_meta=ev,
+                    summary=f"Avatar hash match ({dhash}, dist={dist})",
+                )
+                added_r += 1
+                same_matches.append(f"{cand_ent['kind']}:{cand_ent['value']} (dist={dist})")
+
+    detail = f"url={url}\ndhash={dhash}\nexif={exif or '{}'}\nsame_avatar={same_matches or []}"
+    return _ok(
+        f"media_probe({url}): {ext}, {len(raw)}B, {dhash}, matches={len(same_matches)}",
+        added_e,
+        added_r,
+        ev["sha256"],
+        detail=detail,
+    )
+
+
 async def collect(
     collector: str,
     target: str,
@@ -2652,6 +2884,8 @@ async def collect(
         return await collect_web_search(target, graph, session, max_results=max_results, fetch_fn=fetch_fn, **common)
     if collector == "fetch_page":
         return await collect_fetch_page(target, graph, session, fetch_fn=fetch_fn, **common)
+    if collector == "media_probe":
+        return await collect_media_probe(target, graph, session, fetch_fn=fetch_fn, **common)
     if collector == "crtsh":
         return await collect_crtsh(target, graph, session, fetch_fn=fetch_fn, **common)
     if collector == "wayback":

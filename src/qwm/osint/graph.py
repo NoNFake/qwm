@@ -1,5 +1,6 @@
-"""SQLite WAL entity/relation graph with hop budget, noise filtering, and 3-source proof rules."""
+"""SQLite WAL entity/relation graph with hop budget, noise filtering, FTS5 search, and 3-source proof rules."""
 import contextlib
+import html as _html
 import ipaddress
 import json
 import os
@@ -136,7 +137,27 @@ CREATE TABLE IF NOT EXISTS evidence (
     entity_id INTEGER REFERENCES entities(id),
     summary TEXT NOT NULL DEFAULT ''
 );
+CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts USING fts5(
+    sha256 UNINDEXED,
+    source_url UNINDEXED,
+    content,
+    tokenize='unicode61'
+);
 """
+
+
+_TEXT_EVIDENCE_EXTS = frozenset({".json", ".html", ".htm", ".txt", ".xml", ".md", ".csv"})
+_SCRIPT_STYLE_RE = re.compile(r"(?is)<(?:script|style|noscript)[^>]*>.*?</(?:script|style|noscript)>")
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _clean_for_fts(raw_text: str, ext: str = "") -> str:
+    txt = raw_text
+    if ext.lower() in (".html", ".htm"):
+        txt = _SCRIPT_STYLE_RE.sub(" ", txt)
+        txt = _TAG_RE.sub(" ", txt)
+        txt = _html.unescape(txt)
+    return " ".join(txt.split())[:200_000]
 
 
 def _utc_now() -> str:
@@ -334,7 +355,79 @@ class OsintGraph:
             ),
         )
         self.conn.commit()
+        self._auto_index_evidence(ev_meta, summary=summary)
         return int(cur.lastrowid)
+
+    def _auto_index_evidence(self, ev_meta: dict, *, summary: str = "") -> None:
+        sha = str(ev_meta.get("sha256") or "")
+        if not sha:
+            return
+        if self.conn.execute("SELECT 1 FROM evidence_fts WHERE sha256=? LIMIT 1", (sha,)).fetchone():
+            return
+        url = str(ev_meta.get("url") or "")
+        text = ""
+        cand_paths: list[Path] = []
+        if ap := ev_meta.get("abs_path"):
+            cand_paths.append(Path(str(ap)))
+        if rp := ev_meta.get("path"):
+            p = Path(str(rp))
+            cand_paths.append(self.root / p if not p.is_absolute() else p)
+            cand_paths.append(self.case_path / "evidence" / p.name)
+        for path in cand_paths:
+            if path.is_file() and not path.is_symlink():
+                ext = path.suffix.lower()
+                if ext in _TEXT_EVIDENCE_EXTS:
+                    with contextlib.suppress(OSError):
+                        if path.stat().st_size <= 524_288:
+                            text = _clean_for_fts(path.read_text(encoding="utf-8", errors="replace"), ext)
+                break
+        if not text:
+            text = _clean_for_fts(summary or url)
+        if text:
+            self.index_evidence(sha, url, text)
+
+    def index_evidence(self, sha256: str, source_url: str, content: str) -> None:
+        if not sha256 or not content.strip():
+            return
+        if self.conn.execute("SELECT 1 FROM evidence_fts WHERE sha256=? LIMIT 1", (sha256,)).fetchone():
+            return
+        self.conn.execute(
+            "INSERT INTO evidence_fts(sha256, source_url, content) VALUES(?, ?, ?)",
+            (sha256, source_url, content[:200_000]),
+        )
+        self.conn.commit()
+
+    def search_evidence(self, query: str, limit: int = 10) -> list[dict]:
+        q = query.strip()
+        if not q:
+            return []
+        lim = max(1, min(int(limit), 50))
+        sql = (
+            "SELECT sha256, source_url, snippet(evidence_fts, 2, '[', ']', '...', 24) AS snippet "
+            "FROM evidence_fts WHERE evidence_fts MATCH ? LIMIT ?"
+        )
+        try:
+            rows = self.conn.execute(sql, (q, lim)).fetchall()
+        except sqlite3.OperationalError:
+            tokens = [t.replace('"', "") for t in q.split() if t.replace('"', "")]
+            if not tokens:
+                return []
+            safe_q = " AND ".join(f'"{t}"' for t in tokens)
+            try:
+                rows = self.conn.execute(sql, (safe_q, lim)).fetchall()
+            except sqlite3.OperationalError:
+                return []
+        return [dict(r) for r in rows]
+
+    def get_evidence_by_sha(self, sha256: str) -> dict | None:
+        s = sha256.strip().lower()
+        if not s:
+            return None
+        row = self.conn.execute(
+            "SELECT * FROM evidence WHERE sha256=? OR sha256 LIKE ? ORDER BY id DESC LIMIT 1",
+            (s, f"{s}%"),
+        ).fetchone()
+        return dict(row) if row else None
 
     def add_relation(
         self,

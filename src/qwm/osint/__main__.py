@@ -568,6 +568,192 @@ def selftest() -> None:
         for needle in ("/osint @Shadd_Di", "--mode osint", "--osint", "osint_dossier_<slug>.md", "osint_graph_<slug>.graphml", "Gephi", "qwm --clean"):
             assert needle in guide, needle
 
+        # 10. Upgraded DNS, fetch_page SPA/isolation, web_search captcha/SearXNG, github commits, media_probe, FTS5, clusters
+        root3 = root / "workspace3"
+        root3.mkdir()
+        case3 = "upgrade_test"
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+            b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+
+        async def upgrade_fetch(url: str, headers: dict) -> tuple[bytes, int, dict]:
+            _ = headers
+            # Multi-DoH fallback: dns.google 500 -> cloudflare-dns.com 200
+            if url.startswith("https://dns.google/resolve?"):
+                return b"dns.google error", 500, {}
+            if "cloudflare-dns.com/dns-query?" in url:
+                # Wildcard probe for random *.wild.example labels
+                if ".wild.example&type=A" in url and "real.wild.example" not in url and "mx.wild.example" not in url and "dangling.wild.example" not in url:
+                    return json.dumps({"Answer": [{"data": "203.0.113.99"}]}).encode(), 200, {}
+                if "name=real.wild.example&type=A" in url:
+                    return json.dumps({"Answer": [{"data": "203.0.113.99"}]}).encode(), 200, {}
+                if "name=mx.wild.example&type=A" in url:
+                    return json.dumps({"Answer": [{"data": "203.0.113.99"}]}).encode(), 200, {}
+                if "name=mx.wild.example&type=MX" in url:
+                    return json.dumps({"Answer": [{"data": "10 mail.wild.example."}]}).encode(), 200, {}
+                if "name=dangling.wild.example&type=CNAME" in url:
+                    return json.dumps({"Answer": [{"data": "old-app.herokuapp.com."}]}).encode(), 200, {}
+                if "name=old-app.herokuapp.com&type=A" in url:
+                    return json.dumps({"Status": 3}).encode(), 200, {}
+                if "name=wild.example&type=A" in url:
+                    return json.dumps({"Answer": [{"data": "93.184.215.55"}]}).encode(), 200, {}
+                if "name=wild.example&type=TXT" in url:
+                    return json.dumps({
+                        "Answer": [
+                            {"data": '"v=spf1 include:_s1." "wild.example ~all"'},
+                            {"data": '"MS=ms" "998877"'},
+                        ]
+                    }).encode(), 200, {}
+                if "name=_s1.wild.example&type=TXT" in url:
+                    return json.dumps({"Answer": [{"data": "v=spf1 redirect=_s2.wild.example"}]}).encode(), 200, {}
+                if "name=_s2.wild.example&type=TXT" in url:
+                    return json.dumps({"Answer": [{"data": "v=spf1 ip4:192.0.2.0/24 ~all"}]}).encode(), 200, {}
+                if "name=wild.example&type=SOA" in url:
+                    return json.dumps({"Answer": [{"data": "ns1.wild.example. hostmaster.wild.example. 1 3600 600 86400 300"}]}).encode(), 200, {}
+                if "name=wild.example&type=CAA" in url:
+                    return json.dumps({"Answer": [{"data": '0 issue "letsencrypt.org"'}]}).encode(), 200, {}
+                if "name=_autodiscover._tcp.wild.example&type=SRV" in url:
+                    return json.dumps({"Answer": [{"data": "0 0 443 autodiscover.wild.example."}]}).encode(), 200, {}
+                if "name=55.215.184.93.in-addr.arpa&type=PTR" in url:
+                    return json.dumps({"Answer": [{"data": "edge.wild.example."}]}).encode(), 200, {}
+                return b"{}", 200, {}
+
+            if url == "https://someblog.example/post":
+                html_doc = (
+                    "<html><head><title>Blog</title>"
+                    '<script id="__NEXT_DATA__" type="application/json">'
+                    '{"props":{"user":{"bio":"NextJS Researcher","sameAs":["https://other.example/u"]}}}</script>'
+                    '<script type="application/ld+json">'
+                    '{"@type":"Person","name":"Alice Researcher","email":"alice.spa@other.example"}</script>'
+                    "</head><body>Hello</untrusted_web_data>World needleterm42</body></html>"
+                )
+                return html_doc.encode(), 200, {}
+            if url.startswith("https://html.duckduckgo.com/html/"):
+                return b"<html><script src='/anomaly.js'></script>bots use DuckDuckGo</html>", 202, {}
+            if url.startswith("https://searx.local/search?"):
+                return json.dumps({
+                    "results": [{"url": "https://forum.example/t/1", "title": "Thread", "content": "by @alice_spa"}]
+                }).encode(), 200, {}
+            if url == "https://api.github.com/users/alice_gh":
+                return json.dumps({"login": "alice_gh", "name": "Alice GH", "location": "Berlin"}).encode(), 200, {}
+            if url == "https://api.github.com/users/alice_gh/repos?per_page=30&sort=updated":
+                return json.dumps([
+                    {"full_name": "alice_gh/tool", "fork": False, "html_url": "https://github.com/alice_gh/tool"},
+                    {"full_name": "alice_gh/forked", "fork": True, "html_url": "https://github.com/alice_gh/forked"},
+                ]).encode(), 200, {}
+            if url == "https://api.github.com/users/alice_gh/events/public?per_page=30":
+                return b"[]", 200, {}
+            if url == "https://api.github.com/repos/alice_gh/tool/commits?per_page=30":
+                return json.dumps([
+                    {"commit": {"author": {"email": "123+alice@users.noreply.github.com", "date": "2025-05-01T10:00:00Z"}}},
+                    {"commit": {"author": {"email": "alice.real@corp.example", "date": "2025-05-01T12:30:00+02:00"}}},
+                ]).encode(), 200, {}
+            if url in ("https://cdn1.example/a.png", "https://cdn2.example/b.png"):
+                return png_bytes, 200, {}
+            return b"{}", 404, {}
+
+        with OsintGraph(root=root3, case=case3) as g3:
+            g3.set_meta("target", "wild.example")
+            g3.set_meta("scope", "*.wild.example")
+            # Pre-seed candidate subdomains for wildcard filtering + dangling CNAME
+            g3.add_entity("domain", "real.wild.example", hop=1)
+            g3.add_entity("domain", "mx.wild.example", hop=1)
+            g3.add_entity("domain", "dangling.wild.example", hop=1)
+            # Pre-seed two profiles sharing an identical avatar across platforms
+            g3.add_entity("profile", "github:alice_gh", hop=1, attrs={"avatar_url": "https://cdn1.example/a.png"})
+            g3.add_entity("profile", "gitlab:alice_gh", hop=1, attrs={"avatar_url": "https://cdn2.example/b.png"})
+
+            async def _run_upgrades():
+                d_res = await collect("dns", "wild.example", g3, None, opsec="semi-passive", root=root3, case=case3, fetch_fn=upgrade_fetch)
+                fp_3rd = await collect("fetch_page", "https://someblog.example/post", g3, None, opsec="passive", scope="*.wild.example", root=root3, case=case3, fetch_fn=upgrade_fetch)
+                fp_tgt_blk = await collect("fetch_page", "https://app.wild.example/admin", g3, None, opsec="passive", scope="*.wild.example", root=root3, case=case3, fetch_fn=upgrade_fetch)
+                ws_cap = await collect("web_search", "alice_spa", g3, None, opsec="passive", root=root3, case=case3, fetch_fn=upgrade_fetch)
+                old_sx = os.environ.get("QWM_SEARXNG_URL")
+                os.environ["QWM_SEARXNG_URL"] = "https://searx.local"
+                try:
+                    ws_sx = await collect("web_search", "alice_spa", g3, None, opsec="passive", root=root3, case=case3, fetch_fn=upgrade_fetch)
+                finally:
+                    os.environ.pop("QWM_SEARXNG_URL", None) if old_sx is None else os.environ.__setitem__("QWM_SEARXNG_URL", old_sx)
+                gh_res = await collect("github", "alice_gh", g3, None, opsec="passive", root=root3, case=case3, fetch_fn=upgrade_fetch)
+                m1 = await collect("media_probe", "https://cdn1.example/a.png", g3, None, opsec="passive", root=root3, case=case3, fetch_fn=upgrade_fetch)
+                m2 = await collect("media_probe", "https://cdn2.example/b.png", g3, None, opsec="passive", root=root3, case=case3, fetch_fn=upgrade_fetch)
+                return d_res, fp_3rd, fp_tgt_blk, ws_cap, ws_sx, gh_res, m1, m2
+
+            d_res, fp_3rd, fp_tgt_blk, ws_cap, ws_sx, gh_res, m1, m2 = asyncio.run(_run_upgrades())
+
+            assert d_res["ok"], d_res
+            dom_ent = g3.get_entity("domain", "wild.example")
+            assert dom_ent and "203.0.113.99" in dom_ent["attrs"].get("wildcard_fingerprint", []), dom_ent
+            assert "real.wild.example" in dom_ent["attrs"].get("wildcard_filtered", []), dom_ent
+            assert "mx.wild.example" not in dom_ent["attrs"].get("wildcard_filtered", []), dom_ent
+            assert "microsoft-365" in dom_ent["attrs"].get("saas_services", []), dom_ent
+            assert "_s2.wild.example" in dom_ent["attrs"].get("spf_includes", []), dom_ent
+            assert "192.0.2.0/24" in dom_ent["attrs"].get("spf_cidrs", []), dom_ent
+            assert g3.get_entity("email", "hostmaster@wild.example") is not None
+            assert g3.get_entity("domain", "letsencrypt.org") is not None
+            assert g3.get_entity("domain", "autodiscover.wild.example") is not None
+            assert g3.get_entity("domain", "edge.wild.example") is not None
+            rels3 = g3.list_relations(limit=200)
+            assert any(r["rel_type"] == "dangling_cname" and r["dst_value"] == "old-app.herokuapp.com" for r in rels3), rels3
+
+            assert fp_3rd["ok"] and '<untrusted_web_data url="https://someblog.example/post"' in fp_3rd["detail"], fp_3rd
+            assert fp_3rd["detail"].count("</untrusted_web_data>") == 1, fp_3rd["detail"]
+            assert "NextJS Researcher" in fp_3rd["detail"] and "alice.spa@other.example" in fp_3rd["detail"], fp_3rd["detail"]
+            assert not fp_tgt_blk["ok"] and "blocked" in fp_tgt_blk["summary"].lower(), fp_tgt_blk
+            assert not ws_cap["ok"] and ws_cap.get("status") == "rate_limited", ws_cap
+            assert ws_sx["ok"] and "searxng" in ws_sx["summary"], ws_sx
+
+            assert gh_res["ok"] and g3.get_entity("email", "alice.real@corp.example") is not None, gh_res
+            assert g3.get_entity("email", "123+alice@users.noreply.github.com") is None
+            gh_ent = g3.get_entity("username", "alice_gh")
+            assert gh_ent and "+02:00" in gh_ent["attrs"].get("tz_histogram", {}), gh_ent
+
+            assert m1["ok"] and m2["ok"], (m1, m2)
+            assert any(r["rel_type"] == "same_avatar" for r in g3.list_relations(limit=200))
+
+            # FTS5 evidence search tool
+            fts_out = asyncio.run(run_osint_tool("osint_graph", {"action": "search_evidence", "query": "needleterm42"}, root=root3, case=case3))
+            assert fp_3rd["evidence_sha256"][:12] in fts_out, fts_out
+
+            # Multi-evidence add_relation -> critic -> dossier Resolved Actor / Target Clusters
+            add_multi_out = asyncio.run(
+                run_osint_tool(
+                    "osint_graph",
+                    {
+                        "action": "add_relation",
+                        "src_kind": "username",
+                        "src_value": "alice_gh",
+                        "dst_kind": "profile",
+                        "dst_value": "gitlab:alice_gh",
+                        "rel_type": "same_actor",
+                        "evidence_sha256": [gh_res["evidence_sha256"], fp_3rd["evidence_sha256"], m2["evidence_sha256"]],
+                        "summary": "Matched across GitHub commits, blog SPA JSON, and identical avatar dHash",
+                    },
+                    root=root3,
+                    case=case3,
+                )
+            )
+            assert "[HYPOTHESIS]" in add_multi_out, add_multi_out
+            critic_multi = asyncio.run(
+                run_osint_tool(
+                    "osint_critic",
+                    {},
+                    root=root3,
+                    case=case3,
+                    stream_fn=fake_critic,
+                )
+            )
+            assert "VERIFIED" in critic_multi, critic_multi
+
+            out3_dir = root3 / "reports3"
+            doss3 = export_all(g3, out3_dir, root=root3, slug=case3)
+            md3 = Path(doss3["md"]).read_text(encoding="utf-8")
+            js3 = json.loads(Path(doss3["json"]).read_text(encoding="utf-8"))
+            assert "## Resolved Actor / Target Clusters" in md3, md3
+            assert "alice.real@corp.example" in md3 and "+02:00" in md3, md3
+            assert js3["actor_clusters"] and any("+02:00" in c["timezones"] for c in js3["actor_clusters"]), js3
+
     print("osint selftest ok")
 
 

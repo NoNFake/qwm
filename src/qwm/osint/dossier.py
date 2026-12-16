@@ -16,6 +16,121 @@ def _safe_out(out_dir: Path, name: str) -> Path:
     return dest
 
 
+_CLUSTER_EDGE_TYPES = frozenset({"same_actor", "alias_of", "same_avatar", "has_profile", "pgp_uid"})
+_STATUS_RANK = {"REFUTED": 0, "LEAD": 1, "HYPOTHESIS": 2, "VERIFIED": 3}
+
+
+def build_actor_clusters(
+    graph: OsintGraph,
+    entities: list[dict] | None = None,
+    rels: list[dict] | None = None,
+) -> list[dict]:
+    """Aggregate connected non-refuted identity components into Actor / Target cluster summaries."""
+    ents = entities if entities is not None else graph.list_entities(limit=500)
+    rlist = rels if rels is not None else graph.list_relations(limit=500)
+    ent_by_id: dict[int, dict] = {int(e["id"]): e for e in ents}
+
+    parent: dict[int, int] = {eid: eid for eid in ent_by_id}
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    adj_rels: dict[int, list[dict]] = {}
+    for r in rlist:
+        s_id, d_id = int(r["src_id"]), int(r["dst_id"])
+        adj_rels.setdefault(s_id, []).append(r)
+        adj_rels.setdefault(d_id, []).append(r)
+        if r.get("status") == "REFUTED" or r.get("rel_type") not in _CLUSTER_EDGE_TYPES:
+            continue
+        se, de = ent_by_id.get(s_id), ent_by_id.get(d_id)
+        if se and de and not se.get("noise_reason") and not de.get("noise_reason"):
+            union(s_id, d_id)
+
+    groups: dict[int, list[dict]] = {}
+    for eid, ent in ent_by_id.items():
+        if ent.get("noise_reason"):
+            continue
+        groups.setdefault(find(eid), []).append(ent)
+
+    clusters: list[dict] = []
+    for root_id, members in groups.items():
+        if len(members) < 2 and not any(int(m["hop"]) == 0 for m in members):
+            continue
+        member_ids = {int(m["id"]) for m in members}
+        handles: set[str] = set()
+        profiles: set[str] = set()
+        names: set[str] = set()
+        locations: set[str] = set()
+        timezones: set[str] = set()
+        emails: set[str] = set()
+        domains: set[str] = set()
+        best_status = "LEAD"
+
+        for m in members:
+            k, v = str(m["kind"]), str(m["value"])
+            attrs = m.get("attrs") or {}
+            if k == "username":
+                handles.add(v)
+            elif k == "profile":
+                profiles.add(v)
+            elif k == "email":
+                emails.add(v)
+            elif k == "domain":
+                domains.add(v)
+            if nm := str(attrs.get("name") or attrs.get("display_name") or "").strip():
+                names.add(nm)
+            if loc := str(attrs.get("location") or "").strip():
+                locations.add(loc)
+            if isinstance(attrs.get("tz_histogram"), dict):
+                timezones.update(str(t) for t in attrs["tz_histogram"] if t)
+            for rel in adj_rels.get(int(m["id"]), []):
+                if rel.get("status") == "REFUTED":
+                    continue
+                st = str(rel.get("status") or "LEAD")
+                if rel.get("rel_type") in _CLUSTER_EDGE_TYPES and _STATUS_RANK.get(st, 0) > _STATUS_RANK.get(best_status, 0):
+                    best_status = st
+                other_id = int(rel["dst_id"]) if int(rel["src_id"]) == int(m["id"]) else int(rel["src_id"])
+                other = ent_by_id.get(other_id)
+                if not other or other.get("noise_reason"):
+                    continue
+                okind, oval = str(other["kind"]), str(other["value"])
+                rt = str(rel.get("rel_type") or "")
+                if okind == "email" and rt in ("uses_email", "contains_email", "soa_contact_for", "pgp_uid"):
+                    emails.add(oval)
+                elif okind == "domain" and rt in ("owns_domain", "links_to_domain", "subdomain_of"):
+                    domains.add(oval)
+
+        if not (len(members) >= 2 or emails or domains or names or locations or timezones):
+            continue
+        members_sorted = sorted(members, key=lambda x: (int(x["hop"]), int(x["id"])))
+        label = f"{members_sorted[0]['kind']}:{members_sorted[0]['value']}"
+        clusters.append(
+            {
+                "cluster_id": root_id,
+                "label": label,
+                "status": best_status,
+                "member_count": len(member_ids),
+                "handles": sorted(handles),
+                "profiles": sorted(profiles),
+                "names": sorted(names),
+                "locations": sorted(locations),
+                "timezones": sorted(timezones),
+                "emails": sorted(emails),
+                "domains": sorted(domains),
+            }
+        )
+    clusters.sort(key=lambda c: (-_STATUS_RANK.get(c["status"], 0), -c["member_count"], c["label"]))
+    return clusters
+
+
 def export_markdown(
     graph: OsintGraph,
     out_path: Path,
@@ -64,6 +179,28 @@ def export_markdown(
         f"- **Evidence Artifacts:** {summ['evidence_artifacts']}",
         "",
     ]
+    lines += ["## Resolved Actor / Target Clusters", ""]
+    clusters = build_actor_clusters(graph, entities=entities, rels=rels)
+    if clusters:
+        for idx, cl in enumerate(clusters, 1):
+            lines.append(f"### Cluster {idx}: `{cl['label']}` [{cl['status']}] ({cl['member_count']} nodes)")
+            if cl["handles"]:
+                lines.append(f"- **Handles:** {', '.join(f'`{h}`' for h in cl['handles'])}")
+            if cl["profiles"]:
+                lines.append(f"- **Profiles:** {', '.join(f'`{p}`' for p in cl['profiles'][:15])}")
+            if cl["names"]:
+                lines.append(f"- **Names:** {', '.join(cl['names'][:10])}")
+            if cl["locations"]:
+                lines.append(f"- **Locations:** {', '.join(cl['locations'][:10])}")
+            if cl["timezones"]:
+                lines.append(f"- **Observed Timezones:** {', '.join(f'`{t}`' for t in cl['timezones'])}")
+            if cl["emails"]:
+                lines.append(f"- **Emails:** {', '.join(f'`{e}`' for e in cl['emails'][:15])}")
+            if cl["domains"]:
+                lines.append(f"- **Domains:** {', '.join(f'`{d}`' for d in cl['domains'][:15])}")
+            lines.append("")
+    else:
+        lines += ["_No multi-node actor/target clusters resolved._", ""]
 
     def _rel_line(r: dict) -> str:
         evs = ev_by_rel.get(int(r["id"]), [])
@@ -135,13 +272,16 @@ def export_markdown(
 
 
 def export_json(graph: OsintGraph, out_path: Path) -> Path:
-    """Export full graph snapshot (meta, summary, entities, relations, evidence) as JSON."""
+    """Export full graph snapshot (meta, summary, actor_clusters, entities, relations, evidence) as JSON."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    entities = graph.list_entities(limit=5000)
+    rels = graph.list_relations(limit=5000)
     payload = {
         "meta": graph.all_meta(),
         "summary": graph.summary(),
-        "entities": graph.list_entities(limit=5000),
-        "relations": graph.list_relations(limit=5000),
+        "actor_clusters": build_actor_clusters(graph, entities=entities, rels=rels),
+        "entities": entities,
+        "relations": rels,
         "evidence": graph.list_evidence(limit=10000),
     }
     out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

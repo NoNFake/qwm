@@ -57,7 +57,7 @@ OSINT_SCHEMAS = [
                     "collector": {
                         "type": "string",
                         "enum": [
-                            "handle_variants", "username_enum", "web_search", "fetch_page",
+                            "handle_variants", "username_enum", "web_search", "fetch_page", "media_probe",
                             "crtsh", "wayback", "github", "gitlab", "pgp",
                             "git_local", "gravatar", "rdap", "dns", "http_trackers",
                         ],
@@ -81,7 +81,19 @@ OSINT_SCHEMAS = [
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["summary", "entities", "relations", "pivots", "add_entity", "add_relation"],
+                        "enum": [
+                            "summary",
+                            "entities",
+                            "relations",
+                            "pivots",
+                            "search_evidence",
+                            "add_entity",
+                            "add_relation",
+                        ],
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "FTS5 search query across stored evidence (for action=search_evidence)",
                     },
                     "kind": {"type": "string"},
                     "value": {"type": "string"},
@@ -95,6 +107,16 @@ OSINT_SCHEMAS = [
                     "tier": {"type": "string", "enum": ["primary", "secondary"]},
                     "url": {"type": "string"},
                     "summary": {"type": "string"},
+                    "evidence_sha256": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "list of existing evidence SHA-256 hashes to attach in add_relation",
+                    },
+                    "source_families": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "optional distinct source_family tags corresponding to evidence_sha256",
+                    },
                     "limit": {"type": "integer"},
                 },
                 "required": ["action"],
@@ -222,6 +244,18 @@ async def run_osint_tool(
                 elif action == "pivots":
                     rows = graph.unexpanded_pivots(max_hops=max_hops, limit=limit)
                     res = "\n".join(f"{e['kind']}:{e['value']} (hop={e['hop']})" for e in rows) or "no eligible pivots"
+                elif action == "search_evidence":
+                    q = str(args.get("query") or "").strip()
+                    if not q:
+                        return "error: 'query' is required for search_evidence"
+                    hits = graph.search_evidence(q, limit=min(limit, 25))
+                    res = (
+                        "\n".join(
+                            f"- sha256={h['sha256'][:12]} ({h['source_url']}): {h['snippet']}"
+                            for h in hits
+                        )
+                        or f"no evidence matches for {q!r}"
+                    )
                 elif action == "add_entity":
                     ek = str(args.get("kind") or "").strip()
                     ev = str(args.get("value") or "").strip()
@@ -237,14 +271,35 @@ async def run_osint_tool(
                         return "error: src_kind, src_value, dst_kind, dst_value, rel_type are required"
                     sid_e, _ = graph.add_entity(sk, sv, hop=1)
                     did_e, _ = graph.add_entity(dk, dv, hop=1)
+                    summ = str(args.get("summary") or f"{sk}:{sv} {rt} {dk}:{dv}")
                     ev_meta = None
+                    attached = 0
                     if fam := str(args.get("source_family") or "").strip():
                         tier = str(args.get("tier") or "secondary")
                         url = str(args.get("url") or "manual://observation")
-                        summ = str(args.get("summary") or f"{sk}:{sv} {rt} {dk}:{dv}")
                         ev_meta = save_evidence(summ, source_family=fam, tier=tier, url=url, ext="txt", root=base, case=case)
-                    rid = graph.add_relation(sid_e, did_e, rt, evidence_meta=ev_meta, summary=str(args.get("summary") or ""))
-                    res = f"relation #{rid} recorded"
+                        attached += 1
+                    rid = graph.add_relation(sid_e, did_e, rt, evidence_meta=ev_meta, summary=summ)
+
+                    raw_shas = args.get("evidence_sha256")
+                    sha_list = (
+                        [str(s).strip() for s in raw_shas if str(s).strip()]
+                        if isinstance(raw_shas, list)
+                        else ([str(raw_shas).strip()] if isinstance(raw_shas, str) and raw_shas.strip() else [])
+                    )
+                    raw_fams = args.get("source_families")
+                    fam_list = [str(f).strip() for f in raw_fams] if isinstance(raw_fams, list) else []
+                    for idx, sha in enumerate(sha_list):
+                        rec = graph.get_evidence_by_sha(sha)
+                        if not rec:
+                            continue
+                        meta = dict(rec)
+                        if idx < len(fam_list) and fam_list[idx]:
+                            meta["source_family"] = fam_list[idx]
+                        graph.add_evidence(meta, relation_id=rid, summary=summ)
+                        attached += 1
+                    status = graph.recompute_status(rid)
+                    res = f"relation #{rid} [{status}] recorded (evidence={attached})"
                 else:
                     return f"error: unknown osint_graph action: {action!r}"
                 _audit(name, {"action": action}, res)
