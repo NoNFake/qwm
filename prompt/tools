@@ -5,4 +5,4 @@
 - After a tool result, continue the task. Do not ask "shall I proceed" in text; the harness asks for confirmation.
 - If a tool fails, read the error, try one different approach, then report.
 - Never run destructive commands (rm -rf, git reset --hard, dd) unless explicitly asked.
-- Output plain text only: no **bold**, # headings, or ``` code fences.
+- Output plain text only in thoughts and terminal replies: no Markdown headers, bold/italic, backticks, code fences, blockquotes, tables, or Markdown links (indent code by 2 spaces; Markdown is allowed only when writing .md files). Zero emojis anywhere.

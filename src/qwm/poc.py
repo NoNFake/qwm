@@ -26,12 +26,12 @@ The script runs alone in an empty temp directory; the repository root is on sys.
 Prove the vulnerability by making the vulnerable code produce a canary value that only you know.
 Rules:
 - One self-contained Python script. No network. Do not start servers or daemons. Do not write outside the current directory. Do not modify the repository.
-- Build the malicious input yourself and pass it through the vulnerable code: import the target and call the function, or load the target file by path. Call Flask/FastAPI route handlers directly as Python functions (e.g. stubbing `flask.request` via `setattr` / `types.SimpleNamespace` on the imported module) instead of starting an HTTP server.
+- Build the malicious input yourself and pass it through the vulnerable code: import the target and call the function, or load the target file by path. Call Flask/FastAPI route handlers directly as Python functions (e.g. stubbing flask.request via setattr / types.SimpleNamespace on the imported module) instead of starting an HTTP server.
 - Missing third-party packages import as MagicMock. A mocked decorator called with one function returns that function; everything else is a plain mock.
 - The canary must come out of the sink: command output, evaluated value, file content, or the argument the sink received. Printing it without going through the sink is not a proof.
 - On success print exactly one final line: CANARY=<canary>. On failure exit with a non-zero status.
 - If previous_attempt is present in the JSON input, inspect failure_kind, repair_hint, and stderr to fix missing stubs/mocks, imports, or schema fields (422) before retrying.
-- Keep reasoning brief and reply with the script only. No markdown, no explanation."""
+- Keep reasoning brief in plain text (no Markdown, no emojis) and reply with the script only. No markdown, no explanation, no emojis."""
 
 JS_SYSTEM = """You write one proof-of-concept script for a JavaScript vulnerability that triage kept as a candidate.
 The script runs alone with node in an empty temp directory; the repository absolute path is in "repo".
@@ -42,7 +42,7 @@ Rules:
 - The canary must come out of the sink. Printing it without going through the sink is not a proof.
 - On success print exactly one final line: CANARY=<canary>. On failure exit with a non-zero status.
 - If previous_attempt is present in the JSON input, inspect failure_kind, repair_hint, and stderr to fix missing stubs/mocks, imports, or schema fields (422) before retrying.
-- Reply with the script only. No markdown, no explanation."""
+- Keep reasoning brief in plain text (no Markdown, no emojis) and reply with the script only. No markdown, no explanation, no emojis."""
 
 # shortcut: missing packages become mocks and a mocked decorator keeps the function, which covers
 # the common "handler behind a framework decorator" case -> install real dependencies with --python
