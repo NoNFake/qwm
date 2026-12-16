@@ -253,6 +253,23 @@ class OsintGraph:
     def all_meta(self) -> dict[str, str]:
         return {str(r["key"]): str(r["value"]) for r in self.conn.execute("SELECT key, value FROM meta ORDER BY key")}
 
+    def append_operator_brief(self, text: str) -> str:
+        """Append unverified operator hints to case meta['operator_brief'], avoiding duplicate lines."""
+        clean = text.strip()
+        existing = self.get_meta("operator_brief").strip()
+        if not clean:
+            return existing
+        if clean not in [ln.strip() for ln in existing.splitlines()]:
+            merged = f"{existing}\n{clean}" if existing else clean
+            self.set_meta("operator_brief", merged)
+            return merged
+        return existing
+
+    def clear_operator_brief(self) -> None:
+        """Remove meta['operator_brief'] from the current case database."""
+        self.conn.execute("DELETE FROM meta WHERE key='operator_brief'")
+        self.conn.commit()
+
     @staticmethod
     def _row_to_entity(row: sqlite3.Row) -> dict:
         d = dict(row)
@@ -632,6 +649,11 @@ class OsintGraph:
             f"entities={s['entities_total']} (noise={s['noise_entities']}) {s['entities_by_kind']}",
             f"relations={s['relations_total']} {s['relations_by_status']} · evidence_files={s['evidence_artifacts']}",
         ]
+        if brief := self.get_meta("operator_brief").strip():
+            flat = " ; ".join(ln.strip() for ln in brief.splitlines() if ln.strip())
+            lines.append(
+                f"Operator Brief (unverified hints - use to prioritize pivots, NOT as confirmed proof): {flat}"
+            )
         for r in self.list_relations(limit=limit):
             lines.append(
                 f"#{r['id']} [{r['status']}] {r['src_kind']}:{r['src_value']} --{r['rel_type']}--> "

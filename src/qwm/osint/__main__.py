@@ -754,6 +754,43 @@ def selftest() -> None:
             assert "alice.real@corp.example" in md3 and "+02:00" in md3, md3
             assert js3["actor_clusters"] and any("+02:00" in c["timezones"] for c in js3["actor_clusters"]), js3
 
+    # 11. _parse_osint_args & per-case operator_brief persistence in graph.db + dossier
+    from .. import _init_osint_case, _parse_osint_args
+    assert _parse_osint_args("@Shadd_Di kurd, lives in Europe") == ("@Shadd_Di", "kurd, lives in Europe")
+    assert _parse_osint_args('"Иван Иванов" живет в Киеве') == ("Иван Иванов", "живет в Киеве")
+    assert _parse_osint_args("'John Doe' doesn't use O'Connor's email") == (
+        "John Doe",
+        "doesn't use O'Connor's email",
+    )
+    assert _parse_osint_args("@alice O'Connor doesn't post") == ("@alice", "O'Connor doesn't post")
+    assert _parse_osint_args("@NoNFake") == ("@NoNFake", "")
+    assert _parse_osint_args("") == ("", "")
+
+    with tempfile.TemporaryDirectory() as d_brief:
+        root_b = Path(d_brief)
+        slug_b, prompt_b = _init_osint_case("@Shadd_Di kurd, doesn't use real name", root=root_b)
+        assert slug_b == "shadd_di", slug_b
+        assert "Operator Brief (unverified hints" in prompt_b and "kurd, doesn't use real name" in prompt_b, prompt_b
+        slug_b2, prompt_b2 = _init_osint_case("@Shadd_Di linked to channel X", root=root_b)
+        assert slug_b2 == "shadd_di"
+        assert "kurd, doesn't use real name" in prompt_b2 and "linked to channel X" in prompt_b2, prompt_b2
+        with OsintGraph(root=root_b, case=slug_b) as gb:
+            ent_b = gb.get_entity("username", "shadd_di")
+            assert ent_b is not None and ent_b["hop"] == 0, ent_b
+            assert gb.get_meta("target") == "@Shadd_Di"
+            stored_b = gb.get_meta("operator_brief")
+            assert "kurd, doesn't use real name" in stored_b and "linked to channel X" in stored_b, stored_b
+            summ_b = asyncio.run(run_osint_tool("osint_graph", {"action": "summary"}, root=root_b, case=slug_b))
+            assert "Operator Brief (unverified hints" in summ_b and "linked to channel X" in summ_b, summ_b
+            doss_b = export_all(gb, root_b / "reports_b", root=root_b, slug=slug_b)
+            md_b = Path(doss_b["md"]).read_text(encoding="utf-8")
+            js_b = json.loads(Path(doss_b["json"]).read_text(encoding="utf-8"))
+            assert "Operator Brief (unverified hints)" in md_b, md_b
+            assert "kurd, doesn't use real name" in md_b and "linked to channel X" in md_b, md_b
+            assert "kurd, doesn't use real name" in js_b["meta"].get("operator_brief", ""), js_b["meta"]
+            gb.clear_operator_brief()
+            assert gb.get_meta("operator_brief") == "" and "operator_brief" not in gb.all_meta()
+
     print("osint selftest ok")
 
 
