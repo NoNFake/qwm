@@ -993,7 +993,7 @@ def selftest() -> None:
             ui.dots = d
             bars.append(ui.format_bar())
         assert ".  " in bars[0] and ".. " in bars[1] and "..." in bars[2], bars
-        assert "bg 2 running" in bars[0] and "[1-2 inspect]" in bars[0], bars[0]
+        assert "bg 2 running" in bars[0] and "[1, 2]" in bars[0] and "[1-2 inspect]" in bars[0], bars[0]
         assert _EMOJI_RE.search(bars[0]) is None, bars[0]
 
         ui.write_line(1, "alpha", "  │1 alpha")
