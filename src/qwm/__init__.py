@@ -519,7 +519,7 @@ class _DelegateUI:
         done = sum(1 for t in self.tasks if t["state"] in ("done", "error"))
         if not running and not queued:
             return ""
-        tags = " ".join(f"│{i}" for i in running)
+        tags = ", ".join(str(i) for i in running)
         q_s = f" · {queued} queued" if queued else ""
         elapsed = int(time.monotonic() - self.t0)
         return self._fit(
