@@ -1,6 +1,20 @@
 Changelog
 =========
 
+0.3.3 - 2026-12-16
+------------------
+added
+  - interactive /osint <target> autonomous investigation loop with per-target case isolation (.qwm/osint/<slug>/), handle_variants, username_enum (with maigret/sherlock CLI merge), web_search (with DDG captcha detection and SearXNG/Brave fallback), and scope-blocklisted fetch_page (with __NEXT_DATA__/JSON-LD extraction and <untrusted_web_data> delimiters)
+  - OSINT DNS hardening: multi-resolver DoH fallback (Google, Cloudflare, Quad9), wildcard DNS filtering, 5-hop CNAME chains + dangling_cname detection, split TXT + SaaS entities, recursive SPF, SOA email extraction, CAA, SRV, and reverse PTR
+  - OSINT GitHub commit email/timezone mining, media_probe collector (EXIF metadata + dHash same_avatar detection), SQLite FTS5 evidence search (osint_graph search_evidence), multi-evidence add_relation, and Resolved Actor / Target Clusters dossier summary
+  - animated background task status bar and live per-task inspect/overview switching for delegate sub-agents
+fixed
+  - live DSML attribute parsing, streaming DSML suppression, and DSML loop abort guard
+  - osint_critic session/env wiring in interactive and orchestrator runs; soft-404 and bot-challenge filtering in username_enum
+  - removed UI emojis and enforced strict plain-text (no Markdown in thoughts/chat; Markdown only in .md files) and zero-emoji rules across prompts and stream output
+changed
+  - default QWM_MAX_ROUNDS to 0 (unlimited tool rounds)
+
 0.3.2 - 2026-12-16
 ------------------
 added
