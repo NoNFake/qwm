@@ -17,7 +17,7 @@ def selftest() -> None:
         _usage_panel, _ver, confirm, loop,
     )
     from qwm import chat as _chat
-    from qwm.chat import Reply, _DsmlFilter, _Wrap, _headers, _md_info, _norm_usage, _num_env, _to_responses, _usage_cost, _wrap_text, feed, stream
+    from qwm.chat import Reply, _EMOJI_RE, _DsmlFilter, _Wrap, _headers, _md_info, _norm_usage, _num_env, _to_responses, _usage_cost, _wrap_text, feed, stream
     from qwm.eval import check_case
     from qwm.tools import MAX_FILE as _mf, _read_text, out_of_scope, run as run_tool, safe, sanitize_terminal
 
@@ -499,8 +499,16 @@ def selftest() -> None:
     assert nu["prompt_tokens_details"]["cached_tokens"] == 4 and nu["completion_tokens_details"]["reasoning_tokens"] == 2
     assert qwm.PROMPT_DIR is not None and qwm.PROMPT_DIR.is_dir()
     assert "fuckcode" not in _load_system()
+    assert "NO MARKDOWN IN THOUGHTS OR CHAT" in _load_system()
+    assert "ZERO EMOJIS ANYWHERE" in _load_system()
     assert "fuckcode" in _load_mode("fuck")
+    assert _EMOJI_RE.search(_load_system()) is None
+    assert _EMOJI_RE.search(_load_mode("osint")) is None
+    assert _EMOJI_RE.search(_load_mode("fuck")) is None
     assert _load_mode("nonexistent") == "" and _load_mode("../system") == ""
+    em_text, em_think, em_calls = [], [], {}
+    feed({"choices": [{"delta": {"reasoning_content": "step \U0001f680", "content": "привет \U0001f44d │1"}}]}, em_text, em_think, em_calls, lambda *a: None)
+    assert "".join(em_think) == "step " and "".join(em_text) == "привет  │1", (em_think, em_text)
     assert _ver("v0.2.0") > _ver("0.1.0") and _ver("v0.1.0") == _ver("0.1.0")
     assert _ver("1.0.0-rc1") == (1, 0, 0) and _ver("v0.10.0") > _ver("v0.9.9")
     # a missing prompt dir falls back to DEFAULT, never to files in the current directory
@@ -986,6 +994,7 @@ def selftest() -> None:
             bars.append(ui.format_bar())
         assert ".  " in bars[0] and ".. " in bars[1] and "..." in bars[2], bars
         assert "bg 2 running" in bars[0] and "[1-2 inspect]" in bars[0], bars[0]
+        assert _EMOJI_RE.search(bars[0]) is None, bars[0]
 
         ui.write_line(1, "alpha", "  │1 alpha")
         ui.write_line(2, "beta", "  │2 beta")

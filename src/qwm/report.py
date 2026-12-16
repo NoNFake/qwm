@@ -22,7 +22,8 @@ SEVERITIES = ("Critical", "High", "Medium", "Low")
 LEVEL = {"Critical": "error", "High": "error", "Medium": "warning", "Low": "note"}
 
 SYSTEM = """You write the report for one verified vulnerability. Its proof of concept was executed and printed its canary, so the finding is real.
-Reply with strict JSON only: no markdown, no prose, no code fences.
+Use plain text only in reasoning (no Markdown, zero emojis anywhere).
+Reply with strict JSON only: no markdown, no prose, no code fences, no emojis.
 {"severity": "Critical|High|Medium|Low", "summary": "<2-3 short sentences: what an attacker can do, and where>", "patch": "<unified diff against the repository root that removes the vulnerability>", "cvss": {"AV": "N|A|L|P", "AC": "L|H", "PR": "N|L|H", "UI": "N|R", "S": "U|C", "C": "H|L|N", "I": "H|L|N", "A": "H|L|N"}}
 The patch must be a minimal unified diff with "--- a/<file>" and "+++ b/<file>" headers and @@ hunk headers. Change only the lines needed to fix the vulnerability.
 The cvss object holds CVSS 3.1 base metrics for this finding."""

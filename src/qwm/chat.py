@@ -348,14 +348,24 @@ def _norm_usage(u: dict | None) -> dict | None:
     }
 
 
+_EMOJI_RE = re.compile(
+    r"[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\u2600-\u27BF\u231A-\u231B\u23E9-\u23FA\u2B50\u2B55\ufe0f]"
+)
+
+
+def _strip_emojis(text: str) -> str:
+    """Strip Unicode emojis and pictographs so terminal output stays emoji-free."""
+    return _EMOJI_RE.sub("", text) if text else text
+
+
 def feed(chunk: dict, text: list, think: list, calls: dict, emit=_print) -> None:
     if typ := chunk.get("type"):
         if typ in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
-            if piece := chunk.get("delta"):
+            if piece := _strip_emojis(chunk.get("delta") or ""):
                 think.append(piece)
                 emit(piece, True)
         elif typ == "response.output_text.delta":
-            if piece := chunk.get("delta"):
+            if piece := _strip_emojis(chunk.get("delta") or ""):
                 if not text and think:
                     emit("\n")
                 text.append(piece)
@@ -395,10 +405,10 @@ def feed(chunk: dict, text: list, think: list, calls: dict, emit=_print) -> None
 
     for choice in chunk.get("choices") or []:
         delta = choice.get("delta") or {}
-        if piece := delta.get("reasoning_content"):
+        if piece := _strip_emojis(delta.get("reasoning_content") or ""):
             think.append(piece)
             emit(piece, True)
-        if piece := delta.get("content"):
+        if piece := _strip_emojis(delta.get("content") or ""):
             if not text and think:
                 emit("\n")
             text.append(piece)
