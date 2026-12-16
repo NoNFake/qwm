@@ -19,6 +19,23 @@ def normalize_handle(raw: str) -> str:
     return raw.strip().lstrip("@").lower()
 
 
+def normalize_collector_target(collector: str, target: str) -> str:
+    """Normalize a collector target for consistent per-case deduplication."""
+    t = (target or "").strip()
+    col = (collector or "").strip().lower()
+    if col in ("handle_variants", "username_enum", "github", "gitlab", "pgp", "gravatar"):
+        return t.lstrip("@").lower()
+    if col in ("crtsh", "wayback", "dns", "rdap"):
+        return t.lower().rstrip(".")
+    if col == "web_search":
+        return " ".join(t.split()).lower()
+    if col in ("fetch_page", "media_probe", "http_trackers"):
+        return t.rstrip("/")
+    if col == "git_local":
+        return t
+    return t.lower()
+
+
 def case_slug(target: str) -> str:
     """Return a filesystem-safe, traversal-free lowercase slug for an OSINT case target."""
     s = target.strip()
@@ -142,6 +159,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts USING fts5(
     source_url UNINDEXED,
     content,
     tokenize='unicode61'
+);
+CREATE TABLE IF NOT EXISTS collector_runs (
+    collector TEXT NOT NULL,
+    target TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    PRIMARY KEY (collector, target)
 );
 """
 
@@ -270,6 +294,23 @@ class OsintGraph:
         self.conn.execute("DELETE FROM meta WHERE key='operator_brief'")
         self.conn.commit()
 
+    def get_collector_run(self, collector: str, target: str) -> dict | None:
+        """Return a prior collector_runs row for (collector, target) in this case, or None."""
+        row = self.conn.execute(
+            "SELECT collector, target, ts, summary FROM collector_runs WHERE collector=? AND target=?",
+            (collector, target),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def record_collector_run(self, collector: str, target: str, summary: str) -> None:
+        """Record a completed collector run in collector_runs for this case."""
+        self.conn.execute(
+            "INSERT INTO collector_runs(collector, target, ts, summary) VALUES(?, ?, ?, ?) "
+            "ON CONFLICT(collector, target) DO UPDATE SET ts=excluded.ts, summary=excluded.summary",
+            (collector, target, _utc_now(), summary),
+        )
+        self.conn.commit()
+
     @staticmethod
     def _row_to_entity(row: sqlite3.Row) -> dict:
         d = dict(row)
@@ -365,7 +406,7 @@ class OsintGraph:
                 ev_meta["source_family"],
                 ev_meta["tier"],
                 ev_meta["url"],
-                ev_meta["captured_utc"],
+                str(ev_meta.get("captured_utc") or "").strip() or _utc_now(),
                 relation_id,
                 entity_id,
                 summary,
@@ -591,9 +632,44 @@ class OsintGraph:
         rows = self.conn.execute(f"SELECT * FROM entities {where} ORDER BY hop, id LIMIT ?", params).fetchall()
         return [self._row_to_entity(r) for r in rows]
 
-    def list_relations(self, *, status: str | None = None, limit: int = 100) -> list[dict]:
-        where = "WHERE r.status=?" if status else ""
-        params: list[object] = [status] if status else []
+    def list_relations(
+        self,
+        *,
+        status: str | None = None,
+        rel_type: str | None = None,
+        src_kind: str | None = None,
+        src_value: str | None = None,
+        dst_kind: str | None = None,
+        dst_value: str | None = None,
+        limit: int = 100,
+    ) -> list[dict]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if status and status.strip():
+            clauses.append("UPPER(r.status)=UPPER(?)")
+            params.append(status.strip())
+        if rel_type and rel_type.strip():
+            clauses.append("LOWER(r.rel_type)=LOWER(?)")
+            params.append(rel_type.strip())
+        for alias, kind_arg, val_arg in (("s", src_kind, src_value), ("d", dst_kind, dst_value)):
+            k_clean = (kind_arg or "").strip()
+            v_clean = (val_arg or "").strip()
+            if k_clean:
+                clauses.append(f"LOWER({alias}.kind)=LOWER(?)")
+                params.append(k_clean)
+            if v_clean:
+                if k_clean:
+                    v_norm = self.normalize(k_clean, v_clean)
+                    clauses.append(f"LOWER({alias}.value)=LOWER(?)")
+                    params.append(v_norm)
+                else:
+                    v_bare = v_clean.lstrip("@")
+                    clauses.append(
+                        f"(LOWER({alias}.value)=LOWER(?) OR LOWER({alias}.value)=LOWER(?) "
+                        f"OR LOWER({alias}.kind || ':' || {alias}.value)=LOWER(?))"
+                    )
+                    params.extend([v_clean, v_bare, v_clean])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(int(limit))
         sql = f"""
             SELECT r.*, s.kind AS src_kind, s.value AS src_value, s.noise_reason AS src_noise,
