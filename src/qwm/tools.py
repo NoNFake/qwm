@@ -65,6 +65,23 @@ def _extract_hosts(cmd: str) -> set[str]:
     return hosts
 
 
+_OSINT_INTERNAL_PATH_RE = re.compile(
+    r"(?:\.qwm[/\\]osint(?:_cache)?\b|\bosint[/\\][^\s;|&]*[/\\](?:evidence|graph\.db)\b)",
+    re.I,
+)
+
+
+def osint_evidence_bash_block(cmd: str) -> str | None:
+    """Return a redirect hint when bash tries to parse .qwm/osint/ artifacts directly."""
+    if _OSINT_INTERNAL_PATH_RE.search(cmd):
+        return (
+            "blocked: do not parse .qwm/osint/ evidence or graph.db via bash; "
+            "use osint_graph(action='search_evidence', query=...) or "
+            "osint_graph(action='summary'|'entities'|'relations'|'pivots') instead"
+        )
+    return None
+
+
 def passive_block(cmd: str, scope: str = "") -> list[str]:
     """Hosts in cmd disallowed in passive OPSEC mode (everything except loopback and passive third-party APIs)."""
     _ = scope
@@ -487,6 +504,11 @@ async def run(
             if not isinstance(cmd, str) or not cmd.strip():
                 return "error: missing 'cmd'"
             cmd = cmd.strip()
+            in_osint = bool(os.getenv("QWM_OPSEC", "").strip()) or opsec_mode is not None or case is not None
+            if in_osint:
+                if hint := osint_evidence_bash_block(cmd):
+                    _audit(name, {"cmd": cmd}, hint)
+                    return hint
             if os.getenv("QWM_OPSEC", "").strip().lower() == "passive":
                 if pbad := passive_block(cmd):
                     res = (

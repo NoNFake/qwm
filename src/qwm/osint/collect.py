@@ -1484,19 +1484,32 @@ async def collect_pgp(
     q = raw_q.lstrip("@")
     if not q:
         return _fail("empty PGP query")
+    if _is_generic_pgp_query(q):
+        return _ok(f"pgp({q}): skipped generic single-name query (pair with surname, handle, or email)", 0, 0, "")
     is_email = bool(_EMAIL_RE.fullmatch(q))
     is_keyid = bool(_KEYID_RE.fullmatch(q))
+    should_ingest = is_email or is_keyid
     seed_kind = "email" if is_email else "username"
-    seed_id, seed_hop, perr = _seed_and_check(graph, seed_kind, q, max_hops)
-    if seed_id is None:
-        return _fail(perr, perr)
+    seed_id: int | None = None
+    seed_hop = 0
+    if should_ingest:
+        seed_id, seed_hop, perr = _seed_and_check(graph, seed_kind, q, max_hops)
+        if seed_id is None:
+            return _fail(perr, perr)
+    elif existing := graph.get_entity("username", q):
+        if int(existing["hop"]) >= max_hops:
+            return _fail(
+                f"pivot blocked for username:{q} (hop_budget:{existing['hop']}>={max_hops})",
+                "hop_budget",
+            )
+        seed_hop = int(existing["hop"])
 
     urls = (
         [
             f"https://keys.openpgp.org/pks/lookup?op=index&options=mr&search={quote(q)}",
             f"https://keyserver.ubuntu.com/pks/lookup?op=index&options=mr&search={quote(q)}",
         ]
-        if (is_email or is_keyid)
+        if should_ingest
         else [f"https://keyserver.ubuntu.com/pks/lookup?op=index&options=mr&search={quote(q)}"]
     )
     raw = b""
@@ -1526,6 +1539,7 @@ async def collect_pgp(
 
     keys: list[str] = []
     emails: set[str] = set()
+    parsed_lines: list[str] = []
     cur_key_id: int | None = None
     added_e = added_r = 0
 
@@ -1536,54 +1550,55 @@ async def collect_pgp(
             keyid = parts[1].strip().upper()
             flags = parts[6].strip().lower() if len(parts) > 6 else ""
             keys.append(keyid)
-            kid, created = graph.add_entity(
-                "pgp_key",
-                keyid,
-                hop=seed_hop + 1,
-                attrs={"algo": parts[2] if len(parts) > 2 else "", "bits": parts[3] if len(parts) > 3 else "", "flags": flags},
-            )
-            added_e += int(created)
-            cur_key_id = kid
-            graph.add_relation(
-                seed_id,
-                kid,
-                "has_pgp_key",
-                attrs={"flags": flags},
-                evidence_meta=ev,
-                summary=f"OpenPGP key {keyid[:16]}",
-            )
-            added_r += 1
+            parsed_lines.append(f"pub {keyid} (flags={flags or '-'})")
+            if should_ingest and seed_id is not None:
+                kid, created = graph.add_entity(
+                    "pgp_key",
+                    keyid,
+                    hop=seed_hop + 1,
+                    attrs={"algo": parts[2] if len(parts) > 2 else "", "bits": parts[3] if len(parts) > 3 else "", "flags": flags},
+                )
+                added_e += int(created)
+                cur_key_id = kid
+                graph.add_relation(
+                    seed_id,
+                    kid,
+                    "has_pgp_key",
+                    attrs={"flags": flags},
+                    evidence_meta=ev,
+                    summary=f"OpenPGP key {keyid[:16]}",
+                )
+                added_r += 1
         elif tag == "uid" and len(parts) >= 2 and parts[1].strip():
             uid_text = unquote(parts[1])
+            parsed_lines.append(f"  uid {uid_text[:180]}")
             for em in _EMAIL_RE.findall(uid_text):
                 em_low = em.lower()
                 emails.add(em_low)
-                eid, created = graph.add_entity("email", em_low, hop=seed_hop + 1, attrs={"pgp_uid": uid_text[:160]})
-                added_e += int(created)
-                anchor = cur_key_id if cur_key_id is not None else seed_id
-                graph.add_relation(
-                    anchor,
-                    eid,
-                    "pgp_uid_email",
-                    evidence_meta=ev,
-                    summary=f"OpenPGP UID {uid_text[:120]}",
-                )
-                added_r += 1
-                if seed_kind == "username":
+                if should_ingest and seed_id is not None:
+                    eid, created = graph.add_entity("email", em_low, hop=seed_hop + 1, attrs={"pgp_uid": uid_text[:160]})
+                    added_e += int(created)
+                    anchor = cur_key_id if cur_key_id is not None else seed_id
                     graph.add_relation(
-                        seed_id,
+                        anchor,
                         eid,
-                        "uses_email",
+                        "pgp_uid_email",
                         evidence_meta=ev,
-                        summary=f"OpenPGP UID email {em_low}",
+                        summary=f"OpenPGP UID {uid_text[:120]}",
                     )
                     added_r += 1
 
+    graph.add_evidence(ev, summary=f"pgp({q}): {len(keys)} key(s), {len(emails)} UID email(s)")
+    stage_note = "" if should_ingest else " (staged in evidence; query by email/fingerprint or use osint_graph to record verified keys)"
+    detail = "\n".join(parsed_lines[:40])
+    if detail and stage_note:
+        detail += f"\nnote:{stage_note}"
     return _ok(
-        f"pgp({q}): {len(keys)} key(s), {len(emails)} UID email(s) (+{added_e} entities)",
+        f"pgp({q}): {len(keys)} key(s), {len(emails)} UID email(s) (+{added_e} entities){stage_note}",
         added_e,
         added_r,
         ev["sha256"],
+        detail=detail,
     )
 
 
@@ -2272,11 +2287,12 @@ async def collect_username_enum(
         clues = _extract_clues(str(hit.get("bio") or ""), list(hit.get("outbound_links") or []))
         for link in list(hit.get("outbound_links") or [])[:10]:
             dom = _clean_domain(urlsplit(link if "://" in link else f"https://{link}").hostname or "")
-            if dom:
-                did, d_cr = graph.add_entity("domain", dom, hop=seed_hop + 1)
-                added_e += int(d_cr)
-                graph.add_relation(pid, did, "links_to_domain", evidence_meta=ev, summary=f"{plat} link {dom}")
-                added_r += 1
+            if not dom or _is_boilerplate_domain(dom):
+                continue
+            did, d_cr = graph.add_entity("domain", dom, hop=seed_hop + 1)
+            added_e += int(d_cr)
+            graph.add_relation(pid, did, "links_to_domain", evidence_meta=ev, summary=f"{plat} link {dom}")
+            added_r += 1
         for em in clues["emails"]:
             eid, e_cr = graph.add_entity("email", em, hop=seed_hop + 1)
             added_e += int(e_cr)
@@ -2413,6 +2429,21 @@ async def _fallback_web_search(
     return None
 
 
+_SEO_NOISE_DOMAINS = frozenset(
+    {
+        "namegeneratorcentral.com", "usersniper.com", "idcrawl.com",
+        "usernamegenerator.com", "usernamesearcher.com", "instantusername.com",
+        "wikihow.com", "lingojam.com",
+    }
+)
+
+
+def _is_seo_noise_domain(dom: str) -> bool:
+    """Return True for SEO username-generator or aggregator directory domains."""
+    low = (dom or "").strip().lower().rstrip(".")
+    return bool(low) and any(low == d or low.endswith(f".{d}") for d in _SEO_NOISE_DOMAINS)
+
+
 async def collect_web_search(
     query: str,
     graph: OsintGraph,
@@ -2426,7 +2457,7 @@ async def collect_web_search(
     case: str | None = None,
     fetch_fn=None,
 ) -> dict:
-    """Run passive web search via DuckDuckGo (with captcha detection + SearXNG/Brave fallback)."""
+    """Run passive web search (DDG + SearXNG/Brave fallback), index raw evidence in FTS5, and return ranked hits."""
     if err := check_opsec("web_search", opsec, target=query, scope=scope):
         return _fail(err, err)
     q = query.strip()
@@ -2456,16 +2487,16 @@ async def collect_web_search(
             parser = _DdgParser()
             with contextlib.suppress(ValueError):
                 parser.feed(html_text)
-            hits = parser.finalize()[:limit]
+            hits = parser.finalize()[: limit * 2]
     except (aiohttp.ClientError, TimeoutError, OSError) as e:
-        fb = await _fallback_web_search(q, limit, session, fetch_fn=fetch_fn, cache_dir=cdir)
+        fb = await _fallback_web_search(q, limit * 2, session, fetch_fn=fetch_fn, cache_dir=cdir)
         if not fb:
             return _fail(f"web_search network error: {e}")
         hits, ev_raw, ev_url, provider = fb
         ev_ext = "json"
 
     if ddg_blocked:
-        fb = await _fallback_web_search(q, limit, session, fetch_fn=fetch_fn, cache_dir=cdir)
+        fb = await _fallback_web_search(q, limit * 2, session, fetch_fn=fetch_fn, cache_dir=cdir)
         if fb:
             hits, ev_raw, ev_url, provider = fb
             ev_ext = "json"
@@ -2480,47 +2511,86 @@ async def collect_web_search(
             res["status"] = "rate_limited"
             return res
 
+    filtered_hits: list[dict] = []
+    dropped_seo = 0
+    for hit in hits:
+        dom = _clean_domain(urlsplit(hit["url"]).hostname or "")
+        if _is_seo_noise_domain(dom):
+            dropped_seo += 1
+            continue
+        filtered_hits.append(hit)
+        if len(filtered_hits) >= limit:
+            break
+
     ev = save_evidence(
         ev_raw, source_family="web_search", tier="secondary", url=ev_url, ext=ev_ext, root=root, case=case or graph.case
     )
+    graph.add_evidence(ev, summary=f"web_search({q!r}, {provider}): {len(filtered_hits)} results")
 
-    seed_kind = "email" if _EMAIL_RE.fullmatch(q) else ("domain" if _clean_domain(q) else "query")
-    seed_id, _ = graph.add_entity(seed_kind, q, hop=0)
-
-    added_e = added_r = 0
-    lines: list[str] = []
-    for idx, hit in enumerate(hits, 1):
-        dom = _clean_domain(urlsplit(hit["url"]).hostname or "")
-        if dom:
-            did, d_cr = graph.add_entity("domain", dom, hop=1)
-            added_e += int(d_cr)
-            graph.add_relation(
-                seed_id, did, "mentioned_in",
-                attrs={"url": hit["url"], "title": hit["title"][:160], "provider": provider},
-                evidence_meta=ev,
-                summary=f"{provider} hit: {hit['url']}",
-            )
-            added_r += 1
-        clues = _extract_clues(f"{hit['title']} {hit['snippet']}", [hit["url"]])
-        for em in clues["emails"]:
-            eid, e_cr = graph.add_entity("email", em, hop=1)
-            added_e += int(e_cr)
-            graph.add_relation(seed_id, eid, "uses_email", evidence_meta=ev, summary=f"Search snippet email {em}")
-            added_r += 1
-        for mh in clues["handles"]:
-            hid, h_cr = graph.add_entity("username", mh, hop=1)
-            added_e += int(h_cr)
-            graph.add_relation(seed_id, hid, "mentions_handle", evidence_meta=ev, summary=f"Search snippet @{mh}")
-            added_r += 1
-        lines.append(f"[{idx}] {hit['title'] or '(no title)'}\n    {hit['url']}\n    {hit['snippet']}")
+    lines = [
+        f"[{idx}] {hit['title'] or '(no title)'}\n    {hit['url']}\n    {hit['snippet']}"
+        for idx, hit in enumerate(filtered_hits, 1)
+    ]
 
     return _ok(
-        f"web_search({q!r}, {provider}): {len(hits)} results (+{added_e} entities)",
-        added_e,
-        added_r,
+        f"web_search({q!r}, {provider}): {len(filtered_hits)} results (staged in evidence, {dropped_seo} SEO filtered)",
+        0,
+        0,
         ev["sha256"],
         detail="\n".join(lines) or "no search results parsed",
     )
+
+
+_PUBLIC_PLATFORM_HOSTS = frozenset(
+    {
+        "t.me", "telegram.org", "cdn4.telesco.pe", "telesco.pe",
+        "github.com", "raw.githubusercontent.com", "gitlab.com",
+        "youtube.com", "youtu.be", "reddit.com", "medium.com",
+        "linkedin.com", "leetcode.com", "keybase.io", "pypi.org",
+        "habr.com", "steamcommunity.com", "dev.to",
+        "news.ycombinator.com", "web.archive.org", "archive.today",
+    }
+)
+_BOILERPLATE_DOMAINS = frozenset(
+    {
+        "blog.medium.com", "help.medium.com", "policy.medium.com", "status.medium.com",
+        "docs.github.com", "learn.github.com", "support.github.com", "status.github.com",
+        "githubstatus.com", "schema.org", "w3.org", "creativecommons.org", "ogp.me", "opengraph.org",
+    }
+)
+_COMMON_GIVEN_NAMES = frozenset(
+    {
+        "yurii", "yuri", "yuriy", "ivan", "john", "alex", "alexander", "oleksandr",
+        "andrii", "andrey", "andrew", "sergey", "serhii", "dmitry", "dmytro", "max",
+        "maxim", "maksym", "nikita", "mykyta", "artem", "roman", "denis", "denys",
+        "vlad", "vladislav", "michael", "mikhail", "mykhailo", "david", "daniel",
+        "james", "robert", "chris", "paul", "mark", "peter", "anna", "maria",
+        "elena", "olga", "kate", "emma", "sarah", "liam", "noah", "lucas",
+        "adam", "eric", "kevin", "brian", "jason", "ryan", "sam", "ben",
+        "tom", "dan", "joe", "bob", "tim", "leo", "ali", "omar",
+        "mohammed", "ahmed", "hassan", "mustafa",
+    }
+)
+
+
+def _is_boilerplate_domain(dom: str) -> bool:
+    """Return True for known platform-help/schema boilerplate domains."""
+    low = (dom or "").strip().lower().rstrip(".")
+    return bool(low) and any(low == b or low.endswith(f".{b}") for b in _BOILERPLATE_DOMAINS)
+
+
+def _is_public_platform_domain(dom: str) -> bool:
+    """Return True if dom matches a public platform/archive host."""
+    low = (dom or "").strip().lower().rstrip(".")
+    return bool(low) and any(low == p or low.endswith(f".{p}") for p in _PUBLIC_PLATFORM_HOSTS)
+
+
+def _is_generic_pgp_query(query: str) -> bool:
+    """Return True for bare single-token common/short given names that yield bulk keyserver noise."""
+    q = (query or "").strip().lstrip("@")
+    if not q or _EMAIL_RE.fullmatch(q) or _KEYID_RE.fullmatch(q):
+        return False
+    return " " not in q and "." not in q and q.isalpha() and (len(q) < 6 or q.lower() in _COMMON_GIVEN_NAMES)
 
 
 def _is_target_host(host: str, scope: str, graph: OsintGraph) -> bool:
@@ -2528,6 +2598,8 @@ def _is_target_host(host: str, scope: str, graph: OsintGraph) -> bool:
     low = host.lower().rstrip(".")
     if scope.strip() and _host_in_scope(low, scope):
         return True
+    if any(low == p or low.endswith(f".{p}") for p in _PUBLIC_PLATFORM_HOSTS):
+        return False
     target_meta = graph.get_meta("target", "").strip()
     if target_meta:
         thost = (
@@ -2549,6 +2621,59 @@ def _is_target_host(host: str, scope: str, graph: OsintGraph) -> bool:
 def _sanitize_untrusted_text(text: str) -> str:
     """Escape prompt-injection tag boundaries inside fetched web content."""
     return re.sub(r"(?i)</?untrusted_web_data\b", "[escaped-tag", text)
+
+
+_CONSENT_WALL_MARKERS = (
+    "before you continue to youtube",
+    "before you continue to google",
+    "før du fortsætter til youtube",
+    "sign in to view",
+    "log in to continue",
+    "you must log in to continue",
+    "create an account or log in",
+    "please log in to view",
+)
+_PROFILE_URL_PATH_RE = re.compile(
+    r"^/(?:s/[a-z0-9_]{3,}|@[a-z0-9_.-]{2,}|(?:user|u)/[a-z0-9_.-]{2,}|id/[a-z0-9_.-]{2,}|[a-z]{2}/users/[a-z0-9_.-]{2,}|[a-z0-9_.-]{2,39})/?$",
+    re.I,
+)
+
+
+def _is_consent_or_login_wall(url: str, host: str, title: str, visible: str) -> bool:
+    """Detect consent interstitials (e.g., consent.youtube.com) or hard login walls."""
+    _ = url
+    if host.startswith("consent."):
+        return True
+    sample = f"{title}\n{visible[:2000]}".lower()
+    return any(m in sample for m in _CONSENT_WALL_MARKERS)
+
+
+def _page_passes_anchor_gate(
+    url: str, host: str, title: str, visible: str, spa_blob: str, graph: OsintGraph,
+) -> bool:
+    """Allow auto-extracting outbound links/handles only for profile pages or pages matching a target anchor."""
+    if _is_public_platform_domain(host):
+        path = urlsplit(url).path or "/"
+        if _PROFILE_URL_PATH_RE.match(path):
+            return True
+    norm_u = url.rstrip("/").lower()
+    for prof in graph.list_entities(kind="profile", limit=200):
+        pu = str((prof.get("attrs") or {}).get("url") or "").rstrip("/").lower()
+        if pu and pu == norm_u:
+            return True
+    anchors: set[str] = set()
+    if raw_t := graph.get_meta("target", "").strip().lstrip("@").lower():
+        if len(raw_t) >= 3:
+            anchors.add(raw_t)
+    for ent in graph.list_entities(max_hop=0, include_noise=False, limit=50):
+        if ent["kind"] in ("username", "domain", "email"):
+            val = str(ent["value"]).strip().lstrip("@").lower()
+            if len(val) >= 3:
+                anchors.add(val)
+    if not anchors:
+        return False
+    hay = f"{url}\n{title}\n{visible[:4000]}\n{spa_blob[:1500]}".lower()
+    return any(a in hay for a in anchors)
 
 
 async def collect_fetch_page(
@@ -2606,6 +2731,17 @@ async def collect_fetch_page(
     with contextlib.suppress(ValueError):
         ext.feed(html)
     visible = ext.text()
+    title = ext.title.strip() or ext.meta.get("og:title", "")
+    if _is_consent_or_login_wall(url, host, title, visible):
+        graph.add_evidence(ev, summary=f"fetch_page({url}): blocked_consent")
+        res = _fail(
+            f"fetch_page({url}): blocked_consent (consent wall or login interstitial)",
+            blocked="blocked_consent",
+        )
+        res["status"] = "blocked_consent"
+        res["evidence_sha256"] = ev["sha256"]
+        return res
+
     spa_facts, spa_urls = _extract_spa_data(ext.spa_payloads)
     for su in spa_urls:
         if su not in ext._link_seen:
@@ -2614,20 +2750,27 @@ async def collect_fetch_page(
     spa_blob = "\n".join(spa_facts)
     clues = _extract_clues(visible + "\n" + spa_blob + "\n" + html, ext.links)
 
+    graph.add_evidence(ev, summary=f"fetch_page {url}")
     clean_h = _clean_domain(host)
     added_e = added_r = 0
-    if clean_h:
+    if clean_h and _page_passes_anchor_gate(url, host, title, visible, spa_blob, graph):
         seed_id, seed_hop, perr = _seed_and_check(graph, "domain", clean_h, max_hops)
         if seed_id is None:
             seed_id, _ = graph.add_entity("domain", clean_h, hop=0)
             seed_hop = 0
         for link in ext.links[:15]:
             ldom = _clean_domain(urlsplit(link).hostname or "")
-            if ldom and ldom != clean_h:
-                did, d_cr = graph.add_entity("domain", ldom, hop=seed_hop + 1)
-                added_e += int(d_cr)
-                graph.add_relation(seed_id, did, "links_to_domain", evidence_meta=ev, summary=f"Outbound link from {url}")
-                added_r += 1
+            if not ldom or ldom == clean_h or _is_boilerplate_domain(ldom):
+                continue
+            if _is_public_platform_domain(clean_h) and any(
+                (clean_h == p or clean_h.endswith(f".{p}")) and (ldom == p or ldom.endswith(f".{p}"))
+                for p in _PUBLIC_PLATFORM_HOSTS
+            ):
+                continue
+            did, d_cr = graph.add_entity("domain", ldom, hop=seed_hop + 1)
+            added_e += int(d_cr)
+            graph.add_relation(seed_id, did, "links_to_domain", evidence_meta=ev, summary=f"Outbound link from {url}")
+            added_r += 1
         for em in clues["emails"][:10]:
             eid, e_cr = graph.add_entity("email", em, hop=seed_hop + 1)
             added_e += int(e_cr)
@@ -2644,7 +2787,6 @@ async def collect_fetch_page(
             graph.add_relation(seed_id, tid, "uses_tracker", evidence_meta=ev, summary=f"Page tracker on {url}")
             added_r += 1
 
-    title = ext.title.strip() or ext.meta.get("og:title", "")
     desc = ext.meta.get("description") or ext.meta.get("og:description") or ""
     safe_url = url.replace('"', "%22")
     body_parts = [visible[:3500]]
@@ -2805,8 +2947,9 @@ async def collect_media_probe(
         "media",
         media_val,
         hop=1,
-        attrs={"url": url, "dhash": dhash, "exif": exif, "size": len(raw)},
+        attrs={"url": url, "dhash": dhash, "exif": exif, "size": len(raw), "captured_utc": ev["captured_utc"]},
     )
+    graph.add_evidence(ev, entity_id=mid, summary=f"media_probe {url} ({dhash})")
     added_e = int(created)
     added_r = 0
 

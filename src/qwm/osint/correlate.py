@@ -94,7 +94,7 @@ async def critique_relation(
         {"role": "user", "content": json.dumps(payload, indent=2, ensure_ascii=False)},
     ]
     reply = await stream_fn(
-        session, msgs, tools=None, sid=uuid.uuid4().hex, model=model, effort=effort, temp=0.0, emit=lambda *_: None,
+        session, msgs, tools=None, sid=uuid.uuid4().hex, model=model, effort=effort, temperature=0.0, emit=lambda *_: None,
     )
     if stats is not None:
         stats["cost"] = stats.get("cost", 0.0) + _usage_cost(reply.usage, reply.model)[0]

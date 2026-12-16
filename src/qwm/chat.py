@@ -490,6 +490,7 @@ async def stream(
         model=None,
         effort=None,
         temp=None,
+        temperature: float | None = None,
         emit=_print
 ) -> Reply:
     key = os.environ.get("QWM_API_KEY", "").strip()
@@ -497,7 +498,8 @@ async def stream(
         raise RuntimeError("QWM_API_KEY is not set")
     responses = _use_responses()
     eff = effort if effort is not None else EFFORT
-    t = os.getenv("QWM_TEMP") if temp is None else temp
+    eff_temp = temperature if temperature is not None else temp
+    t = os.getenv("QWM_TEMP") if eff_temp is None else eff_temp
     max_tok = int(_num_env("QWM_MAX_TOKENS", 16384) or 16384)
 
     if responses:

@@ -1,5 +1,6 @@
 """OSINT tool schemas and dispatcher for qwm agent turns."""
 import contextlib
+import json
 import os
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from .collect import collect
 from .correlate import critique_all, critique_relation
 from .dossier import export_all
 from .evidence import save_evidence
-from .graph import OsintGraph
+from .graph import OsintGraph, normalize_collector_target
 
 
 def _ensure_home_env() -> None:
@@ -66,6 +67,7 @@ OSINT_SCHEMAS = [
                     "kind": {"type": "string", "enum": ["user", "org"], "description": "for github collector"},
                     "platforms": {"type": "array", "items": {"type": "string"}, "description": "optional platform subset for username_enum"},
                     "max_results": {"type": "integer", "description": "max search results for web_search (default 10)"},
+                    "force": {"type": "boolean", "description": "bypass per-case collector_runs cache and re-run collector"},
                 },
                 "required": ["collector", "target"],
             },
@@ -145,6 +147,8 @@ OSINT_SCHEMAS = [
                 "type": "object",
                 "properties": {
                     "out_dir": {"type": "string", "description": "output directory (default: reports)"},
+                    "assessment": {"type": "string", "description": "concise plain-text analyst synthesis and homonym disambiguation notes"},
+                    "next_pivots": {"type": "array", "items": {"type": "string"}, "description": "recommended next investigation pivots"},
                 },
             },
         },
@@ -198,6 +202,25 @@ async def run_osint_tool(
                 max_results = int(args.get("max_results") or 10)
                 if not collector or not target:
                     return "error: 'collector' and 'target' are required"
+                force = bool(args.get("force", False))
+                run_target = normalize_collector_target(collector, target)
+                if collector == "github" and kind != "user":
+                    run_target = f"{run_target}|kind={kind}"
+                if collector == "username_enum" and platforms:
+                    run_target = (
+                        f"{run_target}|platforms="
+                        f"{','.join(sorted(str(p).strip().lower() for p in platforms if str(p).strip()))}"
+                    )
+                if not force:
+                    prev = graph.get_collector_run(collector, run_target)
+                    if prev is not None:
+                        cached_out = f"[cached in case] {prev['summary']}"
+                        _audit(
+                            name,
+                            {"collector": collector, "target": target, "opsec": opsec_mode, "case": graph.case, "cached": True},
+                            cached_out,
+                        )
+                        return cached_out
                 res = await collect(
                     collector,
                     target,
@@ -218,6 +241,11 @@ async def run_osint_tool(
                     out += f" · sha256={res['evidence_sha256'][:12]}"
                 if res.get("detail"):
                     out += "\n" + str(res["detail"])
+                if res.get("ok"):
+                    saved_summary = res["summary"] + (
+                        f" · sha256={res['evidence_sha256'][:12]}" if res.get("evidence_sha256") else ""
+                    )
+                    graph.record_collector_run(collector, run_target, saved_summary)
                 _audit(name, {"collector": collector, "target": target, "opsec": opsec_mode, "case": graph.case}, res["summary"])
                 return out
 
@@ -235,7 +263,15 @@ async def run_osint_tool(
                         for e in rows
                     ) or "no entities"
                 elif action == "relations":
-                    rows = graph.list_relations(status=args.get("status"), limit=limit)
+                    rows = graph.list_relations(
+                        status=(str(args.get("status") or "").strip() or None),
+                        rel_type=(str(args.get("rel_type") or "").strip() or None),
+                        src_kind=(str(args.get("src_kind") or "").strip() or None),
+                        src_value=(str(args.get("src_value") or "").strip() or None),
+                        dst_kind=(str(args.get("dst_kind") or "").strip() or None),
+                        dst_value=(str(args.get("dst_value") or "").strip() or None),
+                        limit=limit,
+                    )
                     res = "\n".join(
                         f"#{r['id']} [{r['status']}] {r['src_kind']}:{r['src_value']} --{r['rel_type']}--> "
                         f"{r['dst_kind']}:{r['dst_value']} (sources={r['distinct_families']}/primary={r['distinct_primary']})"
@@ -345,7 +381,17 @@ async def run_osint_tool(
                 out_dir = (base / raw_dir).resolve()
                 if not out_dir.is_relative_to(base):
                     return "error: out_dir must stay inside working directory"
-                exp = export_all(graph, out_dir, root=base, slug=case or graph.case)
+                assessment = str(args.get("assessment") or "").strip()
+                raw_p = args.get("next_pivots")
+                next_pivots = [str(p).strip() for p in raw_p if str(p).strip()] if isinstance(raw_p, list) else []
+                if assessment:
+                    graph.set_meta("analyst_assessment", assessment)
+                if next_pivots:
+                    graph.set_meta("next_pivots", json.dumps(next_pivots, ensure_ascii=False))
+                exp = export_all(
+                    graph, out_dir, root=base, slug=case or graph.case,
+                    assessment=assessment, next_pivots=next_pivots,
+                )
                 res = (
                     f"exported dossier -> {exp['md']} (verified={exp['verified']}, "
                     f"hypotheses={exp['hypotheses']}, leads={exp['leads']}, refuted={exp['refuted']}, "

@@ -13,9 +13,9 @@ from pathlib import Path
 from ..chat import Reply
 from ..tools import passive_block, run as run_core_tool
 from . import DEFAULT_MAX_HOPS, OsintGraph, case_dir, case_slug, detect_noise, save_evidence, verify_evidence
-from .collect import _parse_platform_hit, check_opsec, collect, generate_handle_variants
+from .collect import _is_target_host, _parse_platform_hit, check_opsec, collect, generate_handle_variants
 from .correlate import critique_relation
-from .dossier import export_all
+from .dossier import build_actor_clusters, export_all
 from .guide import format_osint_guide
 from .tools import _ensure_home_env, osint_tool_schemas, run_osint_tool
 
@@ -217,6 +217,12 @@ def selftest() -> None:
             "https://keys.openpgp.org/pks/lookup?op=index&options=mr&search=Shadd_Di": (
                 b"Bad request", 400, {},
             ),
+            "https://keys.openpgp.org/pks/lookup?op=index&options=mr&search=shadd%40acme.example": (
+                b"info:1:1\npub:ABCD1234ABCD1234ABCD1234ABCD1234ABCD1234:1:4096:1700000000::\n"
+                b"uid:Shadd%20Di%20%3Cshadd%40acme.example%3E:1700000000::\n",
+                200,
+                {},
+            ),
             "https://gitlab.com/api/v4/users?username=shadd_di": (
                 json.dumps([{
                     "id": 42, "username": "shadd_di", "name": "Shadd Di",
@@ -356,6 +362,7 @@ def selftest() -> None:
                 r_gh = await collect("github", "@Shadd_Di", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
                 r_gl = await collect("gitlab", "@Shadd_Di", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
                 r_pg = await collect("pgp", "@Shadd_Di", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_pg_em = await collect("pgp", "shadd@acme.example", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
                 r_git = await collect("git_local", str(git_repo), g2, None, opsec="passive", root=root2, case=case_name)
                 r_gv = await collect("gravatar", "octo@acme.example", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
                 r_rd = await collect("rdap", "acme.example", g2, None, opsec="semi-passive", root=root2, case=case_name, fetch_fn=mock_fetch)
@@ -363,11 +370,11 @@ def selftest() -> None:
                 r_ht = await collect("http_trackers", "https://dev.acme.example", g2, None, opsec="active", scope="*.acme.example", root=root2, case=case_name, fetch_fn=mock_fetch)
                 return (
                     r_hv, r_en, r_ws, r_fp_tg, r_fp_blk, r_fp_act, r_fp_ssrf,
-                    r_crt, r_wb, r_gh, r_gl, r_pg, r_git, r_gv, r_rd, r_dn, r_ht,
+                    r_crt, r_wb, r_gh, r_gl, r_pg, r_pg_em, r_git, r_gv, r_rd, r_dn, r_ht,
                 )
 
             out = asyncio.run(_run_collectors())
-            r_hv, r_en, r_ws, r_fp_tg, r_fp_blk, r_fp_act, r_fp_ssrf, *rest = out
+            r_hv, r_en, r_ws, r_fp_tg, r_fp_blk, r_fp_act, r_fp_ssrf, r_crt, r_wb, r_gh, r_gl, r_pg, r_pg_em, *rest = out
             assert r_hv["ok"] and "shadd_d" in r_hv["detail"]
             assert r_en["ok"] and "[telegram]" in r_en["detail"] and "[reddit]" in r_en["detail"], r_en
             for dead_plat in ("medium", "pypi", "habr"):
@@ -388,7 +395,8 @@ def selftest() -> None:
 
             assert g2.get_entity("profile", "telegram:shadd_di") is not None
             assert g2.get_entity("username", "shadd_alt") is not None
-            assert g2.get_entity("pgp_key", "ABCD1234ABCD1234ABCD1234ABCD1234ABCD1234") is not None
+            assert r_pg["ok"] and "ABCD1234" in r_pg["detail"] and "staged in evidence" in r_pg["summary"], r_pg
+            assert r_pg_em["ok"] and g2.get_entity("pgp_key", "ABCD1234ABCD1234ABCD1234ABCD1234ABCD1234") is not None
             assert g2.get_entity("repo", "shadd_di/infra") is not None
 
             gh_ent = g2.get_entity("username", "shadd_di")
@@ -790,6 +798,394 @@ def selftest() -> None:
             assert "kurd, doesn't use real name" in js_b["meta"].get("operator_brief", ""), js_b["meta"]
             gb.clear_operator_brief()
             assert gb.get_meta("operator_brief") == "" and "operator_brief" not in gb.all_meta()
+
+    # 12. collector_runs per-case deduplication and OSINT bash guard
+    with tempfile.TemporaryDirectory() as d_dedup:
+        root_c = Path(d_dedup)
+        fetch_calls = 0
+
+        async def counting_fetch(url, headers=None):
+            nonlocal fetch_calls
+            _ = headers
+            fetch_calls += 1
+            if url.endswith("/users/alicedev"):
+                return json.dumps({"login": "AliceDev", "name": "Alice", "blog": ""}).encode(), 200, {}
+            if "/users/alicedev/repos" in url:
+                return b"[]", 200, {}
+            return b"{}", 404, {}
+
+        out1 = asyncio.run(
+            run_osint_tool(
+                "osint_collect",
+                {"collector": "github", "target": "@AliceDev"},
+                root=root_c,
+                case="alice_case",
+                fetch_fn=counting_fetch,
+            )
+        )
+        assert "[cached in case]" not in out1 and fetch_calls >= 2, (out1, fetch_calls)
+        first_calls = fetch_calls
+
+        out2 = asyncio.run(
+            run_osint_tool(
+                "osint_collect",
+                {"collector": "github", "target": "alicedev"},
+                root=root_c,
+                case="alice_case",
+                fetch_fn=counting_fetch,
+            )
+        )
+        assert out2.startswith("[cached in case] ") and fetch_calls == first_calls, (out2, fetch_calls)
+
+        import shutil as _shutil
+        _shutil.rmtree(root_c / ".qwm" / "osint_cache", ignore_errors=True)
+        out3 = asyncio.run(
+            run_osint_tool(
+                "osint_collect",
+                {"collector": "github", "target": "alicedev", "force": True},
+                root=root_c,
+                case="alice_case",
+                fetch_fn=counting_fetch,
+            )
+        )
+        assert "[cached in case]" not in out3 and fetch_calls == first_calls * 2, (out3, fetch_calls)
+
+        blocked_out = asyncio.run(
+            run_osint_tool(
+                "osint_collect",
+                {"collector": "dns", "target": "example.com"},
+                opsec_mode="passive",
+                root=root_c,
+                case="alice_case",
+                fetch_fn=counting_fetch,
+            )
+        )
+        assert "blocked" in blocked_out, blocked_out
+        with OsintGraph(root=root_c, case="alice_case") as gc:
+            assert gc.get_collector_run("dns", "example.com") is None
+            assert gc.get_collector_run("github", "alicedev") is not None
+
+        async def deny_confirm(_q: str) -> bool:
+            return False
+
+        keep_opsec2 = os.environ.get("QWM_OPSEC")
+        try:
+            os.environ["QWM_OPSEC"] = "active"
+            b1 = asyncio.run(run_core_tool("bash", {"cmd": "grep -r needle .qwm/osint/nonfake/evidence"}, deny_confirm))
+            b2 = asyncio.run(
+                run_core_tool("bash", {"cmd": "sqlite3 .qwm/osint/nonfake/graph.db 'SELECT * FROM entities'"}, deny_confirm)
+            )
+            assert "blocked:" in b1 and "search_evidence" in b1, b1
+            assert "blocked:" in b2 and "search_evidence" in b2, b2
+
+            os.environ.pop("QWM_OPSEC", None)
+            b3 = asyncio.run(run_core_tool("bash", {"cmd": "grep -r needle .qwm/osint/nonfake/evidence"}, deny_confirm))
+            assert b3 == "denied by user", b3
+        finally:
+            os.environ.pop("QWM_OPSEC", None) if keep_opsec2 is None else os.environ.__setitem__("QWM_OPSEC", keep_opsec2)
+
+    # 13. relation filtering, public platform host exclusion, dossier refuted count, media_probe UTC, critic temp=0.0
+    from datetime import datetime, timezone
+    with tempfile.TemporaryDirectory() as d_bugfixes:
+        root_f = Path(d_bugfixes)
+        with OsintGraph(root=root_f, case="bugfixes") as gf:
+            e_gh, _ = gf.add_entity("profile", "github:nonfake", hop=0)
+            e_gl, _ = gf.add_entity("profile", "gitlab:nonfake", hop=1)
+            e_ot, _ = gf.add_entity("username", "other", hop=1)
+            r_same = gf.add_relation(e_gh, e_gl, "same_actor", summary="cross link")
+            r_alias = gf.add_relation(e_gh, e_ot, "alias_of", summary="homonym candidate")
+
+            by_src = gf.list_relations(src_value="profile:github:nonfake")
+            assert len(by_src) == 2, by_src
+            by_pair = gf.list_relations(src_value="profile:github:nonfake", dst_value="gitlab:nonfake", rel_type="same_actor")
+            assert [r["id"] for r in by_pair] == [r_same], by_pair
+
+            tool_rel_out = asyncio.run(
+                run_osint_tool(
+                    "osint_graph",
+                    {
+                        "action": "relations",
+                        "src_value": "profile:github:nonfake",
+                        "dst_value": "profile:gitlab:nonfake",
+                    },
+                    root=root_f,
+                    case="bugfixes",
+                )
+            )
+            assert "gitlab:nonfake" in tool_rel_out and "username:other" not in tool_rel_out, tool_rel_out
+
+            # Public platform host exclusion even when recorded as hop=0 domain
+            gf.add_entity("domain", "t.me", hop=0)
+            gf.add_entity("domain", "github.com", hop=0)
+            gf.add_entity("domain", "private-target.example", hop=0)
+            assert _is_target_host("t.me", "", gf) is False
+            assert _is_target_host("cdn4.telesco.pe", "", gf) is False
+            assert _is_target_host("github.com", "", gf) is False
+            assert _is_target_host("t.me", "t.me", gf) is True
+            assert _is_target_host("private-target.example", "", gf) is True
+
+            # Dossier refuted summary matches actual REFUTED count
+            gf.record_critic(r_alias, "REFUTE", "homonym")
+            doss_f = export_all(gf, root_f / "reports_f", root=root_f, slug="bugfixes")
+            assert doss_f["refuted"] == 1, doss_f
+            assert doss_f["refuted"] == gf.summary()["relations_by_status"].get("REFUTED", 0), doss_f
+            md_f = Path(doss_f["md"]).read_text(encoding="utf-8")
+            assert "username:other" in md_f and "REFUTE" in md_f, md_f
+
+            # media_probe records live UTC capture timestamp even with old HTTP Last-Modified header
+            png_1x1 = (
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02"
+                b"\x00\x00\x00\xfd\xd4\x9as\x00\x00\x00\x12IDATx\x9cc`\xa0\x06\x00\x00\x00"
+                b"\x1e\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+            )
+
+            async def media_fetch(_url, _headers=None):
+                return png_1x1, 200, {"last-modified": "Wed, 01 Jan 2020 00:00:00 GMT"}
+
+            mp_res = asyncio.run(
+                collect(
+                    "media_probe",
+                    "https://cdn4.telesco.pe/file/avatar.png",
+                    gf,
+                    None,
+                    opsec="passive",
+                    root=root_f,
+                    case="bugfixes",
+                    fetch_fn=media_fetch,
+                )
+            )
+            assert mp_res["ok"], mp_res
+            media_evs = [e for e in gf.list_evidence(limit=100) if e["source_family"] == "media_artifact"]
+            assert media_evs, gf.list_evidence(limit=100)
+            today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            assert not media_evs[0]["captured_utc"].startswith("2020-"), media_evs[0]
+            assert media_evs[0]["captured_utc"].startswith(today_utc), media_evs[0]
+
+            # critique_relation passes temperature=0.0
+            seen_critic_kw: list[dict] = []
+
+            async def cap_critic(session, messages, **kw):
+                seen_critic_kw.append(dict(kw))
+                return Reply(
+                    json.dumps({
+                        "refutation_attempts": ["Check 1: ok"],
+                        "blocking_factor": "NONE",
+                        "decision": "PROMOTE",
+                        "reason": "consistent",
+                    }),
+                    [], None, 0.0, 0.0,
+                )
+
+            asyncio.run(critique_relation(None, gf, r_same, "m", stream_fn=cap_critic))
+            assert seen_critic_kw and seen_critic_kw[0].get("temperature") == 0.0, seen_critic_kw
+
+    # 14. Dossier intelligence report quality: generic PGP skip, boilerplate filter, cluster naming, lead ranking, assessment
+    with tempfile.TemporaryDirectory() as d_doss14:
+        root14 = Path(d_doss14)
+        with OsintGraph(root=root14, case="nonfake") as g14:
+            g14.set_meta("target", "@NoNFake")
+            pgp_calls = 0
+
+            async def pgp_no_call(_url, _headers=None):
+                nonlocal pgp_calls
+                pgp_calls += 1
+                return b"", 404, {}
+
+            pgp_skip = asyncio.run(
+                collect("pgp", "Yurii", g14, None, opsec="passive", root=root14, case="nonfake", fetch_fn=pgp_no_call)
+            )
+            assert pgp_calls == 0 and "skipped generic single-name" in pgp_skip["summary"], (pgp_calls, pgp_skip)
+
+            async def bp_fetch(url, _headers=None):
+                if "medium.com" in url:
+                    return (
+                        b'<html><body><a href="https://docs.github.com/en">Docs</a>'
+                        b'<a href="https://blog.medium.com/x">Blog</a>'
+                        b'<a href="https://schema.org/Person">Schema</a>'
+                        b'<a href="https://myblog.example/me">Personal</a></body></html>',
+                        200,
+                        {},
+                    )
+                return b"", 404, {}
+
+            fp_bp = asyncio.run(
+                collect(
+                    "fetch_page",
+                    "https://medium.com/@nonfake",
+                    g14,
+                    None,
+                    opsec="passive",
+                    root=root14,
+                    case="nonfake",
+                    fetch_fn=bp_fetch,
+                )
+            )
+            assert fp_bp["ok"], fp_bp
+            assert g14.get_entity("domain", "docs.github.com") is None
+            assert g14.get_entity("domain", "blog.medium.com") is None
+            assert g14.get_entity("domain", "schema.org") is None
+            assert g14.get_entity("domain", "myblog.example") is not None
+
+            ev14 = save_evidence(b"primary-1", source_family="github_api", tier="primary", url="https://api.github.com/users/NoNFake", root=root14, case="nonfake")
+            ev14b = save_evidence(b"primary-2", source_family="git_commits", tier="primary", url="https://github.com/NoNFake/qwm", root=root14, case="nonfake")
+            ev14c = save_evidence(b"secondary-3", source_family="github_bio", tier="secondary", url="https://github.com/NoNFake", root=root14, case="nonfake")
+
+            u_nf, _ = g14.add_entity("username", "nonfake", hop=0, attrs={"aliases": ["@NoNFake"]})
+            p_gh, _ = g14.add_entity("profile", "github:nonfake", hop=1, attrs={"display_name": "Yurii Klymenko"})
+            u_qwm, _ = g14.add_entity("username", "qwm_code", hop=1)
+            d_tme, _ = g14.add_entity("domain", "t.me", hop=0)
+            d_gh, _ = g14.add_entity("domain", "github.com", hop=0)
+            d_real, _ = g14.add_entity("domain", "nonfake.example", hop=1)
+            p_tg, _ = g14.add_entity("profile", "telegram:nonfake", hop=1, attrs={"display_name": "Tag Seller"})
+
+            r_hp = g14.add_relation(u_nf, p_gh, "has_profile", evidence_meta=ev14, summary="gh profile")
+            g14.add_evidence(ev14b, relation_id=r_hp, summary="commits")
+            g14.add_evidence(ev14c, relation_id=r_hp, summary="bio")
+            g14.record_critic(r_hp, "PROMOTE", "primary gh")
+
+            r_lh = g14.add_relation(u_nf, u_qwm, "links_to_handle", evidence_meta=ev14, summary="repo readme")
+            g14.add_evidence(ev14b, relation_id=r_lh, summary="git commit")
+            g14.add_evidence(ev14c, relation_id=r_lh, summary="bio mention")
+            g14.record_critic(r_lh, "PROMOTE", "same operator")
+
+            g14.add_relation(u_nf, d_tme, "links_to_domain", evidence_meta=ev14, summary="tg link")
+            g14.add_relation(u_nf, d_real, "owns_domain", evidence_meta=ev14, summary="personal domain")
+
+            # Conflicting homonym: has_profile [LEAD] + same_actor [REFUTED]
+            g14.add_relation(u_nf, p_tg, "has_profile", evidence_meta=ev14, summary="handle collision")
+            r_ref_tg = g14.add_relation(p_gh, p_tg, "same_actor", evidence_meta=ev14, summary="homonym check")
+            g14.record_critic(r_ref_tg, "REFUTE", "different operator")
+
+            # Boilerplate vs high-signal leads
+            u_var_dead, _ = g14.add_entity("username", "nonfake_deadvar", hop=1)
+            g14.add_relation(u_var_dead, u_nf, "variant_of", evidence_meta=ev14, summary="permutation")
+            q_ddg, _ = g14.add_entity("query", "nonfake serp", hop=1)
+            d_ddg, _ = g14.add_entity("domain", "duckduckgo.com", hop=1)
+            g14.add_relation(q_ddg, d_ddg, "search_hit", evidence_meta=ev14, summary="serp")
+            d_gdocs, _ = g14.add_entity("domain", "docs.github.com", hop=1)
+            g14.add_relation(d_gh, d_gdocs, "links_to_domain", evidence_meta=ev14, summary="footer")
+            e_high, _ = g14.add_entity("email", "dev@nonfake.example", hop=1)
+            g14.add_relation(u_qwm, e_high, "uses_email", evidence_meta=ev14, summary="commit email")
+
+            out_d14 = asyncio.run(
+                run_osint_tool(
+                    "osint_dossier",
+                    {
+                        "out_dir": "reports_d14",
+                        "assessment": "Primary target is NoNFake (Yurii Klymenko); telegram:nonfake is a distinct broker.",
+                        "next_pivots": ["Check nonfake.example DNS history"],
+                    },
+                    root=root14,
+                    case="nonfake",
+                )
+            )
+            assert "exported dossier" in out_d14, out_d14
+            md14 = (root14 / "reports_d14" / "osint_dossier_nonfake.md").read_text(encoding="utf-8")
+            js14 = json.loads((root14 / "reports_d14" / "osint_graph_nonfake.json").read_text(encoding="utf-8"))
+
+            idx_exec = md14.index("## Executive Summary")
+            idx_ass = md14.index("## Analyst Assessment")
+            idx_cl = md14.index("## Resolved Actor / Target Clusters")
+            idx_piv = md14.index("## Recommended Next Pivots")
+            idx_coc = md14.index("## Chain of Custody")
+            assert idx_exec < idx_ass < idx_cl < idx_coc < idx_piv, md14
+            assert "Primary target is NoNFake (Yurii Klymenko)" in md14, md14
+            assert "Check nonfake.example DNS history" in md14, md14
+
+            clusters14 = js14["actor_clusters"]
+            assert len(clusters14) == 1, clusters14
+            c0 = clusters14[0]
+            assert c0["label"] == "NoNFake / Yurii Klymenko", c0
+            assert "qwm_code" in c0["handles"], c0
+            assert "nonfake.example" in c0["domains"], c0
+            assert "t.me" not in c0["domains"] and "github.com" not in c0["domains"], c0
+            assert "telegram:nonfake" not in c0["profiles"], c0
+
+            leads_sec = md14.split("## Unverified Leads", 1)[1].split("## Refuted & Filtered Noise", 1)[0]
+            assert "dev@nonfake.example" in leads_sec, leads_sec
+            assert "nonfake_deadvar" not in leads_sec, leads_sec
+            assert "duckduckgo.com" not in leads_sec, leads_sec
+            assert "docs.github.com" not in leads_sec, leads_sec
+
+    # 15. Staging-only web_search + SEO filter, consent wall + Anchor Gate in fetch_page, and barrier clustering
+    with tempfile.TemporaryDirectory() as d15:
+        root15 = Path(d15)
+        with OsintGraph(root=root15, case="nonfake") as g15:
+            g15.set_meta("target", "@nonfake")
+            g15.add_entity("username", "nonfake", hop=0)
+
+            async def fetch15(url, _headers=None):
+                if "html.duckduckgo.com" in url:
+                    return (
+                        b'<html><body>'
+                        b'<div class="result"><a class="result__a" href="https://namegeneratorcentral.com/nonfake">Gen</a>'
+                        b'<a class="result__snippet">Generate names</a></div>'
+                        b'<div class="result"><a class="result__a" href="https://www.wikihow.com/Find-Users">Wiki</a>'
+                        b'<a class="result__snippet">How to</a></div>'
+                        b'<div class="result"><a class="result__a" href="https://realblog.example/post">Real Post</a>'
+                        b'<a class="result__snippet">By nonfake researcher</a></div>'
+                        b'</body></html>',
+                        200,
+                        {},
+                    )
+                if "consent.youtube.com" in url:
+                    return (
+                        b'<html><title>Before you continue to YouTube</title>'
+                        b'<body>Before you continue to YouTube <a href="https://policies.google.com/privacy">Privacy</a></body></html>',
+                        200,
+                        {},
+                    )
+                if "unrelated-news.example" in url:
+                    return (
+                        b'<html><title>Daily News</title>'
+                        b'<body>Cookie banner <a href="https://random-ad.example/track">Ad</a></body></html>',
+                        200,
+                        {},
+                    )
+                return b"", 404, {}
+
+            ws15 = asyncio.run(collect("web_search", "nonfake", g15, None, opsec="passive", root=root15, case="nonfake", fetch_fn=fetch15))
+            assert ws15["ok"] and "realblog.example/post" in ws15["detail"], ws15
+            assert "namegeneratorcentral.com" not in ws15["detail"] and "wikihow.com" not in ws15["detail"], ws15
+            assert g15.get_entity("domain", "realblog.example") is None
+            assert g15.get_entity("domain", "namegeneratorcentral.com") is None
+            assert g15.get_entity("query", "nonfake") is None
+            assert g15.search_evidence("researcher"), "web_search raw page must be FTS5 indexed"
+
+            cw15 = asyncio.run(
+                collect("fetch_page", "https://consent.youtube.com/m?continue=x", g15, None, opsec="passive", root=root15, case="nonfake", fetch_fn=fetch15)
+            )
+            assert not cw15["ok"] and cw15.get("status") == "blocked_consent", cw15
+            assert g15.get_entity("domain", "policies.google.com") is None
+
+            ag15 = asyncio.run(
+                collect("fetch_page", "https://unrelated-news.example/article", g15, None, opsec="passive", root=root15, case="nonfake", fetch_fn=fetch15)
+            )
+            assert ag15["ok"], ag15
+            assert g15.get_entity("domain", "random-ad.example") is None
+
+        # Barrier clustering: bare username never transitively merges unrelated profiles
+        with OsintGraph(root=root15, case="barriers") as gb15:
+            u_sh, _ = gb15.add_entity("username", "sharednick", hop=0)
+            p_gh15, _ = gb15.add_entity("profile", "github:sharednick", hop=1, attrs={"display_name": "Alice Dev"})
+            p_tg15, _ = gb15.add_entity("profile", "telegram:sharednick", hop=1, attrs={"display_name": "Bob Broker"})
+            p_gl15, _ = gb15.add_entity("profile", "gitlab:sharednick", hop=1, attrs={"display_name": "Alice Dev"})
+            ev_b1 = save_evidence(b"e1", source_family="src1", tier="primary", url="https://github.com/sharednick", root=root15, case="barriers")
+            ev_b2 = save_evidence(b"e2", source_family="src2", tier="primary", url="https://gitlab.com/sharednick", root=root15, case="barriers")
+
+            gb15.add_relation(u_sh, p_gh15, "has_profile", evidence_meta=ev_b1, summary="gh")
+            gb15.add_relation(u_sh, p_tg15, "has_profile", evidence_meta=ev_b1, summary="tg")
+            cl_sep = build_actor_clusters(gb15)
+            gh_c = [c for c in cl_sep if "github:sharednick" in c["profiles"]]
+            assert len(gh_c) == 1 and "telegram:sharednick" not in gh_c[0]["profiles"], cl_sep
+
+            r_sa = gb15.add_relation(p_gh15, p_gl15, "same_actor", evidence_meta=ev_b1, summary="same dev")
+            gb15.add_evidence(ev_b2, relation_id=r_sa, summary="gitlab match")
+            assert gb15.recompute_status(r_sa) == "HYPOTHESIS"
+            cl_mrg = build_actor_clusters(gb15)
+            merged_c = [c for c in cl_mrg if "github:sharednick" in c["profiles"]]
+            assert len(merged_c) == 1 and "gitlab:sharednick" in merged_c[0]["profiles"], cl_mrg
+            assert "telegram:sharednick" not in merged_c[0]["profiles"], merged_c
 
     print("osint selftest ok")
 
