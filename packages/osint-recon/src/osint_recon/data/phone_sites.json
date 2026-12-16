@@ -1,0 +1,16 @@
+[
+  {
+    "platform": "viber_link",
+    "vector": "phone",
+    "tier": "core",
+    "category": "messenger",
+    "method": "GET",
+    "url": "https://invite.viber.com/?number=%2B{digits}",
+    "profile_url": "https://invite.viber.com/?number=%2B{digits}",
+    "valid_statuses": [200],
+    "invalid_statuses": [404],
+    "response_type": "html",
+    "found_regexes": ["viber://chat\\?number="],
+    "not_found_regexes": ["not registered", "page not found"]
+  }
+]

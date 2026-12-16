@@ -13,7 +13,17 @@ from pathlib import Path
 from ..chat import Reply
 from ..tools import passive_block, run as run_core_tool
 from . import DEFAULT_MAX_HOPS, OsintGraph, case_dir, case_slug, detect_noise, save_evidence, verify_evidence
-from .collect import _is_target_host, _parse_platform_hit, check_opsec, collect, generate_handle_variants
+from .collect import (
+    _ENUM_PLATFORMS,
+    _is_target_host,
+    _parse_platform_hit,
+    check_opsec,
+    collect,
+    generate_handle_variants,
+    parse_archive_timemap,
+    parse_exif_metadata,
+    parse_holehe_output,
+)
 from .correlate import critique_relation
 from .dossier import build_actor_clusters, export_all
 from .guide import format_osint_guide
@@ -238,6 +248,14 @@ def selftest() -> None:
                 200,
                 {},
             ),
+            "https://t.me/shadd_di": (
+                b'<html><head><title>Telegram: Shadd Notes</title>'
+                b'<meta property="og:title" content="Shadd Notes">'
+                b'<meta property="og:description" content="notes by @shadd_di; backup @shadd_alt"></head>'
+                b'<body><div class="tgme_page_title">Shadd Notes</div></body></html>',
+                200,
+                {},
+            ),
             "https://t.me/s/shadd_di": (
                 b'<html><head><title>Telegram: Shadd Notes</title>'
                 b'<meta property="og:description" content="notes by @shadd_di; backup @shadd_alt"></head>'
@@ -456,7 +474,7 @@ def selftest() -> None:
             assert Path(exp["md"]).name == "osint_dossier_shadd_di.md"
             assert exp["verified"] == 1 and exp["refuted"] == 1 and exp["evidence_bad"] == 0, exp
             md_txt = Path(exp["md"]).read_text(encoding="utf-8")
-            assert "## Verified Facts" in md_txt and "**OK**" in md_txt
+            assert "### Verified Facts" in md_txt and "**OK**" in md_txt
             parsed_json = json.loads(Path(exp["json"]).read_text(encoding="utf-8"))
             assert len(parsed_json["entities"]) >= 5 and len(parsed_json["relations"]) >= 5
             xml_root = ET.fromstring(Path(exp["graphml"]).read_text(encoding="utf-8"))
@@ -758,7 +776,7 @@ def selftest() -> None:
             doss3 = export_all(g3, out3_dir, root=root3, slug=case3)
             md3 = Path(doss3["md"]).read_text(encoding="utf-8")
             js3 = json.loads(Path(doss3["json"]).read_text(encoding="utf-8"))
-            assert "## Resolved Actor / Target Clusters" in md3, md3
+            assert "## Subject Summary & Assessment" in md3 and "## Identity & Aliases" in md3, md3
             assert "alice.real@corp.example" in md3 and "+02:00" in md3, md3
             assert js3["actor_clusters"] and any("+02:00" in c["timezones"] for c in js3["actor_clusters"]), js3
 
@@ -1083,12 +1101,19 @@ def selftest() -> None:
             md14 = (root14 / "reports_d14" / "osint_dossier_nonfake.md").read_text(encoding="utf-8")
             js14 = json.loads((root14 / "reports_d14" / "osint_graph_nonfake.json").read_text(encoding="utf-8"))
 
-            idx_exec = md14.index("## Executive Summary")
-            idx_ass = md14.index("## Analyst Assessment")
-            idx_cl = md14.index("## Resolved Actor / Target Clusters")
-            idx_piv = md14.index("## Recommended Next Pivots")
-            idx_coc = md14.index("## Chain of Custody")
-            assert idx_exec < idx_ass < idx_cl < idx_coc < idx_piv, md14
+            sec_titles = [
+                "## Subject Summary & Assessment",
+                "## Identity & Aliases",
+                "## Contacts & Identifiers",
+                "## Social Media & Platform Accounts",
+                "## Geography, Timeline & Activity",
+                "## Social Circle, Associates & Friends",
+                "## Disambiguated Homonyms & Ruled-Out Noise",
+                "## Recommended Next Pivots",
+                "## Chain of Custody",
+            ]
+            positions = [md14.index(t) for t in sec_titles]
+            assert positions == sorted(positions), positions
             assert "Primary target is NoNFake (Yurii Klymenko)" in md14, md14
             assert "Check nonfake.example DNS history" in md14, md14
 
@@ -1101,7 +1126,7 @@ def selftest() -> None:
             assert "t.me" not in c0["domains"] and "github.com" not in c0["domains"], c0
             assert "telegram:nonfake" not in c0["profiles"], c0
 
-            leads_sec = md14.split("## Unverified Leads", 1)[1].split("## Refuted & Filtered Noise", 1)[0]
+            leads_sec = md14.split("### Unverified Leads", 1)[1].split("## Disambiguated Homonyms & Ruled-Out Noise", 1)[0]
             assert "dev@nonfake.example" in leads_sec, leads_sec
             assert "nonfake_deadvar" not in leads_sec, leads_sec
             assert "duckduckgo.com" not in leads_sec, leads_sec
@@ -1186,6 +1211,352 @@ def selftest() -> None:
             merged_c = [c for c in cl_mrg if "github:sharednick" in c["profiles"]]
             assert len(merged_c) == 1 and "gitlab:sharednick" in merged_c[0]["profiles"], cl_mrg
             assert "telegram:sharednick" not in merged_c[0]["profiles"], merged_c
+
+        # 16. Person target_mode guard, translit variants, 30+ enum platforms, multi-engine social_dork, clean clusters & 9-section dossier
+        assert len(_ENUM_PLATFORMS) >= 30, len(_ENUM_PLATFORMS)
+        slug16, prompt16 = _init_osint_case("@NoNFake", root=root15)
+        assert "target_mode=person" in prompt16 and "social_dork" in prompt16, prompt16
+        with OsintGraph(root=root15, case=slug16) as gp16:
+            assert gp16.get_meta("target_mode") == "person"
+            edu_blk = asyncio.run(collect("crtsh", "duikt.edu.ua", gp16, None, opsec="passive", root=root15, case=slug16))
+            unpkg_blk = asyncio.run(collect("dns", "unpkg.com", gp16, None, opsec="semi-passive", root=root15, case=slug16))
+            assert not edu_blk["ok"] and edu_blk["blocked"] == "person_mode_infra_guard", edu_blk
+            assert not unpkg_blk["ok"] and unpkg_blk["blocked"] == "person_mode_infra_guard", unpkg_blk
+
+        # EN/RU/UA transliteration & name equivalence handle permutations
+        vars_ua = generate_handle_variants("Диана Иванова", max_variants=16)
+        assert any("diana" in v for v in vars_ua) and any("diyana" in v for v in vars_ua), vars_ua
+        vars_y = generate_handle_variants("@NoNFake", max_variants=12)
+        assert any(v.startswith(("its_", "the_", "real_")) or v.endswith(("_official", "dev")) for v in vars_y), vars_y
+
+        # Social login-wall rejection when target handle is absent from title/meta
+        assert _parse_platform_hit(
+            "instagram", "https://www.instagram.com/nonfake/", "html", 200,
+            b"<html><title>Login - Instagram</title><body>Welcome back to Instagram</body></html>",
+            "nonfake",
+        ) is None
+        assert _parse_platform_hit(
+            "instagram", "https://www.instagram.com/nonfake/", "html", 200,
+            b'<html><title>@nonfake on Instagram</title><meta property="og:description" content="Kiev -> Copenhagen | linktr.ee/nonfake"><body>@nonfake</body></html>',
+            "nonfake",
+        ) is not None
+
+        # Multi-engine Bing fallback + social_dork clue extraction (phones, emails, bio_links, geo_clues, associates)
+        with OsintGraph(root=root15, case="dork_case") as gd16:
+            gd16.set_meta("target", "@diana_k")
+            gd16.set_meta("target_mode", "person")
+            gd16.set_meta("operator_brief", "Kyiv Warsaw")
+
+            async def dork_fetch(url: str, _headers=None):
+                if "html.duckduckgo.com" in url:
+                    return b"<html><script src='/anomaly.js'></script>bots use DuckDuckGo</html>", 202, {}
+                if "www.bing.com/search?" in url:
+                    import base64
+                    u1 = "a1" + base64.urlsafe_b64encode(b"https://www.instagram.com/diana_k/").decode().rstrip("=")
+                    u2 = "a1" + base64.urlsafe_b64encode(b"https://linktr.ee/diana_k").decode().rstrip("=")
+                    html_b = (
+                        '<html><body><ol id="b_results">'
+                        f'<li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&&u={u1}">Diana (@diana_k) Instagram</a></h2>'
+                        '<div class="b_caption"><p>Originally from Kyiv, currently lives in Warsaw. Student at KPI. Friends with @kate_w and @max_dev.</p></div></li>'
+                        f'<li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&&u={u2}">diana_k | Linktree</a></h2>'
+                        '<div class="b_caption"><p>Contact +380 67-123-4567 or diana.real@gmail.com and https://wa.me/48500111222</p></div></li>'
+                        '</ol></body></html>'
+                    ).encode("utf-8")
+                    return html_b, 200, {}
+                return b"", 404, {}
+
+            sd_res = asyncio.run(
+                run_osint_tool(
+                    "osint_collect",
+                    {"collector": "social_dork", "target": "@diana_k", "variants": ["diana.k", "di_k"]},
+                    root=root15,
+                    case="dork_case",
+                    fetch_fn=dork_fetch,
+                )
+            )
+            assert "hits across" in sd_res and "bing" in sd_res, sd_res
+            assert "+380671234567" in sd_res and "+48500111222" in sd_res, sd_res
+            assert "diana.real@gmail.com" in sd_res and "https://linktr.ee/diana_k" in sd_res, sd_res
+            assert "Kyiv" in sd_res and "Warsaw" in sd_res, sd_res
+            assert "kate_w" in sd_res and "max_dev" in sd_res, sd_res
+            assert gd16.get_entity("domain", "www.instagram.com") is None
+            assert gd16.search_evidence("Warsaw"), "social_dork must index results in FTS5"
+
+            # Refuted homonym & bare username isolation + clean 9-section dossier + Unverified Leads spam filter
+            u_main, _ = gd16.add_entity("username", "diana_k", hop=0)
+            p_ig, _ = gd16.add_entity(
+                "profile", "instagram:diana_k", hop=1,
+                attrs={
+                    "url": "https://www.instagram.com/diana_k/",
+                    "display_name": "Diana K",
+                    "bio": "Originally from Kyiv, lives in Warsaw",
+                    "location": "Warsaw, Poland",
+                    "past_location": "Kyiv, Ukraine",
+                    "education": "KPI",
+                    "phones": ["+380671234567"],
+                    "bio_links": ["https://linktr.ee/diana_k"],
+                    "tz_histogram": {"+02:00": 5},
+                    "hour_histogram": {"18": 4},
+                },
+            )
+            p_fake, _ = gd16.add_entity(
+                "profile", "gitlab:diana_k", hop=1,
+                attrs={"url": "https://gitlab.com/diana_k", "display_name": "Restored [.-.]"},
+            )
+            d_arch, _ = gd16.add_entity("domain", "archive.org", hop=1)
+            d_unpkg, _ = gd16.add_entity("domain", "unpkg.com", hop=1)
+            d_ddg_l, _ = gd16.add_entity("domain", "lite.duckduckgo.com", hop=1)
+            u_friend, _ = gd16.add_entity("username", "kate_w", hop=1)
+            e_em, _ = gd16.add_entity("email", "diana.real@gmail.com", hop=1)
+            r_repo_ent, _ = gd16.add_entity("repo", "diana_k/dotfiles", hop=1)
+            ev_s = save_evidence(b"ig-src", source_family="profile_enum", tier="primary", url="https://www.instagram.com/diana_k/", root=root15, case="dork_case")
+            ev_s2 = save_evidence(b"lt-src", source_family="social_dork", tier="secondary", url="https://linktr.ee/diana_k", root=root15, case="dork_case")
+
+            r_hp_ig = gd16.add_relation(u_main, p_ig, "has_profile", evidence_meta=ev_s, summary="ig profile")
+            gd16.add_evidence(ev_s2, relation_id=r_hp_ig, summary="dork link")
+            gd16.record_critic(r_hp_ig, "PROMOTE", "corroborated")
+            gd16.add_relation(p_ig, e_em, "uses_email", evidence_meta=ev_s2, summary="linktree email")
+            gd16.add_relation(p_ig, u_friend, "friend_of", evidence_meta=ev_s, summary="tagged friend")
+            gd16.add_relation(u_main, p_fake, "has_profile", evidence_meta=ev_s, summary="handle collision")
+            r_ref_f = gd16.add_relation(p_ig, p_fake, "same_actor", evidence_meta=ev_s, summary="homonym check")
+            gd16.record_critic(r_ref_f, "REFUTE", "unrelated restored gitlab account")
+            gd16.add_relation(u_main, r_repo_ent, "owns_repo", evidence_meta=ev_s, summary="repo")
+            gd16.add_relation(d_unpkg, u_friend, "mentions_handle", evidence_meta=ev_s, summary="cdn mention")
+
+            doss16 = export_all(
+                gd16, root15 / "reports16", root=root15, slug="dork_case",
+                assessment="Diana K moved from Kyiv to Warsaw; gitlab:diana_k is an unrelated homonym.",
+                next_pivots=["Probe linktr.ee/diana_k outbound links"],
+            )
+            md16 = Path(doss16["md"]).read_text(encoding="utf-8")
+            js16 = json.loads(Path(doss16["json"]).read_text(encoding="utf-8"))
+
+            for dom_bad in ("archive.org", "unpkg.com", "lite.duckduckgo.com"):
+                assert all(dom_bad not in cl["domains"] and dom_bad not in cl["label"] for cl in js16["actor_clusters"]), js16["actor_clusters"]
+            fake_cl = [cl for cl in js16["actor_clusters"] if "gitlab:diana_k" in cl["profiles"]]
+            assert not fake_cl, fake_cl
+
+            expected_headers = [
+                "## Subject Summary & Assessment",
+                "## Identity & Aliases",
+                "## Contacts & Identifiers",
+                "## Social Media & Platform Accounts",
+                "## Geography, Timeline & Activity",
+                "## Social Circle, Associates & Friends",
+                "## Disambiguated Homonyms & Ruled-Out Noise",
+                "## Recommended Next Pivots",
+                "## Chain of Custody",
+            ]
+            pos16 = [md16.index(h) for h in expected_headers]
+            assert pos16 == sorted(pos16), pos16
+            assert "| instagram | `diana_k` | `https://www.instagram.com/diana_k/` |" in md16, md16
+            assert "Restored [.-.]" not in md16.split("## Social Media & Platform Accounts", 1)[1].split("## Geography", 1)[0], md16
+            assert "+380671234567" in md16 and "diana.real@gmail.com" in md16 and "https://linktr.ee/diana_k" in md16, md16
+            assert "Kyiv, Ukraine" in md16 and "Warsaw, Poland" in md16 and "+02:00" in md16, md16
+            assert "kate_w" in md16 and "unrelated restored gitlab account" in md16, md16
+            leads16 = md16.split("### Unverified Leads", 1)[1].split("## Disambiguated Homonyms & Ruled-Out Noise", 1)[0]
+            assert "owns_repo" not in leads16 and "unpkg.com" not in leads16, leads16
+
+            from ..chat import _EMOJI_RE
+            assert _EMOJI_RE.search(md16) is None
+
+        # 17. email_intel (+holehe), shodan InternetDB (+key redaction), archive.ph timemap, breach_check, EXIF GEOINT & reverse-image links
+        assert parse_holehe_output(
+            "Twitter : [-]\n[+] instagram\n[+] spotify.com\n[x] tiktok\n[+] instagram\n"
+        ) == ["instagram", "spotify.com"]
+        snaps17 = parse_archive_timemap(
+            '<https://x.com/alice>; rel="original",\n'
+            '<https://archive.ph/20250501120000/https://x.com/alice>; rel="memento"; datetime="Thu, 01 May 2025 12:00:00 GMT",\n'
+        )
+        assert len(snaps17) == 1 and "archive.ph/20250501120000" in snaps17[0]["url"], snaps17
+        parsed_ex17 = parse_exif_metadata(
+            {"GPSLatitude": "55 deg 40' 34.00\" N", "GPSLongitude": 12.5683, "Make": "Apple", "Model": "iPhone 15 Pro", "CreateDate": "2025:06:01 14:00:00"}
+        )
+        assert parsed_ex17["geo"]["lat"] > 55.6 and parsed_ex17["device"]["label"] == "Apple iPhone 15 Pro", parsed_ex17
+
+        png17 = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02"
+            b"\x00\x00\x00\xfd\xd4\x9as\x00\x00\x00\x12IDATx\x9cc`\xa0\x06\x00\x00\x00"
+            b"\x1e\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+
+        async def fetch17(url: str, headers: dict | None = None):
+            hdrs = {k.lower(): v for k, v in (headers or {}).items()}
+            if url == "https://internetdb.shodan.io/93.184.215.77":
+                return json.dumps({
+                    "ip": "93.184.215.77",
+                    "ports": [22, 443],
+                    "hostnames": ["edge.target.example"],
+                    "cpes": ["cpe:/a:nginx:nginx:1.24.0"],
+                    "tags": ["cloud"],
+                    "vulns": ["CVE-2024-9999"],
+                }).encode(), 200, {}
+            if url.startswith("https://api.shodan.io/shodan/host/93.184.215.77?key=SECRET_SHODAN_123"):
+                return json.dumps({"org": "Acme Hosting", "asn": "AS64500", "ports": [8443]}).encode(), 200, {}
+            if url.startswith("https://en.gravatar.com/") and url.endswith(".json"):
+                return json.dumps({
+                    "entry": [{
+                        "displayName": "Alice Example",
+                        "preferredUsername": "alice_ex",
+                        "currentLocation": "Copenhagen, DK",
+                        "accounts": [{"shortname": "twitter", "username": "alice_tw", "url": "https://x.com/alice_tw"}],
+                    }]
+                }).encode(), 200, {}
+            if url.startswith("https://keybase.io/_/api/1.0/user/autocomplete.json"):
+                return json.dumps({"completions": [{"components": {"username": {"val": "alice_kb"}, "full_name": {"val": "Alice Keybase"}}}]}).encode(), 200, {}
+            if url.startswith("https://api.github.com/search/commits"):
+                return json.dumps({"items": [{"author": {"login": "alice-gh"}, "commit": {"author": {"name": "Alice GH"}}, "repository": {"full_name": "alice-gh/app"}}]}).encode(), 200, {}
+            if url.startswith("https://keys.openpgp.org/pks/lookup"):
+                return b"info:1:1\npub:CAFEBABE12345678CAFEBABE12345678CAFEBABE:1:4096:1700000000::\n", 200, {}
+            if "web.archive.org/cdx/search/cdx?url=https%3A//x.com/alice_ex" in url:
+                return json.dumps([["original", "timestamp", "statuscode"], ["https://x.com/alice_ex", "20240101010101", "200"]]).encode(), 200, {}
+            if url == "https://archive.ph/timemap/https://x.com/alice_ex":
+                return (
+                    b'<https://archive.ph/20250501120000/https://x.com/alice_ex>; rel="memento"; datetime="Thu, 01 May 2025 12:00:00 GMT"\n',
+                    200,
+                    {},
+                )
+            if url.startswith("https://haveibeenpwned.com/api/v3/breachedaccount/") and hdrs.get("hibp-api-key") == "SECRET_HIBP_999":
+                return json.dumps([{"Name": "ExampleBreach", "Domain": "examplebreach.test", "BreachDate": "2022-03-10", "DataClasses": ["Emails"]}]).encode(), 200, {}
+            if url.startswith("https://cavalier.hudsonrock.com/api/json/v2/osint-tools/"):
+                return json.dumps({"stealers": [{"date_compromised": "2023-01-02", "operating_system": "Windows 11", "computer_name": "ALICE-PC"}]}).encode(), 200, {}
+            if "html.duckduckgo.com/html/" in url:
+                return (
+                    b'<html><body><div class="result"><a class="result__a" href="https://pastebin.com/raw/abc123">Paste alice</a>'
+                    b'<a class="result__snippet">alice@acme.example leaked list</a></div></body></html>',
+                    200,
+                    {},
+                )
+            if url == "https://cdn.example/avatar17.png":
+                return png17, 200, {}
+            return b"{}", 404, {}
+
+        async def mock_holehe(_em: str) -> str:
+            return "[+] instagram\n[-] twitter\n[+] spotify\n"
+
+        async def mock_exif(_p: Path) -> dict:
+            return {
+                "GPSLatitude": "55 deg 40' 34.00\" N",
+                "GPSLongitude": "12 deg 34' 6.00\" E",
+                "Make": "Apple",
+                "Model": "iPhone 15",
+                "Software": "iOS 18.1",
+                "CreateDate": "2025:06:01 14:22:00",
+                "OffsetTimeOriginal": "+02:00",
+            }
+
+        with OsintGraph(root=root15, case="case17") as g17:
+            g17.set_meta("target", "alice@acme.example")
+            g17.set_meta("target_mode", "person")
+            keep_sh = os.environ.get("SHODAN_API_KEY")
+            keep_hb = os.environ.get("HIBP_API_KEY")
+            os.environ["SHODAN_API_KEY"] = "SECRET_SHODAN_123"
+            os.environ["HIBP_API_KEY"] = "SECRET_HIBP_999"
+            try:
+                async def _run17():
+                    sh_cdn = await collect("shodan", "104.16.1.1", g17, None, opsec="passive", root=root15, case="case17", fetch_fn=fetch17)
+                    sh_ok = await collect("shodan", "93.184.215.77", g17, None, opsec="passive", root=root15, case="case17", fetch_fn=fetch17)
+                    em_ok = await collect("email_intel", "alice@acme.example", g17, None, opsec="passive", root=root15, case="case17", fetch_fn=fetch17, holehe_fn=mock_holehe)
+                    wb_url = await collect("wayback", "https://x.com/alice_ex", g17, None, opsec="passive", root=root15, case="case17", fetch_fn=fetch17)
+                    br_ok = await collect("breach_check", "alice@acme.example", g17, None, opsec="passive", root=root15, case="case17", fetch_fn=fetch17)
+                    mp_ok = await collect("media_probe", "https://cdn.example/avatar17.png", g17, None, opsec="passive", root=root15, case="case17", fetch_fn=fetch17, exif_fn=mock_exif)
+                    return sh_cdn, sh_ok, em_ok, wb_url, br_ok, mp_ok
+
+                sh_cdn, sh_ok, em_ok, wb_url, br_ok, mp_ok = asyncio.run(_run17())
+            finally:
+                os.environ.pop("SHODAN_API_KEY", None) if keep_sh is None else os.environ.__setitem__("SHODAN_API_KEY", keep_sh)
+                os.environ.pop("HIBP_API_KEY", None) if keep_hb is None else os.environ.__setitem__("HIBP_API_KEY", keep_hb)
+
+            assert sh_cdn["ok"] and "skipped noisy/CDN" in sh_cdn["summary"], sh_cdn
+            assert sh_ok["ok"] and "CVE-2024-9999" in sh_ok["detail"] and "8443" in sh_ok["detail"], sh_ok
+            assert g17.get_entity("service", "port:443") is not None
+            assert g17.get_entity("domain", "edge.target.example") is not None
+
+            assert em_ok["ok"] and "alice_kb" in em_ok["detail"] and "alice-gh" in em_ok["detail"], em_ok
+            assert g17.get_entity("service", "holehe:instagram") is not None
+            assert g17.get_entity("service", "holehe:spotify") is not None
+            assert g17.get_entity("pgp_key", "CAFEBABE12345678CAFEBABE12345678CAFEBABE") is not None
+
+            assert wb_url["ok"] and "1 Wayback, 1 archive.ph snapshots" in wb_url["summary"], wb_url
+            assert "archive.ph/20250501120000" in wb_url["detail"], wb_url
+
+            assert br_ok["ok"] and "ExampleBreach" in br_ok["detail"] and "pastebin.com/raw/abc123" in br_ok["detail"], br_ok
+            assert g17.get_entity("service", "breach:examplebreach") is not None
+            assert g17.get_entity("service", "hudsonrock:alice@acme.example") is not None
+
+            assert mp_ok["ok"] and "gps=55.676111" in mp_ok["summary"] and "Apple iPhone 15" in mp_ok["summary"], mp_ok
+            assert g17.get_entity("geo", "55.676111,12.568333") is not None
+            assert g17.get_entity("device", "Apple iPhone 15") is not None
+
+            doss17 = export_all(g17, root15 / "reports17", root=root15, slug="case17")
+            md17 = Path(doss17["md"]).read_text(encoding="utf-8")
+            assert "SECRET_SHODAN_123" not in md17 and "SECRET_HIBP_999" not in md17, md17
+            assert "### Media EXIF & GEOINT" in md17 and "55.676111, 12.568333" in md17 and "Apple iPhone 15" in md17, md17
+            assert "### Visual / Avatar Reverse-Image Pivots" in md17, md17
+            assert "https://yandex.com/images/search?rpt=imageview&url=https%3A%2F%2Fcdn.example%2Favatar17.png" in md17, md17
+            assert "https://lens.google.com/uploadbyurl?url=https%3A%2F%2Fcdn.example%2Favatar17.png" in md17, md17
+            assert "https://tineye.com/search?url=https%3A%2F%2Fcdn.example%2Favatar17.png" in md17, md17
+            assert _EMOJI_RE.search(md17) is None
+
+            schemas17 = {t["function"]["name"]: t["function"] for t in osint_tool_schemas("passive")}
+            col_enum = schemas17["osint_collect"]["parameters"]["properties"]["collector"]["enum"]
+            for needed in ("email_intel", "phone_intel", "shodan", "breach_check", "social_dork"):
+                assert needed in col_enum, col_enum
+            assert _EMOJI_RE.search(format_osint_guide()) is None
+
+        # 18. osint-recon integration: phone_intel (+pivot_urls + dork noise filtering), enhanced variants, email_intel services
+        vars18 = generate_handle_variants("Shadd_Di", max_variants=20)
+        for exp_v in ("di_shadd", "dishadd", "di.shadd", "shad", "di_shad", "_shadd_di_", "_di_shadd_", "_di_shad_"):
+            assert exp_v in vars18, (exp_v, vars18)
+
+        with OsintGraph(root=root15, case="case18") as g18:
+            g18.set_meta("target", "+380665521451")
+            g18.set_meta("target_mode", "person")
+
+            async def fetch18(url: str, _headers=None):
+                import base64
+                if "www.bing.com/search" in url:
+                    u_good = "a1" + base64.urlsafe_b64encode(b"https://t.me/alice_ua").decode().rstrip("=")
+                    u_noise = "a1" + base64.urlsafe_b64encode(b"https://chatgpt.com/").decode().rstrip("=")
+                    html_b = (
+                        '<ol id="b_results">'
+                        f'<li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&&u={u_good}">Alice TG</a></h2>'
+                        '<div class="b_caption"><p>Ping +380665521451 on Telegram</p></div></li>'
+                        f'<li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&&u={u_noise}">ChatGPT</a></h2>'
+                        '<div class="b_caption"><p>AI chat unrelated</p></div></li>'
+                        "</ol>"
+                    ).encode("utf-8")
+                    return html_b, 200, {}
+                if url == "https://spclient.wg.spotify.com/signup/public/v1/account?validate=1&email=bob%40acme.example":
+                    return json.dumps({"status": 20}).encode(), 200, {"content-type": "application/json"}
+                return b"{}", 404, {}
+
+            ph_out = asyncio.run(
+                run_osint_tool(
+                    "osint_collect",
+                    {"collector": "phone_intel", "target": "+380665521451"},
+                    root=root15,
+                    case="case18",
+                    fetch_fn=fetch18,
+                )
+            )
+            assert "region=UA" in ph_out and "https://t.me/+380665521451" in ph_out and "https://wa.me/380665521451" in ph_out, ph_out
+            assert "https://t.me/alice_ua" in ph_out and "chatgpt.com" not in ph_out, ph_out
+            ph_ent = g18.get_entity("phone", "+380665521451")
+            assert ph_ent and ph_ent["attrs"]["pivot_urls"]["whatsapp"] == "https://wa.me/380665521451", ph_ent
+            assert g18.get_entity("service", "phone_service:telegram_phone") is None
+
+            em18 = asyncio.run(
+                collect("email_intel", "bob@acme.example", g18, None, opsec="passive", root=root15, case="case18", fetch_fn=fetch18, holehe_fn=mock_holehe)
+            )
+            assert em18["ok"] and g18.get_entity("service", "email_service:spotify_signup") is not None, em18
+
+            doss18 = export_all(g18, root15 / "reports18", root=root15, slug="case18")
+            md18 = Path(doss18["md"]).read_text(encoding="utf-8")
+            assert "https://t.me/+380665521451" in md18 and "https://wa.me/380665521451" in md18, md18
+            from ..chat import _EMOJI_RE
+            prompt_osint = (Path(__file__).resolve().parents[3] / "prompt" / "modes" / "osint").read_text(encoding="utf-8")
+            assert _EMOJI_RE.search(prompt_osint) is None and _EMOJI_RE.search(md18) is None
 
     print("osint selftest ok")
 

@@ -1,0 +1,194 @@
+"""Phone discovery vector: phonenumbers decomposition, messenger/lookup probes, and variant dorks."""
+
+import asyncio
+from pathlib import Path
+from typing import Literal
+from urllib.parse import quote
+
+import phonenumbers
+from phonenumbers import PhoneNumberFormat, PhoneNumberType, carrier, geocoder, timezone
+
+from ..manifests import execute_manifest_probe, load_manifests
+from ..models import PhoneInfo, ProbeResult, ProbeStatus, SiteManifest
+from ..search.dorks import build_phone_variant_dorks
+from ..search.engine import search_dorks
+from ..transport import AsyncTransport, TransportConfig
+
+_LINE_TYPE_LABELS: dict[int, str] = {
+    PhoneNumberType.FIXED_LINE: "fixed_line",
+    PhoneNumberType.MOBILE: "mobile",
+    PhoneNumberType.FIXED_LINE_OR_MOBILE: "fixed_line_or_mobile",
+    PhoneNumberType.TOLL_FREE: "toll_free",
+    PhoneNumberType.PREMIUM_RATE: "premium_rate",
+    PhoneNumberType.SHARED_COST: "shared_cost",
+    PhoneNumberType.VOIP: "voip",
+    PhoneNumberType.PERSONAL_NUMBER: "personal_number",
+    PhoneNumberType.PAGER: "pager",
+    PhoneNumberType.UAN: "uan",
+    PhoneNumberType.VOICEMAIL: "voicemail",
+}
+
+
+def parse_phone(raw: str, default_region: str | None = None) -> PhoneInfo:
+    """Parse and decompose a phone number using `phonenumbers` into E.164, components, carrier, region, and variants."""
+    cleaned = raw.strip()
+    region_hint = default_region.upper() if default_region else None
+    try:
+        num = phonenumbers.parse(cleaned, region_hint)
+    except phonenumbers.NumberParseException:
+        digits = "".join(ch for ch in cleaned if ch.isdigit())
+        pivot_urls = (
+            {"telegram": f"https://t.me/+{digits}", "whatsapp": f"https://wa.me/{digits}"} if digits else {}
+        )
+        return PhoneInfo(
+            raw=raw,
+            e164=f"+{digits}" if digits else cleaned,
+            country_code="",
+            national_number=digits,
+            digits=digits,
+            region_code="",
+            country="",
+            carrier="",
+            line_type="unknown",
+            timezones=[],
+            variants=[v for v in dict.fromkeys([cleaned, digits]) if v],
+            pivot_urls=pivot_urls,
+            valid=False,
+        )
+
+    valid = phonenumbers.is_possible_number(num) and phonenumbers.is_valid_number(num)
+    e164 = phonenumbers.format_number(num, PhoneNumberFormat.E164)
+    intl = phonenumbers.format_number(num, PhoneNumberFormat.INTERNATIONAL)
+    nat_fmt = phonenumbers.format_number(num, PhoneNumberFormat.NATIONAL)
+    cc = str(num.country_code or "")
+    nsn = phonenumbers.national_significant_number(num)
+    digits = e164.lstrip("+")
+    reg = phonenumbers.region_code_for_number(num) or ""
+    country_name = geocoder.country_name_for_number(num, "en") or ""
+    loc_desc = geocoder.description_for_number(num, "en") or country_name
+    carrier_name = carrier.name_for_number(num, "en") or ""
+    ntype = _LINE_TYPE_LABELS.get(phonenumbers.number_type(num), "unknown")
+    tzs = list(timezone.time_zones_for_number(num) or ())
+
+    variants = list(
+        dict.fromkeys(
+            v
+            for v in (
+                e164,
+                intl,
+                nat_fmt,
+                nat_fmt.replace(" ", "-"),
+                digits,
+                f"{cc}{nsn}" if cc and nsn else "",
+                nsn,
+            )
+            if v
+        )
+    )
+
+    pivot_urls = {"telegram": f"https://t.me/+{digits}", "whatsapp": f"https://wa.me/{digits}"} if digits else {}
+
+    return PhoneInfo(
+        raw=raw,
+        e164=e164,
+        country_code=cc,
+        national_number=nsn,
+        digits=digits,
+        region_code=reg,
+        country=loc_desc or country_name,
+        carrier=carrier_name,
+        line_type=ntype,
+        timezones=tzs,
+        variants=variants,
+        pivot_urls=pivot_urls,
+        valid=valid,
+    )
+
+
+async def probe_phone(
+    phone: str | PhoneInfo,
+    manifest: SiteManifest,
+    transport: AsyncTransport,
+    *,
+    default_region: str | None = None,
+) -> ProbeResult:
+    """Execute one declarative phone lookup or messenger check."""
+    info = phone if isinstance(phone, PhoneInfo) else parse_phone(phone, default_region=default_region)
+    if not info.digits:
+        return ProbeResult(
+            platform=manifest.platform,
+            vector="phone",
+            selector=info.raw,
+            status=ProbeStatus.ERROR,
+            error=f"invalid phone number: {info.raw!r}",
+        )
+    ctx = {
+        "e164": info.e164,
+        "e164_quoted": quote(info.e164, safe=""),
+        "country_code": info.country_code,
+        "national_number": info.national_number,
+        "digits": info.digits,
+        "region_code": info.region_code,
+    }
+    return await execute_manifest_probe(manifest, info.e164, ctx, transport)
+
+
+async def scan_phone(
+    phone: str,
+    *,
+    default_region: str | None = None,
+    tier: Literal["core", "all"] = "core",
+    platforms: list[str] | None = None,
+    include_dorks: bool = True,
+    manifest_path: Path | None = None,
+    transport: AsyncTransport | None = None,
+    config: TransportConfig | None = None,
+) -> list[ProbeResult]:
+    """Decompose phone via `phonenumbers`, probe messenger/lookup endpoints, and run variant dorks."""
+    info = parse_phone(phone, default_region=default_region)
+    meta_result = ProbeResult(
+        platform="phonenumbers",
+        vector="phone",
+        selector=info.e164,
+        status=ProbeStatus.FOUND if info.valid else ProbeStatus.ERROR,
+        extracted={
+            "valid": info.valid,
+            "e164": info.e164,
+            "country_code": info.country_code,
+            "national_number": info.national_number,
+            "digits": info.digits,
+            "region": info.region_code,
+            "country": info.country,
+            "carrier": info.carrier,
+            "line_type": info.line_type,
+            "timezones": info.timezones,
+            "variants": info.variants,
+            "pivot_urls": info.pivot_urls,
+        },
+        error=None if info.valid else f"invalid or unparseable phone number: {phone!r}",
+    )
+    if not info.digits:
+        return [meta_result]
+
+    manifests = load_manifests("phone", tier=tier, platforms=platforms, manifest_path=manifest_path)
+
+    async def _run(active_transport: AsyncTransport) -> list[ProbeResult]:
+        probe_out: list[ProbeResult | None] = [None] * len(manifests)
+
+        async def _job(slot: int, man: SiteManifest) -> None:
+            probe_out[slot] = await probe_phone(info, man, active_transport)
+
+        async with asyncio.TaskGroup() as tg:
+            for slot, man in enumerate(manifests):
+                tg.create_task(_job(slot, man))
+
+        results: list[ProbeResult] = [meta_result, *(r for r in probe_out if r is not None)]
+        if include_dorks:
+            dorks = build_phone_variant_dorks(info.variants)
+            results.extend(await search_dorks(dorks, transport=active_transport, max_results=10))
+        return results
+
+    if transport is not None:
+        return await _run(transport)
+    async with AsyncTransport(config=config) as owned:
+        return await _run(owned)

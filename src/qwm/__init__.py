@@ -1393,6 +1393,12 @@ def _detect_osint_target(target: str) -> tuple[str, str, str, str]:
         pass
     if "@" in raw_t and "." in raw_t.split("@", 1)[-1] and not raw_t.startswith("@"):
         return "email", raw_t.lower(), raw_t, slug
+    if re.fullmatch(r"\+?[\d\s\-()]{7,18}", raw_t):
+        from osint_recon import parse_phone
+
+        pinfo = parse_phone(raw_t)
+        if pinfo.digits and len(pinfo.digits) >= 7:
+            return "phone", pinfo.e164, raw_t, slug
     p = Path(raw_t).expanduser()
     if p.is_dir() and (p / ".git").exists():
         return "repo", str(p.resolve()), raw_t, slug
@@ -1415,8 +1421,10 @@ def _init_osint_case(
     parsed_target, parsed_ctx = _parse_osint_args(target)
     extra_ctx = "\n".join(p for p in (parsed_ctx, context.strip()) if p)
     kind, norm, raw_t, slug = _detect_osint_target(parsed_target)
+    target_mode = "person" if kind in ("username", "email", "person", "phone") else "infra"
     with OsintGraph(root=root, case=slug) as g:
         g.set_meta("target", raw_t)
+        g.set_meta("target_mode", target_mode)
         g.set_meta("case_slug", slug)
         g.set_meta("scope", scope)
         g.set_meta("opsec_mode", opsec)
@@ -1432,23 +1440,30 @@ def _init_osint_case(
         else ""
     )
     lead_hint = (
-        "1. Generate realistic handle variants (handle_variants), enumerate public profiles (username_enum), "
-        "search the web for mentions (web_search), and check github, gitlab, pgp.\n"
-        if kind in ("username", "email")
-        else "1. Run passive discovery (crtsh, wayback, web_search) and, if allowed by OPSEC, rdap and dns.\n"
+        "1. Person mode (target_mode=person): generate 8-12+ permutations via handle_variants, sweep the primary "
+        "handle and top variants across 30+ social/lifestyle platforms via username_enum, and run social_dork "
+        "(Instagram, TikTok, Threads, X, Pinterest, LinkedIn, Telegram, Steam, Linktree/Taplink/Beacons, plus "
+        "phone/email/location dorks). Check github/gitlab/pgp only as part of this broader sweep. Do NOT run "
+        "crtsh, dns, or rdap on universities, social/dev platforms, CDNs, or package registries unless the user "
+        "explicitly asks to investigate org infrastructure.\n"
+        if target_mode == "person"
+        else "1. Infra mode (target_mode=infra): run passive discovery (crtsh, wayback, web_search) and, if allowed "
+        "by OPSEC, rdap and dns.\n"
     )
     prompt = (
-        f"Investigate target {raw_t} (type={kind}, normalized={norm}) in isolated case {slug} "
+        f"Investigate target {raw_t} (type={kind}, target_mode={target_mode}, normalized={norm}) in isolated case {slug} "
         f"under OPSEC mode {opsec}, scope {scope or 'unset'}, max_hops={max_hops}.\n"
         f"{brief_block}"
         "Execute a multi-step autonomous investigation:\n"
         f"{lead_hint}"
-        "2. Use fetch_page to read promising profiles, Telegram public previews (t.me/s/<handle>), forum threads, "
-        "and comments to gather secondary anchors (bio links, alternate handles, emails, timezones, recurring phrases).\n"
+        "2. Use fetch_page and search_evidence to read promising profiles, bio-aggregator pages, posts, and search "
+        "snippets; extract contacts (phones, emails, bio_links), geography (past vs current cities, school/work), "
+        "and social circle (tagged associates, co-admins, interlocutors), recording corroborated attrs and relations "
+        "in osint_graph with evidence_sha256.\n"
         "3. Check osint_graph(action='pivots') and pivot on high-value non-noise clues within max_hops; merge "
         "confirmed same-person accounts via osint_graph(action='add_relation', rel_type='same_actor') when 2+ anchors align.\n"
-        "4. Run osint_critic on candidate multi-source relations, export osint_dossier, and reply with a structured "
-        "plain-text investigative breakdown citing evidence URLs and SHA-256 prefixes."
+        "4. Run osint_critic on candidate multi-source relations, export osint_dossier(assessment=..., next_pivots=...), "
+        "and reply with a structured plain-text investigative breakdown citing evidence URLs and SHA-256 prefixes."
     )
     return slug, prompt
 
@@ -2200,7 +2215,9 @@ async def _osint_pipeline(
     if kind == "ip":
         collectors = ["rdap"] if OPSEC_RANK[opsec] >= OPSEC_RANK["semi-passive"] else []
     elif kind == "email":
-        collectors = ["pgp", "gravatar"]
+        collectors = ["email_intel", "pgp", "gravatar"]
+    elif kind == "phone":
+        collectors = ["phone_intel"]
     elif kind == "repo":
         collectors = ["git_local"]
     elif kind == "domain":
