@@ -1,6 +1,13 @@
 Changelog
 =========
 
+0.3.4 - 2026-12-16
+------------------
+added
+  - /osint <target> [context] and --osint argument splitting (_parse_osint_args) with quoted multi-word target support and apostrophe-safe context parsing
+  - per-case operator_brief persistence in .qwm/osint/<slug>/graph.db (append_operator_brief, clear_operator_brief) and /brief [text|clear] REPL command
+  - Operator Brief (unverified hints) rendering in osint_graph(action="summary"), Markdown dossier header, JSON meta, and starter prompt with anti-confirmation-bias instructions in prompt/modes/osint
+
 0.3.3 - 2026-12-16
 ------------------
 added
