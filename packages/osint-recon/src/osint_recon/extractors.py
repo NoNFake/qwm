@@ -194,9 +194,11 @@ def is_waf_challenge(status_code: int, headers: dict[str, str], body: str) -> bo
 
 def is_soft_404(doc: HtmlDocument, raw_text: str, extra_patterns: list[str] | None = None) -> bool:
     """Return True if an HTTP 200 HTML response matches a missing profile / soft-404 signature."""
-    t_low = doc.title.lower()
+    t_low = doc.title.strip().lower()
     vis_low = doc.visible_text[:3000].lower()
     raw_low = raw_text[:12000].lower()
+    if t_low == "bluesky":
+        return True
     if any(m in t_low for m in _SOFT_404_TITLE_MARKERS):
         return True
     if any(m in vis_low for m in _SOFT_404_BODY_MARKERS):
@@ -331,6 +333,11 @@ def _is_generic_footer_link(url: str) -> bool:
     parts = urlsplit(url.strip())
     host = (parts.hostname or "").lower().removeprefix("www.")
     if not host:
+        return True
+    if "utm_source=" in (parts.query or "").lower():
+        return True
+    path_low = (parts.path or "/").lower()
+    if any(seg in path_low for seg in ("/blog/", "/signup", "/marketplace")):
         return True
     if host in _BOILERPLATE_HOSTS or host.endswith(".whatsapp.com"):
         return True

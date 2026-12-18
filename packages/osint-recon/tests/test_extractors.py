@@ -27,6 +27,8 @@ def test_html_document_extracts_meta_next_data_and_jsonld() -> None:
         '<a href="https://x.com/tos">TOS</a>'
         '<a href="https://x.com/privacy">Privacy</a>'
         '<a href="https://www.whatsapp.com/legal/privacy-policy">WA</a>'
+        '<a href="https://linktr.ee/blog/news?utm_source=footer">Blog</a>'
+        '<a href="https://account.beacons.ai/signup">Signup</a>'
         '<a href="https://t.me/alice_dev">Telegram</a>'
         "Hello world</body></html>"
     )
@@ -52,6 +54,9 @@ def test_soft_404_and_waf_and_rate_limit_classification() -> None:
     soft_html = "<html><title>Page not found</title><body>Sorry, this page isn't available.</body></html>"
     doc = HtmlDocument.parse(soft_html)
     assert is_soft_404(doc, soft_html) is True
+
+    bsky_stub = "<html><head><title>Bluesky</title></head><body>Bluesky</body></html>"
+    assert is_soft_404(HtmlDocument.parse(bsky_stub), bsky_stub) is True
 
     cf_resp = HttpResponse(
         status_code=403,

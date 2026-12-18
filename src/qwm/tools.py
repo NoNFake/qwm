@@ -459,10 +459,7 @@ async def run(
                 return f"error: 'old' occurs {count} times; add context to make it unique"
             changed = text.replace(old, new, 1)
             added, removed = _show_diff(text, changed, out)
-            try:
-                shown = path.relative_to(base)
-            except ValueError:
-                shown = path
+            shown = path.relative_to(base)
             if not await confirm(f"replace 1 occurrence in {sanitize_terminal(str(shown))}?"):
                 _audit(name, {"path": args["path"]}, "denied")
                 return "denied by user"
@@ -477,10 +474,7 @@ async def run(
             path = safe(args["path"], base)
             if err := _check_writable(path, base):
                 return err
-            try:
-                shown = path.relative_to(base)
-            except ValueError:
-                shown = path
+            shown = path.relative_to(base)
             res = f"written {len(args['content'])} chars"
             if path.is_file():
                 # show the change before the confirmation, so the user sees what will be overwritten

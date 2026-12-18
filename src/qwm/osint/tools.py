@@ -58,7 +58,7 @@ OSINT_SCHEMAS = [
                     "collector": {
                         "type": "string",
                         "enum": [
-                            "handle_variants", "username_enum", "web_search", "social_dork", "fetch_page", "media_probe",
+                            "sweep", "handle_variants", "username_enum", "web_search", "social_dork", "fetch_page", "media_probe",
                             "email_intel", "phone_intel", "shodan", "breach_check",
                             "crtsh", "wayback", "github", "gitlab", "pgp",
                             "git_local", "gravatar", "rdap", "dns", "http_trackers",
@@ -93,6 +93,7 @@ OSINT_SCHEMAS = [
                             "relations",
                             "pivots",
                             "search_evidence",
+                            "read_evidence",
                             "add_entity",
                             "add_relation",
                         ],
@@ -100,6 +101,14 @@ OSINT_SCHEMAS = [
                     "query": {
                         "type": "string",
                         "description": "FTS5 search query across stored evidence (for action=search_evidence)",
+                    },
+                    "sha256": {
+                        "type": "string",
+                        "description": "SHA-256 or 12-char prefix of stored evidence (for action=read_evidence)",
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "character offset for paginated read_evidence (default 0)",
                     },
                     "kind": {"type": "string"},
                     "value": {"type": "string"},
@@ -311,6 +320,13 @@ async def run_osint_tool(
                         )
                         or f"no evidence matches for {q!r}"
                     )
+                elif action == "read_evidence":
+                    sha = str(args.get("sha256") or "").strip()
+                    if not sha:
+                        return "error: 'sha256' is required for read_evidence"
+                    off = max(0, int(args.get("offset") or 0))
+                    read_lim = max(1, min(int(args.get("limit") or 4000), 16000))
+                    res = graph.read_evidence(sha, offset=off, limit=read_lim)
                 elif action == "add_entity":
                     ek = str(args.get("kind") or "").strip()
                     ev = str(args.get("value") or "").strip()

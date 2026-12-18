@@ -145,8 +145,6 @@ async def run_cli(argv: Sequence[str] | None = None, *, transport: AsyncTranspor
             plats = args.platforms or ["General Web", "Instagram", "Telegram", "Twitter/X", "Pastebin-style code shares"]
             queries = build_full_dorks(nicknames=[args.query], platforms=plats)
         results = await search_dorks(queries, transport=transport, max_results=args.max_results, config=cfg)
-    else:
-        return 2, f"unknown command: {args.command}"
 
     if args.as_json:
         return 0, json.dumps([r.to_dict() for r in results], indent=2, ensure_ascii=True)

@@ -26,6 +26,7 @@ from .search import (
     filter_relevant_hits,
     search_dorks,
 )
+from .sweep import compute_dhash, investigate_case, investigate_person
 from .transport import AsyncTransport, TransportConfig, classify_transport_block
 from .vectors import (
     generate_handle_variants,
@@ -63,6 +64,7 @@ __all__ = [
     "build_phone_dorks",
     "build_phone_variant_dorks",
     "classify_transport_block",
+    "compute_dhash",
     "dedupe_hits",
     "detect_input_type",
     "execute_manifest_probe",
@@ -73,6 +75,8 @@ __all__ = [
     "filter_relevant_hits",
     "generate_handle_variants",
     "get_handler",
+    "investigate_case",
+    "investigate_person",
     "is_soft_404",
     "is_waf_challenge",
     "list_handlers",

@@ -73,7 +73,7 @@ async def test_scan_username_platforms_and_classification() -> None:
                 {"content-type": "text/html"},
                 "<html><title>404</title><body>Out of nothing, something. Page not found</body></html>",
             )
-        if url == "https://www.instagram.com/alice_sec/":
+        if url.startswith("https://www.instagram.com/alice_sec"):
             return HttpResponse(429, url, {"content-type": "text/html"}, "Too Many Requests")
         if url == "https://x.com/alice_sec":
             return HttpResponse(

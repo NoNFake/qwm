@@ -511,8 +511,10 @@ def selftest() -> None:
                 os.environ["QWM_API_KEY"] = keep_key
             os.environ.pop("QWM_CONFIG", None) if keep_cfg is None else os.environ.__setitem__("QWM_CONFIG", keep_cfg)
 
-        # 8. Interactive `/osint @Shadd_Di` autonomous REPL investigation loop (including osint_critic)
+        # 8. Interactive `/osint @Shadd_Di` single-call OSINT synthesis loop (zero tool loop)
+        import osint_recon as _recon
         import qwm as _qwm
+
         repl_dir = root / "repl_case"
         repl_dir.mkdir()
         step_calls: list[list[str]] = []
@@ -520,42 +522,53 @@ def selftest() -> None:
         async def fake_loop_stream(session, messages, *, tools=None, **kw):
             tool_names = [t["function"]["name"] for t in (tools or [])]
             step_calls.append(tool_names)
-            if len(step_calls) == 1:
-                assert "osint_collect" in tool_names and "bash" not in tool_names, tool_names
-                return Reply("", [{
-                    "id": "call1", "type": "function",
-                    "function": {
-                        "name": "osint_collect",
-                        "arguments": json.dumps({"collector": "handle_variants", "target": "@Shadd_Di"}),
-                    },
-                }], None, 0.0, 0.0)
-            if len(step_calls) == 2:
-                return Reply("", [{
-                    "id": "call_critic", "type": "function",
-                    "function": {"name": "osint_critic", "arguments": "{}"},
-                }], None, 0.0, 0.0)
-            if len(step_calls) == 3:
-                return Reply("", [{
-                    "id": "call2", "type": "function",
-                    "function": {"name": "osint_dossier", "arguments": json.dumps({"out_dir": "reports"})},
-                }], None, 0.0, 0.0)
-            return Reply("Breakdown for @Shadd_Di complete (case shadd_di).", [], None, 0.0, 0.0)
+            return Reply(
+                "ANALYST ASSESSMENT\n  Confirmed target @Shadd_Di.\n\nRECOMMENDED NEXT PIVOTS\n  - Check GitHub.",
+                [],
+                None,
+                0.0,
+                0.0,
+            )
+
+        async def fake_investigate_case(target, **kw):
+            return {
+                "target": target,
+                "brief": kw.get("brief", ""),
+                "seeds": {"handles": ["shadd_di"], "emails": [], "phones": [], "names": [], "locations": []},
+                "search_backend_status": "searxng_ok",
+                "profiles": [],
+                "all_username_results": [],
+                "dorks": [],
+                "phones": [],
+                "emails": [],
+                "telegram_contacts": [],
+                "fetched_pages": [],
+                "avatars": [],
+                "discovered_emails": [],
+                "discovered_phones": [],
+                "discovered_handles": [],
+                "verified_links": [],
+                "quarantined_homonyms": [],
+            }
 
         real_stream = _qwm.stream
         real_sys = _qwm.sys
+        real_inv = _recon.investigate_case
         fake_stdin = io.StringIO("/osint @Shadd_Di\n/exit\n")
         fake_stdin.isatty = lambda: False  # type: ignore[method-assign]
         _qwm.stream = fake_loop_stream
+        _recon.investigate_case = fake_investigate_case
         old_stdin = real_sys.stdin
         real_sys.stdin = fake_stdin
         keep_loop_key = os.environ.get("QWM_API_KEY")
-        os.environ["QWM_API_KEY"] = "test-key-for-critic"
+        os.environ["QWM_API_KEY"] = "test-key-for-single-pass"
         loop_buf = io.StringIO()
         try:
             with contextlib.chdir(repl_dir), contextlib.redirect_stdout(loop_buf):
                 asyncio.run(_qwm.loop("deepseek-v4.1-flash", auto=True, effort=""))
         finally:
             _qwm.stream = real_stream
+            _recon.investigate_case = real_inv
             real_sys.stdin = old_stdin
             if keep_loop_key is None:
                 os.environ.pop("QWM_API_KEY", None)
@@ -563,9 +576,10 @@ def selftest() -> None:
                 os.environ["QWM_API_KEY"] = keep_loop_key
 
         assert "LLM session required" not in loop_buf.getvalue(), loop_buf.getvalue()
-        assert len(step_calls) == 4, step_calls
+        assert step_calls == [[]], step_calls
         assert (repl_dir / ".qwm" / "osint" / "shadd_di" / "graph.db").is_file()
         assert (repl_dir / "reports" / "osint_dossier_shadd_di.md").is_file()
+        assert (repl_dir / "reports" / "osint_graph_shadd_di.graphml").is_file()
 
         # Verify tools.run forwards osint_* cleanly
         with contextlib.chdir(repl_dir):
@@ -1554,9 +1568,183 @@ def selftest() -> None:
             doss18 = export_all(g18, root15 / "reports18", root=root15, slug="case18")
             md18 = Path(doss18["md"]).read_text(encoding="utf-8")
             assert "https://t.me/+380665521451" in md18 and "https://wa.me/380665521451" in md18, md18
-            from ..chat import _EMOJI_RE
             prompt_osint = (Path(__file__).resolve().parents[3] / "prompt" / "modes" / "osint").read_text(encoding="utf-8")
             assert _EMOJI_RE.search(prompt_osint) is None and _EMOJI_RE.search(md18) is None
+
+            # username_enum status breakdown (not_found/waf_blocked) + social_dork target operator sanitization
+            from .collect import _sanitize_social_dork_target
+            assert _sanitize_social_dork_target('site:x.com "shadd_di" OR site:twitter.com "shadd_di"') == "shadd_di"
+            assert _sanitize_social_dork_target('site:instagram.com "shadd_di"') == "shadd_di"
+            assert _sanitize_social_dork_target("@Shadd_Di") == "@Shadd_Di"
+
+            async def enum_status_fetch(url: str, _headers=None):
+                if url == "https://api.github.com/users/stat_user":
+                    return json.dumps({"login": "stat_user", "name": "Stat User"}).encode(), 200, {}
+                if url == "https://x.com/stat_user":
+                    return b"<html><title>Just a moment...</title><body>cf-browser-verification</body></html>", 403, {"cf-mitigated": "challenge"}
+                return b"Not Found", 404, {}
+
+            stat_out = asyncio.run(
+                run_osint_tool(
+                    "osint_collect",
+                    {"collector": "username_enum", "target": "stat_user", "platforms": ["github", "gitlab", "x"]},
+                    root=root15,
+                    case="case18",
+                    fetch_fn=enum_status_fetch,
+                )
+            )
+            assert "1/3 hits" in stat_out and "waf_blocked=1" in stat_out, stat_out
+            assert "not_found (1): gitlab" in stat_out and "waf_blocked (1): x" in stat_out, stat_out
+
+        # 19. Dossier quality: Bluesky stub rejection, reserved handle noise, dummy phones, isolated geo, image-only reverse pivots
+        from .collect import _extract_rich_clues, _is_dummy_phone
+        assert _parse_platform_hit(
+            "bluesky", "https://bsky.app/profile/nobody.bsky.social", "html", 200,
+            b"<html><head><title>Bluesky</title></head><body>Bluesky</body></html>",
+            "nobody",
+        ) is None
+        clues19 = _extract_rich_clues(
+            "Footer @tos @workshop @market @discussions @habr_eng friend @real_friend +380000000000 +380000000001 +380665521451 support@instagram.com press@reddit.com abuse@telegram.org support@duckduckgo.com info@startpage.com help@google.com real@example.org",
+            [
+                "https://linktr.ee/blog/post?utm_source=footer",
+                "https://account.beacons.ai/signup",
+                "https://linktr.ee/target_u",
+            ],
+        )
+        assert clues19["emails"] == ["real@example.org"], clues19["emails"]
+        for bad_h in ("tos", "workshop", "market", "discussions", "habr_eng"):
+            assert bad_h not in clues19["handles"], clues19["handles"]
+        assert "real_friend" in clues19["handles"], clues19["handles"]
+        assert _is_dummy_phone("+380000000000") and _is_dummy_phone("+380000000001")
+        assert clues19["phones"] == ["+380665521451"], clues19["phones"]
+        assert clues19["bio_links"] == ["https://linktr.ee/target_u"], clues19["bio_links"]
+
+        with OsintGraph(root=root15, case="case19") as g19:
+            g19.set_meta("target", "shadd_di")
+            g19.set_meta("target_mode", "person")
+            u_t19, _ = g19.add_entity("username", "shadd_di", hop=0)
+            p_real19, _ = g19.add_entity(
+                "profile", "instagram:_di_shad_", hop=1,
+                attrs={"url": "https://www.instagram.com/_di_shad_/", "display_name": "Di Shad"},
+            )
+            p_bsky_stub, _ = g19.add_entity(
+                "profile", "bluesky:shadd_di", hop=1,
+                attrs={"url": "https://bsky.app/profile/shadd_di.bsky.social", "display_name": "Bluesky", "bio": "Bluesky"},
+            )
+            p_hom19, _ = g19.add_entity(
+                "profile", "threads:shadsi", hop=1,
+                attrs={"url": "https://www.threads.net/@shadsi", "display_name": "DILSHAD", "location": "Tokyo", "past_location": "DILSHAD"},
+            )
+            p_tg_probe, _ = g19.add_entity(
+                "profile", "telegram:dishadd", hop=1,
+                attrs={"url": "https://t.me/s/dishadd", "display_name": ""},
+            )
+            g19.add_entity("phone", "+380000000000", hop=1)
+            g19.add_entity("phone", "+380665521451", hop=1)
+            g19.add_entity("media", "media:html_bad", hop=1, attrs={"url": "https://t.me/s/shadd_di"})
+            g19.add_entity("media", "media:logo_bad", hop=1, attrs={"url": "https://telegram.org/img/t_logo_2x.png"})
+            g19.add_entity("media", "media:real_img", hop=1, attrs={"url": "https://cdn4.telesco.pe/file/avatar19.jpg"})
+
+            ev19a = save_evidence(b"ig", source_family="profile_enum", tier="primary", url="https://www.instagram.com/_di_shad_/", root=root15, case="case19")
+            ev19b = save_evidence(b"th", source_family="social_dork", tier="secondary", url="https://www.threads.net/@_di_shad_", root=root15, case="case19")
+            r19 = g19.add_relation(u_t19, p_real19, "same_actor", evidence_meta=ev19a, summary="verified target ig")
+            g19.add_evidence(ev19b, relation_id=r19, summary="threads link")
+            g19.record_critic(r19, "PROMOTE", "verified target profile")
+            g19.add_relation(u_t19, p_bsky_stub, "has_profile", evidence_meta=ev19a, summary="stub")
+            g19.add_relation(u_t19, p_tg_probe, "has_profile", evidence_meta=ev19a, summary="probe")
+
+            async def html_media_fetch(url: str, _headers=None):
+                return b"<!doctype html><html><title>Login</title></html>", 200, {"content-type": "text/html"}
+
+            mp_html_res = asyncio.run(
+                collect("media_probe", "https://t.me/s/shadd_di", g19, None, opsec="passive", root=root15, case="case19", fetch_fn=html_media_fetch)
+            )
+            assert not mp_html_res["ok"] and "HTML page" in mp_html_res["summary"], mp_html_res
+
+            doss19 = export_all(g19, root15 / "reports19", root=root15, slug="case19")
+            md19 = Path(doss19["md"]).read_text(encoding="utf-8")
+            assert "Primary Subject Cluster:** `shadd_di / Di Shad`" in md19, md19
+            assert "Shadd_Di / Bluesky" not in md19 and "threads:shadsi" not in md19.split("## Identity & Aliases", 1)[1].split("## Contacts", 1)[0], md19
+            assert "+380000000000" not in md19 and "+380665521451" in md19, md19
+            assert "https://t.me/s/dishadd" not in md19.split("## Contacts & Identifiers", 1)[1].split("## Social Media", 1)[0], md19
+            geo19 = md19.split("## Geography, Timeline & Activity", 1)[1].split("## Social Circle", 1)[0]
+            assert "Tokyo" not in geo19 and "DILSHAD" not in geo19, geo19
+            vis19 = md19.split("### Visual / Avatar Reverse-Image Pivots", 1)[1].split("## Chain of Custody", 1)[0]
+            assert "avatar19.jpg" in vis19 and "t.me/s/shadd_di" not in vis19 and "t_logo_2x.png" not in vis19, vis19
+
+            # 20. osint_graph(action="read_evidence") HTML extraction & pagination
+            ev20 = save_evidence(
+                b"<html><head><script>bad()</script></head><body><h1>Profile Bio</h1><p>Alice lives in Kyiv and works at Acme.</p></body></html>",
+                source_family="web_fetch", tier="primary", url="https://example.org/alice", ext="html", root=root15, case="case19",
+            )
+            g19.add_evidence(ev20, summary="alice html")
+            read_p1 = asyncio.run(
+                run_osint_tool("osint_graph", {"action": "read_evidence", "sha256": ev20["sha256"][:12], "offset": 0, "limit": 12}, root=root15, case="case19")
+            )
+            read_p2 = asyncio.run(
+                run_osint_tool("osint_graph", {"action": "read_evidence", "sha256": ev20["sha256"][:12], "offset": 12, "limit": 200}, root=root15, case="case19")
+            )
+            assert f"sha256={ev20['sha256'][:12]}" in read_p1 and "Profile Bio" in read_p1 and "bad()" not in read_p1, read_p1
+            assert "Alice lives in Kyiv" in read_p2, read_p2
+            read_miss = asyncio.run(
+                run_osint_tool("osint_graph", {"action": "read_evidence", "sha256": "deadbeef0000"}, root=root15, case="case19")
+            )
+            assert "error: evidence not found" in read_miss, read_miss
+
+            # 21. fetch_page summary includes title + og:description
+            async def og_fetch(url: str, _headers=None):
+                return (
+                    b'<html><head><title>Alice (@alice_sec)</title>'
+                    b'<meta property="og:description" content="Security researcher in Kyiv."></head>'
+                    b"<body><p>alice_sec profile</p></body></html>"
+                ), 200, {"content-type": "text/html"}
+
+            fp21 = asyncio.run(
+                collect("fetch_page", "https://example.org/alice_sec", g19, None, opsec="passive", root=root15, case="case19", fetch_fn=og_fetch)
+            )
+            assert fp21["ok"] and "Alice (@alice_sec)" in fp21["summary"] and "Security researcher in Kyiv." in fp21["summary"], fp21
+
+            # 22. Extended-tier person sweep & batched multi-variant social_dorks
+            from .collect import _build_social_dorks
+            d22 = dict(_build_social_dorks("shadd_di", [f"var_{i}" for i in range(12)], "Dana Kharkiv Copenhagen"))
+            assert "site:carrd.co" in d22["bio_aggregators"] and '"var_8"' in d22["bio_aggregators"], d22
+            assert '"var_9"' not in d22["bio_aggregators"] and "site:last.fm" in d22["lifestyle_gaming"], d22
+            assert "inurl:forum" in d22["forums_communities"] and '"Kharkiv"' in d22["hint_context"], d22
+
+            async def ext_enum_fetch(url: str, _headers=None):
+                if "api.github.com/users/ext_u" in url:
+                    return json.dumps({"login": "ext_u", "name": "Ext User"}).encode(), 200, {}
+                return b"Not Found", 404, {}
+
+            ext_out = asyncio.run(
+                run_osint_tool("osint_collect", {"collector": "username_enum", "target": "ext_u"}, root=root15, case="case19", fetch_fn=ext_enum_fetch)
+            )
+            assert "1/" in ext_out and "(+6" in ext_out or "more)" in ext_out, ext_out
+
+            # 23. correlate_anchors (dHash, self-link, homonym quarantine) & Steam/Bluesky/TG associate extraction
+            from .correlate import correlate_anchors
+            clues23 = _extract_rich_clues(
+                "Forwarded from @tg_pal\n"
+                "https://steamcommunity.com/id/u/friends/?xml=1 <friendsList><friend><steamID64>76561198000000099</steamID64></friend></friendsList>\n"
+                '{"did":"did:plc:1","follows":[{"handle":"bsky_pal.bsky.social"}]}',
+                [],
+            )
+            assert "tg_pal" in clues23["handles"] and "76561198000000099" in clues23["handles"] and "bsky_pal.bsky.social" in clues23["handles"], clues23
+
+            with OsintGraph(root=root15, case="case23") as g23:
+                g23.set_meta("target", "shadd_di")
+                g23.set_meta("target_mode", "person")
+                g23.add_entity("profile", "instagram:shadd_di", hop=1, attrs={"url": "https://www.instagram.com/shadd_di", "avatar_dhash": "dhash:00000000000000ff", "avatar_url": "https://cdn.example/a.jpg", "bio_links": ["https://www.threads.net/@shadd_di"]})
+                g23.add_entity("profile", "threads:shadd_di", hop=1, attrs={"url": "https://www.threads.net/@shadd_di", "avatar_dhash": "dhash:00000000000000fe", "avatar_url": "https://cdn.example/b.jpg"})
+                g23.add_entity("profile", "twitter:homonym_jp", hop=1, attrs={"url": "https://x.com/homonym_jp", "display_name": "田中", "location": "Tokyo"})
+                c23 = correlate_anchors(g23, "Dana from Kharkiv, Ukraine")
+                assert c23["avatar_matches"] >= 1 and c23["linked_promotions"] >= 1 and c23["quarantined"] == 1, c23
+                hom_ent = g23.get_entity("profile", "twitter:homonym_jp")
+                assert hom_ent is not None and hom_ent["noise_reason"] == "homonym", hom_ent
+
+                from .dossier import build_llm_digest
+                dig = build_llm_digest(g23, case_data={"search_backend_status": "html_fallback_rate_limited"}, max_chars=5000)
+                assert len(dig) <= 5000 and "SEARCH_BACKEND_WARNING" in dig and "QUARANTINED HOMONYMS" in dig, dig
 
     print("osint selftest ok")
 
