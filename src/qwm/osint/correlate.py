@@ -128,3 +128,155 @@ async def critique_all(
         if res is not None:
             results.append(res)
     return results
+
+
+_PLACEHOLDER_AVATARS = ("t_logo_2x.png", "telegram.jpg", "default_avatar", "placeholder", "no_avatar")
+_CJK_ARABIC_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\u0600-\u06ff\u0e00-\u0e7f]")
+_CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
+_LATIN_EURO_COUNTRIES = frozenset(
+    {
+        "ukraine", "україна", "украина", "kharkiv", "харків", "харьков", "kyiv", "київ", "киев",
+        "denmark", "danmark", "данія", "дания", "copenhagen", "københavn", "копенгаген",
+        "poland", "warsaw", "germany", "berlin", "uk", "london", "europe",
+    }
+)
+_CONTRADICT_GEO_TOKENS = frozenset(
+    {
+        "tokyo", "osaka", "kyoto", "seoul", "busan", "beijing", "shanghai", "taipei",
+        "jakarta", "bangkok", "manila", "mumbai", "delhi", "bangalore", "cairo",
+        "riyadh", "tehran", "lagos", "nairobi", "são paulo", "sao paulo", "mexico city",
+    }
+)
+
+
+def _dhash_dist(h1: str, h2: str) -> int | None:
+    if not (h1.startswith("dhash:") and h2.startswith("dhash:")):
+        return None
+    try:
+        return (int(h1.split(":", 1)[1], 16) ^ int(h2.split(":", 1)[1], 16)).bit_count()
+    except ValueError:
+        return None
+
+
+def _is_placeholder_avatar(url: str) -> bool:
+    low = (url or "").lower()
+    return any(tok in low for tok in _PLACEHOLDER_AVATARS)
+
+
+def _profile_handle(ent: dict) -> str:
+    val = str(ent.get("value") or "")
+    return val.split(":", 1)[1].lstrip("@").lower() if ":" in val else val.lstrip("@").lower()
+
+
+def correlate_anchors(graph: OsintGraph, brief: str = "") -> dict[str, int]:
+    """Correlate avatar dHashes, bidirectional/self-linked profiles, and quarantine homonyms."""
+    from .evidence import save_evidence
+
+    ents = graph.list_entities(limit=2000)
+    rels = graph.list_relations(limit=4000)
+    profiles = [e for e in ents if e["kind"] == "profile"]
+    by_id = {int(e["id"]): e for e in ents}
+
+    existing_pairs: set[tuple[int, int, str]] = {
+        (int(r["src_id"]), int(r["dst_id"]), str(r["rel_type"])) for r in rels
+    }
+    verified_ids: set[int] = set()
+    for r in rels:
+        if r.get("status") in ("VERIFIED", "HYPOTHESIS") and r.get("rel_type") in ("same_actor", "alias_of", "same_avatar"):
+            verified_ids.add(int(r["src_id"]))
+            verified_ids.add(int(r["dst_id"]))
+
+    avatar_matches = 0
+    linked_promotions = 0
+    quarantined = 0
+
+    prof_hashes: list[tuple[dict, str, str]] = []
+    for p in profiles:
+        pa = p.get("attrs") or {}
+        dh = str(pa.get("avatar_dhash") or "")
+        av_u = str(pa.get("avatar_url") or "")
+        if dh and not _is_placeholder_avatar(av_u):
+            prof_hashes.append((p, dh, av_u))
+
+    for r in rels:
+        if r.get("rel_type") == "has_avatar":
+            p = by_id.get(int(r["src_id"]))
+            m = by_id.get(int(r["dst_id"]))
+            if p and m and p["kind"] == "profile" and m["kind"] == "media":
+                ma = m.get("attrs") or {}
+                dh = str(ma.get("dhash") or "")
+                mu = str(ma.get("url") or m.get("value") or "")
+                if dh and not _is_placeholder_avatar(mu) and all(int(x[0]["id"]) != int(p["id"]) for x in prof_hashes):
+                    prof_hashes.append((p, dh, mu))
+
+    for idx, (p1, dh1, u1) in enumerate(prof_hashes):
+        for p2, dh2, u2 in prof_hashes[idx + 1 :]:
+            id1, id2 = int(p1["id"]), int(p2["id"])
+            if id1 == id2 or (id1, id2, "same_avatar") in existing_pairs or (id2, id1, "same_avatar") in existing_pairs:
+                continue
+            dist = _dhash_dist(dh1, dh2)
+            if dist is not None and dist <= 4:
+                ev1 = save_evidence(f"{p1['value']} {dh1} {u1}", source_family="correlate_avatar_a", tier="primary", url=u1 or f"entity://{p1['value']}", ext="txt", root=graph.root, case=graph.case)
+                ev2 = save_evidence(f"{p2['value']} {dh2} {u2}", source_family="correlate_avatar_b", tier="primary", url=u2 or f"entity://{p2['value']}", ext="txt", root=graph.root, case=graph.case)
+                rid = graph.add_relation(id1, id2, "same_avatar", attrs={"dhash": dh1, "other_hash": dh2, "distance": dist}, evidence_meta=ev1, summary=f"Correlated avatar dHash match (dist={dist})")
+                graph.add_evidence(ev2, relation_id=rid, summary="Second avatar source")
+                graph.recompute_status(rid)
+                existing_pairs.add((id1, id2, "same_avatar"))
+                verified_ids.update((id1, id2))
+                avatar_matches += 1
+
+    url_to_prof: dict[str, dict] = {}
+    for p in profiles:
+        u = str((p.get("attrs") or {}).get("url") or "").strip().rstrip("/").lower()
+        if u:
+            url_to_prof[u] = p
+
+    for p in profiles:
+        pa = p.get("attrs") or {}
+        h1 = _profile_handle(p)
+        links = [str(x).strip().rstrip("/").lower() for x in (pa.get("bio_links") or []) + (pa.get("outbound_links") or []) if str(x).strip()]
+        for lk in links:
+            other = url_to_prof.get(lk)
+            if not other or int(other["id"]) == int(p["id"]):
+                continue
+            id1, id2 = int(p["id"]), int(other["id"])
+            if (id1, id2, "same_actor") in existing_pairs or (id2, id1, "same_actor") in existing_pairs:
+                continue
+            h2 = _profile_handle(other)
+            n1 = str(pa.get("display_name") or "").strip().lower()
+            n2 = str((other.get("attrs") or {}).get("display_name") or "").strip().lower()
+            if h1 == h2 or (n1 and n2 and (n1 in n2 or n2 in n1)) or "linktr.ee" in str(p["value"]) or "taplink" in str(p["value"]):
+                ev_a = save_evidence(f"{p['value']} -> {lk}", source_family="correlate_link_a", tier="primary", url=str(pa.get("url") or f"entity://{p['value']}"), ext="txt", root=graph.root, case=graph.case)
+                ev_b = save_evidence(f"{other['value']} <- {p['value']}", source_family="correlate_link_b", tier="secondary", url=lk, ext="txt", root=graph.root, case=graph.case)
+                rid = graph.add_relation(id1, id2, "same_actor", evidence_meta=ev_a, summary=f"Self-linked profile {p['value']} -> {other['value']}")
+                graph.add_evidence(ev_b, relation_id=rid, summary="Target profile link alignment")
+                graph.recompute_status(rid)
+                existing_pairs.add((id1, id2, "same_actor"))
+                verified_ids.update((id1, id2))
+                linked_promotions += 1
+
+    brief_low = (brief or graph.get_meta("operator_brief", "")).lower()
+    has_euro_or_cyr = bool(_CYRILLIC_RE.search(brief_low)) or any(tok in brief_low for tok in _LATIN_EURO_COUNTRIES)
+    if has_euro_or_cyr:
+        for p in profiles:
+            pid = int(p["id"])
+            if pid in verified_ids or p.get("noise_reason"):
+                continue
+            pa = p.get("attrs") or {}
+            blob = " ".join(
+                str(pa.get(k) or "") for k in ("display_name", "bio", "location", "past_location")
+            )
+            low_blob = blob.lower()
+            contradict_script = bool(_CJK_ARABIC_RE.search(blob)) and not _CYRILLIC_RE.search(blob)
+            contradict_geo = any(g in low_blob and g not in brief_low for g in _CONTRADICT_GEO_TOKENS)
+            if contradict_script or contradict_geo:
+                graph.conn.execute("UPDATE entities SET noise_reason='homonym' WHERE id=?", (pid,))
+                quarantined += 1
+        if quarantined:
+            graph.conn.commit()
+
+    return {
+        "avatar_matches": avatar_matches,
+        "linked_promotions": linked_promotions,
+        "quarantined": quarantined,
+    }

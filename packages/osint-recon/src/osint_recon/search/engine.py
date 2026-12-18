@@ -3,7 +3,9 @@
 import asyncio
 import base64
 import contextlib
+import json
 import logging
+import os
 import random
 import re
 import time
@@ -216,11 +218,54 @@ class _MojeekParser(HTMLParser):
         return [h for h in self.hits if h.url.startswith(("http://", "https://"))]
 
 
+class _StartpageParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.hits: list[SearchHit] = []
+        self._cur: SearchHit | None = None
+        self._cap = ""
+        self._buf: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        amap = {k.lower(): (v or "") for k, v in attrs}
+        cls = amap.get("class", "")
+        if tag == "a" and ("result-link" in cls or "w-gl__result-title" in cls):
+            href = amap.get("href", "")
+            if href.startswith(("http://", "https://")):
+                if self._cur and self._cur.url:
+                    self.hits.append(self._cur)
+                self._cur = SearchHit(title="", url=href, snippet="", source="startpage")
+                self._cap = "title"
+                self._buf = []
+        elif tag == "p" and "w-gl__description" in cls and self._cur is not None:
+            self._cap = "snippet"
+            self._buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._cap == "title" and tag == "a" and self._cur is not None:
+            self._cur.title = " ".join("".join(self._buf).split())
+            self._cap = ""
+        elif self._cap == "snippet" and tag == "p" and self._cur is not None:
+            self._cur.snippet = " ".join("".join(self._buf).split())[:300]
+            self._cap = ""
+
+    def handle_data(self, data: str) -> None:
+        if self._cap:
+            self._buf.append(data)
+
+    def finalize(self) -> list[SearchHit]:
+        if self._cur and self._cur.url:
+            self.hits.append(self._cur)
+            self._cur = None
+        return [h for h in self.hits if h.url.startswith(("http://", "https://"))]
+
+
 _BACKENDS: dict[str, tuple[str, type[HTMLParser]]] = {
     "ddg_html": ("https://html.duckduckgo.com/html/?q={q}", _DdgHtmlParser),
     "ddg_lite": ("https://lite.duckduckgo.com/lite/?q={q}", _DdgHtmlParser),
     "bing": ("https://www.bing.com/search?q={q}", _BingParser),
     "mojeek": ("https://www.mojeek.com/search?q={q}", _MojeekParser),
+    "startpage": ("https://www.startpage.com/sp/search?query={q}", _StartpageParser),
 }
 
 
@@ -322,15 +367,19 @@ class SearchEngine:
         self,
         transport: AsyncTransport,
         *,
-        backends: tuple[str, ...] = ("ddg_html", "bing", "mojeek", "ddg_lite"),
+        backends: tuple[str, ...] = ("ddg_html", "ddg_lite", "bing", "mojeek", "startpage"),
         min_interval: float = 0.5,
         breaker: CircuitBreaker | None = None,
     ) -> None:
         self.transport = transport
-        self.backends = tuple(b for b in backends if b in _BACKENDS) or ("ddg_html", "bing", "mojeek")
+        self.backends = tuple(b for b in backends if b in _BACKENDS) or ("ddg_html", "ddg_lite", "bing", "mojeek", "startpage")
         self._rotator = cycle(self.backends)
         self.min_interval = max(0.0, float(min_interval))
         self.breaker = breaker or CircuitBreaker(threshold=5, cooldown=5.0)
+        self._breakers: dict[str, CircuitBreaker] = {
+            b: CircuitBreaker(threshold=self.breaker.threshold, cooldown=self.breaker.cooldown)
+            for b in self.backends
+        }
         self._last_call = 0.0
         self._lock = asyncio.Lock()
 
@@ -352,9 +401,9 @@ class SearchEngine:
         max_results: int = 10,
         backend: str | None = None,
     ) -> tuple[list[SearchHit], ProbeStatus, str | None]:
-        """Run one query across rotated backends, returning `(hits, status, error)`."""
-        if self.breaker.is_open():
-            return [], ProbeStatus.RATE_LIMITED, "search circuit breaker active"
+        """Run one query across configured API backends first, then rotated HTML backends."""
+        if not backend and (api_hits := await self._api_cascade(query, max_results, platform=platform)):
+            return api_hits, ProbeStatus.FOUND, None
 
         ordered = [backend] if (backend and backend in _BACKENDS) else [next(self._rotator) for _ in self.backends]
         last_status = ProbeStatus.NOT_FOUND
@@ -362,6 +411,11 @@ class SearchEngine:
         saw_block: ProbeStatus | None = None
 
         for bname in ordered:
+            brk = self._breakers.get(bname, self.breaker)
+            if brk.is_open():
+                saw_block = saw_block or ProbeStatus.RATE_LIMITED
+                last_err = f"{bname}: search circuit breaker active"
+                continue
             await self._throttle()
             tmpl, parser_cls = _BACKENDS[bname]
             url = tmpl.format(q=quote(query))
@@ -370,14 +424,14 @@ class SearchEngine:
             except Exception as exc:  # noqa: BLE001 - isolate network/backend failures per search backend
                 last_status = ProbeStatus.ERROR
                 last_err = f"{type(exc).__name__}: {exc}"
-                self.breaker.record(success=False)
+                brk.record(success=False)
                 continue
 
             if blk := classify_transport_block(resp):
                 last_status = blk
                 saw_block = blk
                 last_err = f"{bname}: {blk} (HTTP {resp.status_code})"
-                self.breaker.record(success=False)
+                brk.record(success=False)
                 continue
 
             if resp.status_code != 200:
@@ -392,13 +446,79 @@ class SearchEngine:
             for hit in parsed:
                 if platform and not hit.platform:
                     hit.platform = platform
-            self.breaker.record(success=True)
+            brk.record(success=True)
             if parsed:
                 return parsed[:max_results], ProbeStatus.FOUND, None
 
         if saw_block is not None and last_status == ProbeStatus.NOT_FOUND:
             last_status = saw_block
         return [], last_status, last_err
+
+    async def _api_cascade(self, query: str, max_results: int, *, platform: str = "") -> list[SearchHit]:
+        if searx := os.environ.get("QWM_SEARXNG_URL", "").strip():
+            with contextlib.suppress(Exception):
+                resp = await self.transport.request("GET", f"{searx.rstrip('/')}/search?q={quote(query)}&format=json")
+                if resp.status_code < 400:
+                    data = json.loads(resp.text or "{}")
+                    hits = [
+                        SearchHit(
+                            title=str(r.get("title") or ""),
+                            url=str(r.get("url") or ""),
+                            snippet=str(r.get("content") or r.get("snippet") or "")[:300],
+                            source="searxng",
+                            platform=platform,
+                        )
+                        for r in (data.get("results") or [])
+                        if isinstance(r, dict) and str(r.get("url") or "").startswith(("http://", "https://"))
+                    ]
+                    if hits:
+                        return hits[:max_results]
+        if brave := os.environ.get("BRAVE_API_KEY", "").strip():
+            with contextlib.suppress(Exception):
+                resp = await self.transport.request(
+                    "GET",
+                    f"https://api.search.brave.com/res/v1/web/search?q={quote(query)}&count={min(max_results, 20)}",
+                    headers={"X-Subscription-Token": brave, "Accept": "application/json"},
+                )
+                if resp.status_code < 400:
+                    data = json.loads(resp.text or "{}")
+                    hits = [
+                        SearchHit(
+                            title=str(r.get("title") or ""),
+                            url=str(r.get("url") or ""),
+                            snippet=str(r.get("description") or "")[:300],
+                            source="brave",
+                            platform=platform,
+                        )
+                        for r in ((data.get("web") or {}).get("results") or [])
+                        if isinstance(r, dict) and str(r.get("url") or "").startswith(("http://", "https://"))
+                    ]
+                    if hits:
+                        return hits[:max_results]
+        if serper := os.environ.get("SERPER_API_KEY", "").strip():
+            with contextlib.suppress(Exception):
+                resp = await self.transport.request(
+                    "POST",
+                    "https://google.serper.dev/search",
+                    headers={"X-API-KEY": serper, "Content-Type": "application/json"},
+                    json_body={"q": query, "num": min(max_results, 20)},
+                )
+                if resp.status_code < 400:
+                    data = json.loads(resp.text or "{}")
+                    hits = [
+                        SearchHit(
+                            title=str(r.get("title") or ""),
+                            url=str(r.get("link") or ""),
+                            snippet=str(r.get("snippet") or "")[:300],
+                            source="serper",
+                            platform=platform,
+                        )
+                        for r in (data.get("organic") or [])
+                        if isinstance(r, dict) and str(r.get("link") or "").startswith(("http://", "https://"))
+                    ]
+                    if hits:
+                        return hits[:max_results]
+        return []
 
 
 async def search_dorks(
@@ -407,7 +527,7 @@ async def search_dorks(
     transport: AsyncTransport | None = None,
     max_results: int = 10,
     config: TransportConfig | None = None,
-    backends: tuple[str, ...] = ("ddg_html", "bing", "mojeek", "ddg_lite"),
+    backends: tuple[str, ...] = ("ddg_html", "ddg_lite", "bing", "mojeek", "startpage"),
 ) -> list[ProbeResult]:
     """Execute DorkQuery or raw query strings asynchronously and return unified ProbeResult items."""
     normalized: list[DorkQuery] = [

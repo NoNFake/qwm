@@ -496,6 +496,40 @@ class OsintGraph:
         ).fetchone()
         return dict(row) if row else None
 
+    def read_evidence(self, sha256_prefix: str, offset: int = 0, limit: int = 4000) -> str:
+        """Read paginated clean text for stored evidence matching `sha256_prefix`."""
+        rec = self.get_evidence_by_sha(sha256_prefix)
+        if not rec:
+            return f"error: evidence not found for sha256={sha256_prefix!r}"
+        text = ""
+        if rp := rec.get("path"):
+            p = Path(str(rp))
+            for cand in (self.root / p if not p.is_absolute() else p, self.case_path / "evidence" / p.name):
+                if cand.is_file() and not cand.is_symlink():
+                    ext = cand.suffix.lower()
+                    if ext in _TEXT_EVIDENCE_EXTS:
+                        with contextlib.suppress(OSError):
+                            raw = cand.read_text(encoding="utf-8", errors="replace")
+                            if ext == ".json":
+                                try:
+                                    text = json.dumps(json.loads(raw), indent=2, ensure_ascii=False)
+                                except ValueError:
+                                    text = raw
+                            elif ext in (".html", ".htm"):
+                                text = _clean_for_fts(raw, ext)
+                            else:
+                                text = raw
+                    break
+        if not text:
+            text = str(rec.get("summary") or rec.get("url") or "")
+        off = max(0, int(offset))
+        lim = max(1, min(int(limit), 16000))
+        chunk = text[off : off + lim]
+        return (
+            f"sha256={str(rec['sha256'])[:12]} url={rec.get('url') or ''} "
+            f"total_chars={len(text)} offset={off} shown={len(chunk)}\n{chunk}"
+        )
+
     def add_relation(
         self,
         src_id: int,

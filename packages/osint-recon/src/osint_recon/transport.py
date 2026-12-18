@@ -2,10 +2,12 @@
 
 import asyncio
 import contextlib
+import json
 import os
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal, Self
 from urllib.parse import urlsplit
 
@@ -46,6 +48,38 @@ class TransportConfig:
         return None
 
 
+_SESSION_KEY_HOSTS: dict[str, tuple[tuple[str, ...], str]] = {
+    "instagram_sessionid": (("instagram.com", "threads.net", "threads.com"), "sessionid"),
+    "x_auth_token": (("x.com", "twitter.com"), "auth_token"),
+    "linkedin_li_at": (("linkedin.com",), "li_at"),
+}
+
+
+def _load_session_cookies(sessions_path: Path | None = None) -> dict[str, dict[str, str]]:
+    """Load optional OSINT session cookies from ~/.config/qwm/osint_sessions.json."""
+    env_p = os.environ.get("QWM_OSINT_SESSIONS", "").strip()
+    path = sessions_path or (Path(env_p) if env_p else Path.home() / ".config" / "qwm" / "osint_sessions.json")
+    if not path.is_file() or path.is_symlink():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    by_host: dict[str, dict[str, str]] = {}
+    for k, v in raw.items():
+        if k in _SESSION_KEY_HOSTS and isinstance(v, str) and v.strip():
+            hosts, cname = _SESSION_KEY_HOSTS[k]
+            for h in hosts:
+                by_host.setdefault(h, {})[cname] = v.strip()
+        elif "." in k and isinstance(v, dict):
+            for ck, cv in v.items():
+                if isinstance(ck, str) and isinstance(cv, str) and cv.strip():
+                    by_host.setdefault(k.lower().lstrip("."), {})[ck] = cv.strip()
+    return by_host
+
+
 def classify_transport_block(resp: HttpResponse) -> ProbeStatus | None:
     """Classify HTTP 429 rate limits and WAF/CAPTCHA blocks without attempting challenge bypass."""
     status = int(resp.status_code)
@@ -79,6 +113,19 @@ class AsyncTransport:
         self._last_hit: dict[str, float] = {}
         self._session: Any = None
         self._active_backend: str = "mock" if request_fn is not None else "uninitialized"
+        self._session_cookies: dict[str, dict[str, str]] | None = None
+
+    def _cookie_header_for_url(self, url: str) -> str:
+        if self._session_cookies is None:
+            self._session_cookies = _load_session_cookies()
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+        if not host or not self._session_cookies:
+            return ""
+        pairs: dict[str, str] = {}
+        for dom, kv in self._session_cookies.items():
+            if host == dom or host.endswith(f".{dom}"):
+                pairs.update(kv)
+        return "; ".join(f"{k}={v}" for k, v in pairs.items() if k and v)
 
     async def __aenter__(self) -> Self:
         if self._request_fn is not None:
@@ -186,6 +233,8 @@ class AsyncTransport:
         }
         if self.config.user_agent and "User-Agent" not in req_headers and "user-agent" not in req_headers:
             req_headers["User-Agent"] = self.config.user_agent
+        if "Cookie" not in req_headers and "cookie" not in req_headers and (cookie_hdr := self._cookie_header_for_url(url)):
+            req_headers["Cookie"] = cookie_hdr
 
         async with self._sem:
             await self._throttle_host(url)

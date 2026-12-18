@@ -880,11 +880,13 @@ COMMANDS = {
     "/provider": "set a custom base URL and API key",
     "/effort": "pick or set reasoning effort",
     "/scope": "show or set authorized scope (<text>)",
-    "/osint": "start autonomous LLM-driven OSINT investigation on <target> [context]",
+    "/osint": "run 2-wave OSINT sweep + single-call synthesis on <target> [context]",
+    "/pivot": "run a targeted follow-up probe on <handle_or_url> in the active OSINT case",
     "/brief": "show, append, or clear case operator brief (unverified hints)",
     "/opsec": "show or set OSINT OPSEC mode (passive|semi-passive|active)",
     "/dossier": "export OSINT Markdown/JSON/GraphML dossier",
     "/osint-guide": "print OSINT usage guide, workflow, and result viewers",
+    "/reconnect": "retry the last prompt after a network/DNS failure",
     "/findings": "show, add, or clear engagement findings",
     "/orch": "pick the orchestrator and sub-agent models",
     "/tasks": "inspect output from the last parallel sub-agent batch",
@@ -907,11 +909,13 @@ USAGE = {
     "/provider": "/provider [url] [key]  set a custom provider; bare /provider asks for url and key",
     "/effort": "/effort [level]     pick or set low | medium | high | xhigh | max | off",
     "/scope": "/scope <text>        set authorized scope; /scope - clears it",
-    "/osint": "/osint <target> [context]  switch to OSINT mode, isolate case, and investigate <target>",
+    "/osint": "/osint <target> [context]  run 2-wave OSINT sweep + single-call synthesis on <target>",
+    "/pivot": "/pivot <handle_or_url>     probe a single handle or URL on the active OSINT case",
     "/brief": "/brief [text|clear]  show, append to, or clear operator_brief in current OSINT case",
     "/opsec": "/opsec [mode]        set passive | semi-passive | active OPSEC mode",
     "/dossier": "/dossier [dir]       export OSINT dossier, JSON, and GraphML (default: reports)",
     "/osint-guide": "/osint-guide        print OSINT usage guide, workflow, and result viewers",
+    "/reconnect": "/reconnect          retry the last prompt after a network/DNS failure",
     "/findings": "/findings [note|clear]  show, append to, or clear .qwm/findings.md",
     "/orch": "/orch                pick the main model, then the sub-agent; /orch off disables",
     "/tasks": "/tasks [n]           show status of last parallel sub-agents or inspect task n",
@@ -1503,6 +1507,7 @@ async def loop(
     }
     mode_name = "osint" if profile == "osint" else ""
     pending_prompt: list[str] = []
+    last_failed_prompt = ""
     exit_after_initial = False
     ps = _prompt_session(
         lambda: models_cache,
@@ -1540,6 +1545,57 @@ async def loop(
         )
         return auto_prompt
 
+    async def _run_osint_single_pass(raw_args: str) -> None:
+        activate_osint(raw_args)
+        parsed_target, parsed_ctx = _parse_osint_args(raw_args)
+        slug = stats["case"]
+        from .osint import OsintGraph
+        from .osint.collect import collect_sweep
+        from .osint.dossier import build_llm_digest, export_all
+
+        with OsintGraph(case=slug) as graph:
+            sweep_res = await collect_sweep(
+                parsed_target,
+                graph,
+                session,
+                hints=parsed_ctx,
+                opsec=stats["opsec"],
+                scope=stats["scope"],
+                max_hops=int(stats["max_hops"]),
+                case=slug,
+            )
+            print(sweep_res["summary"])
+            digest = build_llm_digest(graph, case_data=sweep_res.get("case_data"), max_chars=5000)
+            assessment = ""
+            pivots: list[str] = []
+            if os.getenv("QWM_API_KEY", "").strip():
+                osint_eff = stats.get("effort") or "medium"
+                reply = await stream(
+                    session,
+                    [messages[0], {"role": "user", "content": digest}],
+                    model=model,
+                    effort=osint_eff,
+                    tools=None,
+                )
+                rtxt = (reply.text or "").strip()
+                if rtxt:
+                    assessment = rtxt
+                    for ln in rtxt.splitlines():
+                        s = ln.strip()
+                        if s.startswith(("- ", "* ")) and len(s) > 3:
+                            pivots.append(s[2:].strip())
+            exp = export_all(
+                graph,
+                Path.cwd() / "reports",
+                slug=slug,
+                assessment=assessment,
+                next_pivots=pivots[:10] or None,
+            )
+        print(
+            f"dossier: {exp['md']} (verified={exp['verified']}, hypotheses={exp['hypotheses']}, "
+            f"leads={exp['leads']}, refuted={exp['refuted']}, evidence_ok={exp['evidence_ok']})"
+        )
+
     if profile == "osint" and scope and not initial_target:
         from .osint import OsintGraph
         with OsintGraph(case="default") as g:
@@ -1547,7 +1603,6 @@ async def loop(
             g.set_meta("opsec_mode", opsec)
             g.set_meta("max_hops", str(max_hops))
     if initial_target:
-        pending_prompt.append(activate_osint(initial_target))
         exit_after_initial = not sys.stdin.isatty()
     sid = uuid.uuid4().hex
     eff_tag = f" · effort {effort or 'default'}"
@@ -1895,7 +1950,27 @@ async def loop(
             if not parsed_target:
                 print("osint: usage /osint <target> [context]")
                 return ""
-            pending_prompt.append(activate_osint(text[7:].strip()))
+            await _run_osint_single_pass(text[7:].strip())
+            return ""
+        if text == "/pivot" or text.startswith("/pivot "):
+            arg = text[6:].strip()
+            if not arg:
+                print("pivot: usage /pivot <handle_or_url>")
+                return ""
+            case_name = stats.get("case") or ("default" if stats["profile"] == "osint" else "")
+            if not case_name:
+                print("pivot: start an OSINT case first (/osint <target>)")
+                return ""
+            from .osint import OsintGraph
+            from .osint.collect import collect
+            from .osint.dossier import export_all
+            with OsintGraph(case=case_name) as g:
+                col = "fetch_page" if arg.startswith(("http://", "https://")) or ("." in arg and "/" in arg) else "username_enum"
+                tgt = arg if col == "fetch_page" else arg.lstrip("@")
+                pres = await collect(col, tgt, g, session, opsec=stats["opsec"], scope=stats["scope"], max_hops=int(stats["max_hops"]), case=case_name)
+                print(pres["summary"])
+                exp = export_all(g, Path.cwd() / "reports", slug=case_name)
+                print(f"dossier updated: {exp['md']} (verified={exp['verified']}, hypotheses={exp['hypotheses']})")
             return ""
         if text == "/brief" or text.startswith("/brief "):
             case_name = stats.get("case") or ("default" if stats["profile"] == "osint" else "")
@@ -1919,6 +1994,15 @@ async def loop(
             arg = text[8:].strip() or "reports"
             res = await run_osint_tool("osint_dossier", {"out_dir": arg}, ask, case=stats.get("case") or None)
             print(res)
+            return ""
+        if text in ("/reconnect", "/retry"):
+            nonlocal last_failed_prompt
+            if not last_failed_prompt:
+                print("reconnect: nothing to retry")
+                return ""
+            pending_prompt.append(last_failed_prompt)
+            last_failed_prompt = ""
+            print("reconnecting: retrying last prompt...")
             return ""
         if text in ("/osint-guide", "/osint-help"):
             from .osint.guide import format_osint_guide
@@ -2094,6 +2178,8 @@ async def loop(
         else:
             for row in banner:
                 print(row)
+        if initial_target:
+            await _run_osint_single_pass(initial_target)
         while True:
             if pending_prompt:
                 text = pending_prompt.pop(0)
@@ -2126,12 +2212,11 @@ async def loop(
                     if done == "exit":
                         return
                     continue
-                if pending_prompt:
-                    text = pending_prompt.pop(0)
 
             mark = len(messages)
             messages.append({"role": "user", "content": text})
             watch["typed"] = ""
+            net_retries = 0
             while True:
                 task = asyncio.create_task(turn(session, messages, sid, model, stats, ask))
                 watch["task"], watch["stopped"], watch["last"] = task, False, 0.0
@@ -2150,9 +2235,21 @@ async def loop(
                         mark = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), len(messages))
                         print(f"\n* {e}\n[context is full: dropped {n} old messages, retrying]")
                         continue
+                    is_net = isinstance(e, (aiohttp.ClientError, TimeoutError, OSError)) or any(
+                        tok in str(e).lower() for tok in ("cannot connect", "could not resolve", "timed out", "dns")
+                    )
+                    if is_net and net_retries < 3:
+                        net_retries += 1
+                        wait = 3 * net_retries
+                        print(f"\n* {e}\n[network error: reconnecting in {wait}s ({net_retries}/3)...]")
+                        await asyncio.sleep(wait)
+                        continue
                     print(f"\n* {e}")
                     if _full_context(e):
                         print("[context is full and nothing older is left to drop: /clear starts over, /session loads an older chat]")
+                    elif is_net:
+                        last_failed_prompt = text
+                        print("[network error: check connection/DNS; type /reconnect to retry]")
                     del messages[mark:]
                 else:
                     try:

@@ -1,8 +1,10 @@
 """Phone discovery vector: phonenumbers decomposition, messenger/lookup probes, and variant dorks."""
 
 import asyncio
+import contextlib
+import os
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import quote
 
 import phonenumbers
@@ -192,3 +194,45 @@ async def scan_phone(
         return await _run(transport)
     async with AsyncTransport(config=config) as owned:
         return await _run(owned)
+
+
+async def resolve_telegram_contact(phone_e164: str) -> dict[str, Any] | None:
+    """Optionally resolve a phone number via Telethon contact-import when TG_API_ID and TG_API_HASH are set."""
+    api_id_s = os.environ.get("TG_API_ID", "").strip()
+    api_hash = os.environ.get("TG_API_HASH", "").strip()
+    if not api_id_s or not api_hash:
+        return None
+    try:
+        api_id = int(api_id_s)
+        from telethon import TelegramClient, functions, types
+    except (ValueError, ImportError):
+        return None
+
+    session_path = os.environ.get("TG_SESSION_PATH", str(Path.home() / ".config" / "qwm" / "tg_osint"))
+    client = TelegramClient(session_path, api_id, api_hash)
+    imported_users: list[Any] = []
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            return None
+        contact = types.InputPhoneContact(client_id=0, phone=phone_e164, first_name="osint", last_name="tmp")
+        res = await client(functions.contacts.ImportContactsRequest([contact]))
+        imported_users = list(getattr(res, "users", None) or [])
+        if not imported_users:
+            return None
+        u = imported_users[0]
+        return {
+            "user_id": getattr(u, "id", None),
+            "username": getattr(u, "username", None) or "",
+            "first_name": getattr(u, "first_name", None) or "",
+            "last_name": getattr(u, "last_name", None) or "",
+            "has_photo": getattr(u, "photo", None) is not None,
+        }
+    except Exception:  # noqa: BLE001 - optional telethon network/auth failure
+        return None
+    finally:
+        if imported_users:
+            with contextlib.suppress(Exception):
+                await client(functions.contacts.DeleteContactsRequest(id=[imported_users[0]]))
+        with contextlib.suppress(Exception):
+            await client.disconnect()

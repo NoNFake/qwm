@@ -176,7 +176,8 @@
     "vector": "username",
     "tier": "core",
     "category": "social",
-    "url": "https://www.instagram.com/{username}/",
+    "url": "https://www.instagram.com/{username}/embed/",
+    "profile_url": "https://www.instagram.com/{username}/",
     "response_type": "html",
     "require_selector_in_html": true,
     "extractors": {
@@ -206,8 +207,15 @@
     "tier": "core",
     "category": "social",
     "url": "https://www.threads.net/@{username}",
+    "profile_url": "https://www.threads.net/@{username}",
     "response_type": "html",
     "require_selector_in_html": true,
+    "not_found_regexes": [
+      "<title>Threads • Log in",
+      "<title>Threads · Log in",
+      "Log in • Threads",
+      "/accounts/login"
+    ],
     "extractors": {
       "display_name": "meta:og:title",
       "bio": "meta:og:description",
@@ -335,7 +343,13 @@
     "category": "social",
     "url": "https://taplink.cc/{username}",
     "response_type": "html",
-    "require_selector_in_html": true
+    "require_selector_in_html": true,
+    "not_found_regexes": [
+      "<title>Taplink",
+      "Taplink —",
+      "Create your Taplink",
+      "Taplink: #1"
+    ]
   },
   {
     "platform": "beacons",
@@ -366,6 +380,10 @@
       400,
       404,
       410
+    ],
+    "not_found_regexes": [
+      "<title>Bluesky</title>",
+      "Profile not found"
     ],
     "response_type": "json",
     "json_found_checks": [
@@ -411,6 +429,10 @@
       400,
       404,
       410
+    ],
+    "not_found_regexes": [
+      "<title>Bluesky</title>",
+      "Profile not found"
     ],
     "response_type": "json",
     "json_found_checks": [

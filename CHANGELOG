@@ -1,6 +1,19 @@
 Changelog
 =========
 
+0.3.5 - 2026-12-17
+------------------
+added
+  - Wave-1 parallel person recon (`investigate_person` in `osint-recon`, `osint_collect(collector="sweep")` in `qwm`) running extended 677-site username sweeps, batched social/geo dorks, phone/email probes, and avatar dHash capture in a single `asyncio.TaskGroup`
+  - SearchEngine API cascade (`QWM_SEARXNG_URL`, `BRAVE_API_KEY`, `SERPER_API_KEY`) ahead of HTML scrapers, per-backend `CircuitBreaker` isolation, `startpage` backend, and automatic `ddg_html` -> `ddg_lite` -> `bing` -> `mojeek` -> `startpage` fallback
+  - deterministic anchor correlator (`correlate_anchors` in `src/qwm/osint/correlate.py`) for `dHash` `same_avatar` matching, bidirectional/self-linked `same_actor` promotion, and regional/script homonym quarantine
+  - `/reconnect` (alias `/retry`) command and automatic 3x backoff reconnect on transient network/DNS/timeout errors in `src/qwm/__init__.py`
+  - optional authenticated session cookie vault (`~/.config/qwm/osint_sessions.json` in `AsyncTransport`), optional Telethon phone contact resolver (`resolve_telegram_contact`), `osint_graph(action="read_evidence")` paginated artifact reader, and Steam friends XML / Bluesky `getFollows` / Telegram `Forwarded from` associate extractors
+fixed
+  - Bluesky XRPC profile probing + bare `<title>Bluesky</title>` soft-404 rejection, Instagram `/embed/` probing, and Taplink generic landing-page `not_found_regexes`
+  - reserved route/footer handle filtering (`tos`, `workshop`, `market`, `discussions`, `habr_eng`), referral `bio_links` stripping, corporate/search-engine email exclusion, dummy phone exclusion, dossier cluster/geography homonym isolation, and image-only reverse-image pivots
+  - `fetch_page` summary enrichment with `<title>` and `og:description`, plus anti-tunnel-vision rules in `prompt/modes/osint`
+
 0.3.4 - 2026-12-16
 ------------------
 added
