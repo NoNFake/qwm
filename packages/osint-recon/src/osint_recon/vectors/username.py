@@ -201,6 +201,7 @@ async def scan_username(
     manifest_path: Path | None = None,
     transport: AsyncTransport | None = None,
     config: TransportConfig | None = None,
+    progress=None,
 ) -> list[ProbeResult]:
     """Scan a handle (and optional permutations) across declarative username manifests."""
     clean = username.strip().lstrip("@")
@@ -219,11 +220,23 @@ async def scan_username(
         selectors = [clean, *selectors[: max(0, max_variants - 1)]]
 
     async def _run(active_transport: AsyncTransport) -> list[ProbeResult]:
-        results: list[ProbeResult | None] = [None] * (len(selectors) * len(manifests))
+        total = len(selectors) * len(manifests)
+        results: list[ProbeResult | None] = [None] * total
+        done = 0
+        found = 0
         idx = 0
 
         async def _job(slot: int, sel: str, man: SiteManifest) -> None:
-            results[slot] = await probe_username(sel, man, active_transport)
+            nonlocal done, found
+            res = await probe_username(sel, man, active_transport)
+            results[slot] = res
+            done += 1
+            if res.status == ProbeStatus.FOUND:
+                found += 1
+            if progress is not None and (done % 5 == 0 or done == total or res.status == ProbeStatus.FOUND):
+                pct = int(done * 12 / total) if total else 12
+                bar = "#" * pct + "-" * (12 - pct)
+                progress(f"[{bar}] {done}/{total} {sel} ({found} hits) · {man.platform}")
 
         async with asyncio.TaskGroup() as tg:
             for sel in selectors:

@@ -6,6 +6,7 @@ from .dorks import (
     PLATFORM_MAP,
     build_combined_dork,
     build_context_dorks,
+    build_document_dorks,
     build_email_dorks,
     build_full_dorks,
     build_multi_email_dorks,
@@ -16,6 +17,7 @@ from .dorks import (
     build_nickname_dorks,
     build_phone_dorks,
     build_phone_variant_dorks,
+    build_telegram_post_dorks,
 )
 from .engine import (
     CircuitBreaker,
@@ -37,6 +39,7 @@ __all__ = [
     "SearchEngine",
     "build_combined_dork",
     "build_context_dorks",
+    "build_document_dorks",
     "build_email_dorks",
     "build_full_dorks",
     "build_multi_email_dorks",
@@ -47,6 +50,7 @@ __all__ = [
     "build_nickname_dorks",
     "build_phone_dorks",
     "build_phone_variant_dorks",
+    "build_telegram_post_dorks",
     "dedupe_hits",
     "detect_input_type",
     "extract_domains_from_hits",

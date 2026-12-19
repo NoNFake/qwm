@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .extractors import HtmlDocument, evaluate_json_checks, is_soft_404, run_extractors
-from .handlers import get_handler
+from .handlers import get_handler, list_handlers
 from .models import HttpResponse, ProbeResult, ProbeStatus, SiteManifest
 from .transport import AsyncTransport, classify_transport_block
 
@@ -225,13 +225,15 @@ def evaluate_manifest_response(
                 url=target_url,
                 http_status=resp.status_code,
             )
-        if manifest.require_selector_in_html or manifest.platform.lower() in _LOGIN_REQUIRED_PLATFORMS:
+        if manifest.require_selector_in_html or manifest.platform.lower() in _LOGIN_REQUIRED_PLATFORMS or manifest.tier == "extended":
             hay = " ".join(
                 [
                     doc.title,
                     doc.meta.get("og:title", ""),
                     doc.meta.get("og:description", ""),
                     doc.meta.get("description", ""),
+                    doc.canonical,
+                    " ".join(doc.headings),
                     json.dumps(doc.next_data or {}, ensure_ascii=False),
                     json.dumps(doc.json_ld or [], ensure_ascii=False),
                 ]
@@ -317,3 +319,96 @@ async def execute_manifest_probe(
     if res.status == ProbeStatus.FOUND and not res.url:
         res.url = resp.url or out_url
     return res
+
+
+_VECTOR_PLACEHOLDERS: dict[str, frozenset[str]] = {
+    "username": frozenset({"username", "username_lower", "username_quoted"}),
+    "email": frozenset({"email", "email_quoted", "email_local", "email_domain", "email_md5"}),
+    "phone": frozenset({"e164", "e164_quoted", "country_code", "national_number", "digits", "region_code"}),
+}
+_VALID_RESPONSE_TYPES = frozenset({"auto", "html", "json", "xml", "text"})
+_VALID_CHECK_OPS = frozenset({"exists", "non_empty", "equals", "not_equals", "in", "contains"})
+_VALID_EXTRACTOR_SCHEMES = frozenset({"json", "next_data", "jsonld", "meta", "regex", "xml"})
+_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
+
+
+def validate_manifest_entries(raw_items: object, vector: str) -> tuple[int, list[str]]:
+    """Static lint of one manifest file; returns (valid_count, error lines)."""
+    errors: list[str] = []
+    if not isinstance(raw_items, list):
+        return 0, [f"{vector}: manifest file must be a JSON list"]
+    handlers = set(list_handlers())
+    allowed_placeholders = _VECTOR_PLACEHOLDERS.get(vector, frozenset())
+    seen_platforms: set[str] = set()
+    valid = 0
+    for idx, item in enumerate(raw_items):
+        before = len(errors)
+        tag = f"{vector}[{idx}]"
+        if not isinstance(item, dict):
+            errors.append(f"{tag}: entry must be an object")
+            continue
+        platform = str(item.get("platform") or "").strip()
+        if not platform:
+            errors.append(f"{tag}: missing 'platform'")
+        else:
+            tag = f"{vector}:{platform}"
+            if platform.lower() in seen_platforms:
+                errors.append(f"{tag}: duplicate platform")
+            seen_platforms.add(platform.lower())
+        url = str(item.get("url") or "").strip()
+        if not url:
+            errors.append(f"{tag}: missing 'url'")
+        for field in ("url", "profile_url"):
+            val = item.get(field)
+            if isinstance(val, str):
+                unknown = set(_PLACEHOLDER_RE.findall(val)) - allowed_placeholders
+                if unknown:
+                    errors.append(f"{tag}: {field} has unknown placeholders {sorted(unknown)}")
+        for field in ("json_body", "form_body", "headers"):
+            blob = json.dumps(item.get(field) or {}, ensure_ascii=False)
+            unknown = set(_PLACEHOLDER_RE.findall(blob)) - allowed_placeholders
+            if unknown:
+                errors.append(f"{tag}: {field} has unknown placeholders {sorted(unknown)}")
+        if item.get("response_type") is not None and str(item["response_type"]) not in _VALID_RESPONSE_TYPES:
+            errors.append(f"{tag}: invalid response_type {item['response_type']!r}")
+        if (handler := item.get("handler")) and handler not in handlers:
+            errors.append(f"{tag}: unknown handler {handler!r}")
+        for check_field in ("json_found_checks", "json_not_found_checks"):
+            checks = item.get(check_field) or []
+            if not isinstance(checks, list):
+                errors.append(f"{tag}: {check_field} must be a list")
+                continue
+            for chk in checks:
+                if not isinstance(chk, dict) or str(chk.get("op") or "non_empty") not in _VALID_CHECK_OPS:
+                    errors.append(f"{tag}: bad check in {check_field}: {chk!r}")
+        for rx in item.get("found_regexes") or []:
+            try:
+                re.compile(str(rx))
+            except re.error as exc:
+                errors.append(f"{tag}: bad regex in found_regexes: {exc}")
+        for ind in item.get("not_found_regexes") or []:
+            if isinstance(ind, str) and ind.startswith("re:"):
+                try:
+                    re.compile(ind[3:])
+                except re.error as exc:
+                    errors.append(f"{tag}: bad regex in not_found_regexes: {exc}")
+        for name, spec in (item.get("extractors") or {}).items():
+            if not isinstance(spec, str) or ":" not in spec or spec.split(":", 1)[0] not in _VALID_EXTRACTOR_SCHEMES:
+                errors.append(f"{tag}: bad extractor {name}={spec!r}")
+        if len(errors) == before and platform:
+            valid += 1
+    return valid, errors
+
+
+def validate_builtin_manifests() -> dict[str, object]:
+    """Validate all built-in manifest files and return counts plus error list."""
+    counts: dict[str, int] = {}
+    all_errors: list[str] = []
+    for vector, fname in _MANIFEST_FILES.items():
+        raw_text = resources.files("osint_recon.data").joinpath(fname).read_text(encoding="utf-8")
+        raw_items = json.loads(raw_text)
+        counts[vector] = len(raw_items) if isinstance(raw_items, list) else 0
+        valid, errors = validate_manifest_entries(raw_items, vector)
+        counts[f"{vector}_valid"] = valid
+        all_errors.extend(errors)
+    return {"ok": not all_errors, "counts": counts, "errors": all_errors}

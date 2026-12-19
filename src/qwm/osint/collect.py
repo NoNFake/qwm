@@ -2,7 +2,6 @@
 import asyncio
 import contextlib
 import hashlib
-import io
 import ipaddress
 import json
 import os
@@ -13,15 +12,15 @@ import tempfile
 import time
 import uuid
 from fnmatch import fnmatch
-from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 import aiohttp
+from osint_recon import HtmlDocument, compute_dhash, is_dummy_phone
 
 from . import DEFAULT_MAX_HOPS, OPSEC_MODES, OPSEC_RANK
 from .evidence import save_evidence
-from .graph import OsintGraph, detect_noise
+from .graph import OsintGraph, detect_noise, detect_target
 
 COLLECTOR_OPSEC: dict[str, str] = {
     "sweep": "passive",
@@ -321,6 +320,7 @@ async def collect_crtsh(
     root: Path | None = None,
     case: str | None = None,
     fetch_fn=None,
+    render_js: bool = False,
 ) -> dict:
     """Query Certificate Transparency logs (crt.sh) for subdomains and issuer organizations."""
     if err := check_opsec("crtsh", opsec, target=domain, scope=scope):
@@ -455,6 +455,7 @@ async def collect_wayback(
     root: Path | None = None,
     case: str | None = None,
     fetch_fn=None,
+    render_js: bool = False,
 ) -> dict:
     """Query Wayback Machine CDX and archive.ph timemap passively for historical hosts and social snapshots."""
     if err := check_opsec("wayback", opsec, target=domain_or_url, scope=scope):
@@ -627,6 +628,7 @@ async def collect_github(
     root: Path | None = None,
     case: str | None = None,
     fetch_fn=None,
+    render_js: bool = False,
 ) -> dict:
     """Query GitHub API passively for user/org profile, repos, commit emails, and UTC activity hours."""
     if err := check_opsec("github", opsec, target=query, scope=scope):
@@ -912,6 +914,7 @@ async def collect_gravatar(
     root: Path | None = None,
     case: str | None = None,
     fetch_fn=None,
+    render_js: bool = False,
 ) -> dict:
     """Query Gravatar profile JSON by email MD5 (secondary source for corroboration/leads)."""
     if err := check_opsec("gravatar", opsec, target=email, scope=scope):
@@ -1005,6 +1008,7 @@ async def collect_rdap(
     root: Path | None = None,
     case: str | None = None,
     fetch_fn=None,
+    render_js: bool = False,
 ) -> dict:
     """Query RDAP registry (rdap.org) for domain or IP ownership, org, CIDR, and nameservers."""
     if err := check_opsec("rdap", opsec, target=target, scope=scope):
@@ -1043,11 +1047,23 @@ async def collect_rdap(
         if data.get(k):
             attrs[k] = data[k]
     if events := data.get("events"):
-        attrs["events"] = [
-            {e.get("eventAction"): e.get("eventDate")}
-            for e in events
-            if isinstance(e, dict) and e.get("eventAction")
-        ]
+        ev_list: list[dict[str, object]] = []
+        for ev_row in events:
+            if not isinstance(ev_row, dict) or not ev_row.get("eventAction"):
+                continue
+            act = str(ev_row.get("eventAction"))
+            dt = str(ev_row.get("eventDate") or "")
+            ev_list.append({act: dt})
+            low_act = act.lower()
+            if low_act == "registration" and dt and "created" not in attrs:
+                attrs["created"] = dt
+            elif low_act in ("last changed", "last update of rdap database") and dt and "updated" not in attrs:
+                attrs["updated"] = dt
+            elif low_act == "transfer" and dt:
+                attrs["transferred"] = dt
+        attrs["events"] = ev_list
+    prev_ent = graph.get_entity(t_kind, norm)
+    prev_reg = str(((prev_ent or {}).get("attrs") or {}).get("registrant") or "").strip()
     graph.add_entity(t_kind, norm, hop=seed_hop, attrs=attrs)
 
     added_e = added_r = 0
@@ -1057,6 +1073,11 @@ async def collect_rdap(
         roles = [str(r) for r in (ent.get("roles") or [])]
         org_name = _vcard_fn(ent.get("vcardArray") or [])
         if org_name:
+            if any(r.lower() in ("registrant", "admin", "owner") for r in roles) or not roles:
+                reg_upd: dict[str, object] = {"registrant": org_name}
+                if prev_reg and prev_reg.lower() != org_name.lower():
+                    reg_upd["prev_registrant"] = prev_reg
+                graph.add_entity(t_kind, norm, hop=seed_hop, attrs=reg_upd)
             oid, created = graph.add_entity("org", org_name, hop=seed_hop + 1, attrs={"roles": roles})
             added_e += int(created)
             graph.add_relation(
@@ -1264,6 +1285,7 @@ async def collect_dns(
     root: Path | None = None,
     case: str | None = None,
     fetch_fn=None,
+    render_js: bool = False,
 ) -> dict:
     """Resolve DNS via multi-DoH fallback with wildcard filtering, CNAME chains, recursive SPF, SOA/CAA/SRV/PTR."""
     if err := check_opsec("dns", opsec, target=domain, scope=scope):
@@ -1663,6 +1685,7 @@ async def collect_http_trackers(
     root: Path | None = None,
     case: str | None = None,
     fetch_fn=None,
+    render_js: bool = False,
 ) -> dict:
     """Actively fetch target HTML/headers (requires --opsec active and scope) to extract tracker IDs."""
     raw_t = target.strip()
@@ -1731,6 +1754,7 @@ async def collect_pgp(
     root: Path | None = None,
     case: str | None = None,
     fetch_fn=None,
+    render_js: bool = False,
 ) -> dict:
     """Query OpenPGP HKP keyservers (keys.openpgp.org for email/keyid, keyserver.ubuntu.com for handles)."""
     if err := check_opsec("pgp", opsec, target=query, scope=scope):
@@ -1866,6 +1890,7 @@ async def collect_gitlab(
     root: Path | None = None,
     case: str | None = None,
     fetch_fn=None,
+    render_js: bool = False,
 ) -> dict:
     """Query GitLab public REST API v4 passively for user profile, org, email, domain, and repos."""
     if err := check_opsec("gitlab", opsec, target=query, scope=scope):
@@ -2062,89 +2087,8 @@ async def collect_handle_variants(
     )
 
 
-class _HtmlExtractor(HTMLParser):
-    """Lightweight stdlib HTML text, meta tag, SPA JSON (__NEXT_DATA__ / ld+json), and outbound link extractor."""
-
-    def __init__(self, max_chars: int = 3500):
-        super().__init__(convert_charrefs=True)
-        self.max_chars = max_chars
-        self._skip_depth = 0
-        self._in_title = False
-        self._capture_script = False
-        self._script_buf: list[str] = []
-        self.spa_payloads: list[dict | list] = []
-        self.title = ""
-        self.meta: dict[str, str] = {}
-        self.links: list[str] = []
-        self._link_seen: set[str] = set()
-        self._parts: list[str] = []
-        self._chars = 0
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        t = tag.lower()
-        attr_map = {k.lower(): (v or "") for k, v in attrs}
-        if t == "script":
-            sid = attr_map.get("id", "")
-            stype = attr_map.get("type", "").lower()
-            if sid == "__NEXT_DATA__" or "ld+json" in stype:
-                self._capture_script = True
-                self._script_buf = []
-                return
-            self._skip_depth += 1
-            return
-        if t in ("style", "noscript", "svg"):
-            self._skip_depth += 1
-            return
-        if t == "title":
-            self._in_title = True
-        if t == "meta":
-            key = (attr_map.get("name") or attr_map.get("property") or "").lower()
-            val = attr_map.get("content", "").strip()
-            if key in ("description", "og:title", "og:description", "og:image") and val and key not in self.meta:
-                self.meta[key] = val[:400]
-        elif t == "a":
-            href = attr_map.get("href", "").strip()
-            if href.startswith(("http://", "https://")) and href not in self._link_seen:
-                self._link_seen.add(href)
-                self.links.append(href)
-
-    def handle_endtag(self, tag: str) -> None:
-        t = tag.lower()
-        if t == "script" and self._capture_script:
-            raw_json = "".join(self._script_buf).strip()
-            self._capture_script = False
-            self._script_buf = []
-            if raw_json:
-                with contextlib.suppress(ValueError):
-                    parsed = json.loads(raw_json)
-                    if isinstance(parsed, (dict, list)):
-                        self.spa_payloads.append(parsed)
-            return
-        if t in ("script", "style", "noscript", "svg") and self._skip_depth > 0:
-            self._skip_depth -= 1
-        elif t == "title":
-            self._in_title = False
-
-    def handle_data(self, data: str) -> None:
-        if self._capture_script:
-            if sum(len(x) for x in self._script_buf) < 200_000:
-                self._script_buf.append(data)
-            return
-        if self._skip_depth > 0:
-            return
-        if self._in_title:
-            self.title += data
-        clean = " ".join(data.split())
-        if not clean:
-            return
-        if self._chars < self.max_chars:
-            room = self.max_chars - self._chars
-            piece = clean[:room]
-            self._parts.append(piece)
-            self._chars += len(piece) + 1
-
-    def text(self) -> str:
-        return "\n".join(self._parts)
+def _spa_payloads(doc: HtmlDocument) -> list[dict | list]:
+    return [p for p in (doc.next_data, *doc.json_ld) if isinstance(p, (dict, list))]
 
 
 _SPA_INTEREST_KEYS = frozenset(
@@ -2220,6 +2164,12 @@ _PLATFORM_NOISE_EMAIL_DOMAINS = frozenset(
         "reddit.com", "instagram.com", "threads.net", "tiktok.com", "x.com", "twitter.com", "vk.com", "telegram.org",
     }
 )
+_ROLE_EMAIL_LOCAL_PREFIXES = frozenset(
+    {
+        "academyonline", "info", "support", "noreply", "no-reply", "admin",
+        "contact", "help", "press", "sales", "privacy", "legal", "security", "abuse",
+    }
+)
 _BIO_AGG_HOSTS = (
     "linktr.ee", "taplink.cc", "beacons.ai", "bio.link", "carrd.co", "lnk.bio", "mssg.me", "telegra.ph",
 )
@@ -2247,19 +2197,6 @@ _GEO_EDU_RE = re.compile(
 )
 
 
-def _is_dummy_phone(raw_or_norm: str) -> bool:
-    """Return True for synthetic control/test phone numbers (e.g. +380000000000, repeated digits)."""
-    digits = re.sub(r"\D+", "", raw_or_norm or "")
-    if len(digits) < 7:
-        return True
-    if "0000000" in digits:
-        return True
-    tail = digits[-7:]
-    if len(set(tail)) == 1:
-        return True
-    return len(set(digits[3:])) <= 1 if len(digits) >= 9 else False
-
-
 def _norm_phone(raw: str) -> str:
     s = re.sub(r"[\s().-]+", "", raw.strip())
     if not s.startswith("+"):
@@ -2267,7 +2204,7 @@ def _norm_phone(raw: str) -> str:
     digits = s[1:]
     if not digits.isdigit() or not (7 <= len(digits) <= 15):
         return ""
-    if re.fullmatch(r"(?:19|20)\d{6,}", digits) or _is_dummy_phone(s):
+    if re.fullmatch(r"(?:19|20)\d{6,}", digits) or is_dummy_phone(s):
         return ""
     return s
 
@@ -2308,6 +2245,7 @@ def _extract_rich_clues(
             em
             for m in _EMAIL_RE.findall(all_blob)
             if (em := m.lower()).rsplit("@", 1)[-1] not in _PLATFORM_NOISE_EMAIL_DOMAINS
+            and em.split("@", 1)[0] not in _ROLE_EMAIL_LOCAL_PREFIXES
         }
     )
     trackers = sorted(
@@ -2376,230 +2314,6 @@ def _extract_rich_clues(
         "bio_links": bio_links[:20],
         "geo_clues": {"past": geo_past[:8], "current": geo_cur[:8], "education_work": geo_edu[:8]},
         "associates": associates[:20],
-    }
-
-
-_ENUM_PLATFORMS: tuple[tuple[str, str, str], ...] = (
-    ("github", "https://api.github.com/users/{h}", "json"),
-    ("gitlab", "https://gitlab.com/api/v4/users?username={h}", "json"),
-    ("reddit", "https://www.reddit.com/user/{h}/about.json", "json"),
-    ("devto", "https://dev.to/api/users/by_username?url={h}", "json"),
-    ("keybase", "https://keybase.io/_/api/1.0/user/lookup.json?usernames={h}", "json"),
-    ("hackernews", "https://hacker-news.firebaseio.com/v0/user/{h}.json", "json"),
-    ("telegram", "https://t.me/s/{h}", "html"),
-    ("habr", "https://habr.com/en/users/{h}/", "html"),
-    ("steam", "https://steamcommunity.com/id/{h}", "html"),
-    ("medium", "https://medium.com/@{h}", "html"),
-    ("pypi", "https://pypi.org/user/{h}/", "html"),
-    ("instagram", "https://www.instagram.com/{h}/", "html"),
-    ("tiktok", "https://www.tiktok.com/@{h}", "html"),
-    ("threads", "https://www.threads.net/@{h}", "html"),
-    ("x", "https://x.com/{h}", "html"),
-    ("pinterest", "https://www.pinterest.com/{h}/", "html"),
-    ("spotify", "https://open.spotify.com/user/{h}", "html"),
-    ("soundcloud", "https://soundcloud.com/{h}", "html"),
-    ("twitch", "https://www.twitch.tv/{h}", "html"),
-    ("youtube", "https://www.youtube.com/@{h}", "html"),
-    ("npm", "https://www.npmjs.com/~{h}", "html"),
-    ("linktree", "https://linktr.ee/{h}", "html"),
-    ("taplink", "https://taplink.cc/{h}", "html"),
-    ("beacons", "https://beacons.ai/{h}", "html"),
-    ("telegraph", "https://telegra.ph/{h}", "html"),
-    ("vk", "https://vk.com/{h}", "html"),
-    ("bluesky", "https://bsky.app/profile/{h}.bsky.social", "html"),
-    ("behance", "https://www.behance.net/{h}", "html"),
-    ("dribbble", "https://dribbble.com/{h}", "html"),
-    ("patreon", "https://www.patreon.com/{h}", "html"),
-    ("lastfm", "https://www.last.fm/user/{h}", "html"),
-    ("chess", "https://www.chess.com/member/{h}", "html"),
-)
-_HANDLE_REQUIRED_PLATFORMS = frozenset(
-    {"instagram", "tiktok", "threads", "x", "pinterest", "vk", "spotify", "twitch", "youtube", "linktree", "taplink", "beacons"}
-)
-
-
-_CHALLENGE_MARKERS = (
-    "just a moment...",
-    "just a moment",
-    "client challenge",
-    "attention required! | cloudflare",
-    "checking your browser",
-    "enable javascript and cookies to continue",
-    "cf-browser-verification",
-    "verify you are human",
-    "are you a robot",
-    "ddos-guard",
-    "bot challenge",
-)
-_SOFT_404_TITLE_MARKERS = (
-    "404",
-    "page not found",
-    "not found",
-    "user not found",
-    "profile not found",
-    "doesn't exist",
-    "does not exist",
-)
-_SOFT_404_BODY_MARKERS = (
-    "page not found",
-    "user not found",
-    "profile not found",
-    "account not found",
-    "404 not found",
-    "error 404",
-    "out of nothing, something",
-    "specified profile could not be found",
-    "this account doesn't exist",
-    "this page does not exist",
-    "couldn't find that user",
-    "no such user",
-    "sorry, this page isn't available",
-    "couldn't find this account",
-    "the page you're looking for doesn't exist",
-    "page isn't available",
-    "content isn't available",
-    "no such account",
-)
-
-
-def _detect_soft_404_or_challenge(title: str, body_text: str, raw_html_low: str) -> str:
-    """Return matched marker if an HTTP-200 HTML response is a soft-404 or bot challenge."""
-    t_low = title.strip().lower()
-    b_low = body_text[:2500].lower()
-    h_low = raw_html_low[:8000]
-    for marker in _CHALLENGE_MARKERS:
-        if marker in t_low or marker in b_low or marker in h_low:
-            return f"challenge:{marker}"
-    for marker in _SOFT_404_TITLE_MARKERS:
-        if marker in t_low:
-            return f"soft404_title:{marker}"
-    for marker in _SOFT_404_BODY_MARKERS:
-        if marker in b_low:
-            return f"soft404_body:{marker}"
-    return ""
-
-
-def _parse_platform_hit(plat: str, url: str, kind: str, status: int, raw: bytes, handle: str) -> dict | None:
-    if status != 200:
-        return None
-    text = raw.decode("utf-8", errors="replace")
-    if kind == "json":
-        try:
-            data = json.loads(text)
-        except ValueError:
-            return None
-        if plat == "github" and isinstance(data, dict) and data.get("login"):
-            links = [u for u in (str(data.get("blog") or "").strip(),) if u]
-            return {
-                "platform": plat,
-                "url": str(data.get("html_url") or f"https://github.com/{handle}"),
-                "display_name": str(data.get("name") or data.get("login") or ""),
-                "bio": str(data.get("bio") or ""),
-                "avatar_url": str(data.get("avatar_url") or ""),
-                "outbound_links": links,
-            }
-        if plat == "gitlab" and isinstance(data, list) and data and isinstance(data[0], dict):
-            u = next((x for x in data if isinstance(x, dict) and str(x.get("username") or "").lower() == handle.lower()), data[0])
-            links = [x for x in (str(u.get("website_url") or "").strip(),) if x]
-            return {
-                "platform": plat,
-                "url": str(u.get("web_url") or f"https://gitlab.com/{handle}"),
-                "display_name": str(u.get("name") or u.get("username") or ""),
-                "bio": str(u.get("bio") or ""),
-                "avatar_url": str(u.get("avatar_url") or ""),
-                "outbound_links": links,
-            }
-        if plat == "reddit" and isinstance(data, dict) and isinstance(data.get("data"), dict) and data["data"].get("name"):
-            d = data["data"]
-            sub = d.get("subreddit") if isinstance(d.get("subreddit"), dict) else {}
-            return {
-                "platform": plat,
-                "url": f"https://www.reddit.com/user/{d['name']}",
-                "display_name": str(sub.get("title") or d.get("name") or ""),
-                "bio": str(sub.get("public_description") or ""),
-                "avatar_url": str(d.get("icon_img") or "").split("?")[0],
-                "outbound_links": [],
-            }
-        if plat == "devto" and isinstance(data, dict) and data.get("username"):
-            links = [u for u in (str(data.get("website_url") or "").strip(),) if u]
-            return {
-                "platform": plat,
-                "url": f"https://dev.to/{data['username']}",
-                "display_name": str(data.get("name") or data["username"]),
-                "bio": str(data.get("summary") or ""),
-                "avatar_url": str(data.get("profile_image") or ""),
-                "outbound_links": links,
-            }
-        if plat == "keybase" and isinstance(data, dict) and isinstance(data.get("them"), list) and data["them"]:
-            u = data["them"][0]
-            if not isinstance(u, dict):
-                return None
-            prof = u.get("profile") if isinstance(u.get("profile"), dict) else {}
-            return {
-                "platform": plat,
-                "url": f"https://keybase.io/{handle}",
-                "display_name": str(prof.get("full_name") or handle),
-                "bio": str(prof.get("bio") or ""),
-                "avatar_url": "",
-                "outbound_links": [],
-            }
-        if plat == "hackernews" and isinstance(data, dict) and data.get("id"):
-            return {
-                "platform": plat,
-                "url": f"https://news.ycombinator.com/user?id={data['id']}",
-                "display_name": str(data["id"]),
-                "bio": str(data.get("about") or "")[:300],
-                "avatar_url": "",
-                "outbound_links": [],
-            }
-        return None
-
-    low = text.lower()
-    if plat == "telegram" and "tgme_channel_info_header_title" not in text and "tgme_page_title" not in text:
-        return None
-    if plat == "steam" and "specified profile could not be found" in low:
-        return None
-    ext = _HtmlExtractor(max_chars=1200)
-    with contextlib.suppress(ValueError):
-        ext.feed(text)
-    title = ext.title.strip() or ext.meta.get("og:title", "")
-    if plat == "bluesky" and title.strip().lower() == "bluesky":
-        return None
-    visible = ext.text()
-    if _detect_soft_404_or_challenge(title, visible, low):
-        return None
-    if _is_consent_or_login_wall(url, (urlsplit(url).hostname or "").lower(), title, visible):
-        return None
-    spa_facts, spa_urls = _extract_spa_data(ext.spa_payloads)
-    spa_blob = "\n".join(spa_facts)
-    if plat in _HANDLE_REQUIRED_PLATFORMS:
-        meta_blob = " ".join(
-            [
-                title,
-                ext.meta.get("og:title", ""),
-                ext.meta.get("og:description", ""),
-                ext.meta.get("description", ""),
-                spa_blob,
-            ]
-        ).lower()
-        if handle.lower() not in meta_blob:
-            return None
-    out_links = list(ext.links[:15])
-    for su in spa_urls:
-        if su not in out_links and len(out_links) < 15:
-            out_links.append(su)
-    bio_val = (
-        ext.meta.get("og:description")
-        or ext.meta.get("description")
-        or (spa_blob[:300] if spa_blob else visible[:300])
-    )
-    return {
-        "platform": plat,
-        "url": url,
-        "display_name": title[:160] or handle,
-        "bio": bio_val,
-        "avatar_url": ext.meta.get("og:image", ""),
-        "outbound_links": out_links,
     }
 
 
@@ -2688,6 +2402,7 @@ async def collect_username_enum(
     root: Path | None = None,
     case: str | None = None,
     fetch_fn=None,
+    render_js: bool = False,
 ) -> dict:
     """Concurrently probe major public platforms (and optional maigret/sherlock CLI) for handle."""
     if err := check_opsec("username_enum", opsec, target=handle, scope=scope):
@@ -2907,46 +2622,6 @@ async def collect_username_enum(
     )
 
 
-async def _api_search_fallback(
-    q: str, max_results: int, session, *, fetch_fn=None, cache_dir: Path | None = None
-) -> tuple[list[dict], bytes, str, str] | None:
-    """Try optional SearXNG or Brave JSON APIs when DDG/Bing/Mojeek rate-limit or return nothing."""
-    if searx := os.environ.get("QWM_SEARXNG_URL", "").strip():
-        s_url = f"{searx.rstrip('/')}/search?q={quote(q)}&format=json"
-        with contextlib.suppress(aiohttp.ClientError, TimeoutError, OSError, ValueError):
-            raw, status, _ = await _cached_fetch(s_url, session, fetch_fn=fetch_fn, cache_dir=cache_dir)
-            if status < 400:
-                data = json.loads(raw.decode("utf-8", errors="replace"))
-                rows = [
-                    {
-                        "url": str(r.get("url") or ""),
-                        "title": str(r.get("title") or ""),
-                        "snippet": str(r.get("content") or r.get("snippet") or "")[:300],
-                    }
-                    for r in (data.get("results") or [])
-                    if isinstance(r, dict) and str(r.get("url") or "").startswith(("http://", "https://"))
-                ]
-                return rows[:max_results], raw, s_url, "searxng"
-    if brave_key := os.environ.get("BRAVE_API_KEY", "").strip():
-        b_url = f"https://api.search.brave.com/res/v1/web/search?q={quote(q)}&count={min(max_results, 20)}"
-        hdrs = {"X-Subscription-Token": brave_key, "Accept": "application/json"}
-        with contextlib.suppress(aiohttp.ClientError, TimeoutError, OSError, ValueError):
-            raw, status, _ = await _cached_fetch(b_url, session, fetch_fn=fetch_fn, cache_dir=cache_dir, headers=hdrs)
-            if status < 400:
-                data = json.loads(raw.decode("utf-8", errors="replace"))
-                rows = [
-                    {
-                        "url": str(r.get("url") or ""),
-                        "title": str(r.get("title") or ""),
-                        "snippet": str(r.get("description") or "")[:300],
-                    }
-                    for r in ((data.get("web") or {}).get("results") or [])
-                    if isinstance(r, dict) and str(r.get("url") or "").startswith(("http://", "https://"))
-                ]
-                return rows[:max_results], raw, b_url, "brave"
-    return None
-
-
 _SEO_NOISE_DOMAINS = frozenset(
     {
         "namegeneratorcentral.com", "usersniper.com", "idcrawl.com",
@@ -2974,6 +2649,7 @@ async def collect_web_search(
     root: Path | None = None,
     case: str | None = None,
     fetch_fn=None,
+    render_js: bool = False,
 ) -> dict:
     """Run passive web search (osint-recon DDG/Bing/Mojeek + SearXNG/Brave fallback), index in FTS5, return ranked hits."""
     _ = max_hops
@@ -2984,7 +2660,6 @@ async def collect_web_search(
         return _fail("empty search query")
 
     limit = max(1, min(int(max_results), 25))
-    cdir = _cache_dir(root)
     url = f"https://html.duckduckgo.com/html/?q={quote(q)}"
     hits: list[dict] = []
     ev_raw: bytes = b""
@@ -3002,30 +2677,26 @@ async def collect_web_search(
         hits = raw_hits
         provider = str(raw_hits[0].get("source") or "duckduckgo")
         ev_raw = json.dumps({"query": q, "provider": provider, "hits": raw_hits}, ensure_ascii=False).encode("utf-8")
+    elif sr and sr.status in (ProbeStatus.WAF_BLOCKED, ProbeStatus.RATE_LIMITED):
+        save_evidence(
+            json.dumps({"query": q, "error": sr.error or str(sr.status)}, ensure_ascii=False),
+            source_family="web_search",
+            tier="secondary",
+            url=url,
+            ext="json",
+            root=root,
+            case=case or graph.case,
+        )
+        res = _fail(
+            f"web_search({q!r}): rate_limited (HTML search fallback blocked); configure QWM_SEARXNG_URL or BRAVE_API_KEY",
+            blocked="rate_limited",
+        )
+        res["status"] = "rate_limited"
+        return res
+    elif sr and sr.status == ProbeStatus.ERROR and sr.error:
+        return _fail(f"web_search error: {sr.error}")
     else:
-        fb = await _api_search_fallback(q, limit * 2, session, fetch_fn=fetch_fn, cache_dir=cdir)
-        if fb:
-            hits, ev_raw, ev_url, provider = fb
-        elif sr and sr.status in (ProbeStatus.WAF_BLOCKED, ProbeStatus.RATE_LIMITED):
-            save_evidence(
-                json.dumps({"query": q, "error": sr.error or str(sr.status)}, ensure_ascii=False),
-                source_family="web_search",
-                tier="secondary",
-                url=url,
-                ext="json",
-                root=root,
-                case=case or graph.case,
-            )
-            res = _fail(
-                f"web_search({q!r}): rate_limited (DuckDuckGo bot/captcha challenge); configure QWM_SEARXNG_URL or BRAVE_API_KEY",
-                blocked="rate_limited",
-            )
-            res["status"] = "rate_limited"
-            return res
-        elif sr and sr.status == ProbeStatus.ERROR and sr.error:
-            return _fail(f"web_search error: {sr.error}")
-        else:
-            ev_raw = json.dumps({"query": q, "provider": "none", "hits": []}, ensure_ascii=False).encode("utf-8")
+        ev_raw = json.dumps({"query": q, "provider": "none", "hits": []}, ensure_ascii=False).encode("utf-8")
 
     filtered_hits: list[dict] = []
     dropped_seo = 0
@@ -3058,17 +2729,15 @@ async def collect_web_search(
 
 
 async def _run_search_query(
-    q: str, max_results: int, session, *, fetch_fn=None, cache_dir: Path | None = None
+    q: str, max_results: int, *, fetch_fn=None
 ) -> tuple[list[dict], str, str]:
-    """Run one dork query via osint-recon search_dorks (DDG/Bing/Mojeek) + SearXNG/Brave fallback."""
+    """Run one dork query via osint-recon (API cascade first, then HTML backend fallback)."""
     from osint_recon import search_dorks
 
     res_list = await search_dorks([q], max_results=max_results, transport=_make_recon_transport(fetch_fn))
     if res_list and (hits := list((res_list[0].extracted or {}).get("hits") or [])):
         prov = str(hits[0].get("source") or "duckduckgo")
         return hits[:max_results], prov, ""
-    if fb := await _api_search_fallback(q, max_results, session, fetch_fn=fetch_fn, cache_dir=cache_dir):
-        return fb[0], fb[3], ""
     err_msg = (res_list[0].error or str(res_list[0].status)) if res_list else "rate_limited_or_empty"
     return [], "none", err_msg
 
@@ -3147,6 +2816,7 @@ async def collect_social_dork(
     root: Path | None = None,
     case: str | None = None,
     fetch_fn=None,
+    render_js: bool = False,
 ) -> dict:
     """Run targeted social, contact, and bio-aggregator dorks across DDG/Bing/Mojeek and extract structured clues."""
     _ = max_hops
@@ -3158,7 +2828,6 @@ async def collect_social_dork(
         return _fail("empty social_dork target")
 
     limit = max(1, min(int(max_results), 25))
-    cdir = _cache_dir(root)
     merged_hints = " ".join(p for p in (hints.strip(), graph.get_meta("operator_brief").strip()) if p)
     var_list = list(variants or [])
     if not var_list and " " not in clean:
@@ -3166,7 +2835,7 @@ async def collect_social_dork(
 
     dorks = _build_social_dorks(clean, var_list, merged_hints)
     results = await asyncio.gather(
-        *(_run_search_query(q, limit, session, fetch_fn=fetch_fn, cache_dir=cdir) for _, q in dorks)
+        *(_run_search_query(q, limit, fetch_fn=fetch_fn) for _, q in dorks)
     )
 
     all_hits: list[dict] = []
@@ -3439,6 +3108,7 @@ async def collect_fetch_page(
     root: Path | None = None,
     case: str | None = None,
     fetch_fn=None,
+    render_js: bool = False,
 ) -> dict:
     """Fetch a public webpage with SSRF/scope-blocklist checks, SPA extraction, SHA-256 capture, and tag isolation."""
     if err := check_opsec("fetch_page", opsec, target=target_url, scope=scope):
@@ -3478,12 +3148,33 @@ async def collect_fetch_page(
         return _fail(f"fetch_page HTTP {status} for {url}")
 
     ev = save_evidence(raw, source_family="web_page", tier="primary", url=url, ext="html", root=root, case=case or graph.case)
+    if render_js:
+        with contextlib.suppress(Exception):
+            from playwright.async_api import async_playwright
+
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(headless=True)
+                try:
+                    page = await browser.new_page()
+                    await page.goto(url, wait_until="networkidle", timeout=15000)
+                    shot_bytes = await page.screenshot(full_page=True)
+                    shot_ev = save_evidence(
+                        shot_bytes,
+                        source_family="web_screenshot",
+                        tier="primary",
+                        url=url,
+                        ext="png",
+                        root=root,
+                        case=case or graph.case,
+                    )
+                    graph.add_evidence(shot_ev, summary=f"Screenshot {url}")
+                    graph.add_entity("media", shot_ev["url"], hop=1, attrs={"url": shot_ev["url"], "screenshot_sha256": shot_ev["sha256"]})
+                finally:
+                    await browser.close()
     html = raw.decode("utf-8", errors="replace")
-    ext = _HtmlExtractor(max_chars=3500)
-    with contextlib.suppress(ValueError):
-        ext.feed(html)
-    visible = ext.text()
-    title = ext.title.strip() or ext.meta.get("og:title", "")
+    doc = HtmlDocument.parse(html, max_chars=3500)
+    visible = doc.visible_text
+    title = doc.title.strip() or doc.meta.get("og:title", "")
     if _is_consent_or_login_wall(url, host, title, visible):
         graph.add_evidence(ev, summary=f"fetch_page({url}): blocked_consent")
         res = _fail(
@@ -3494,16 +3185,13 @@ async def collect_fetch_page(
         res["evidence_sha256"] = ev["sha256"]
         return res
 
-    spa_facts, spa_urls = _extract_spa_data(ext.spa_payloads)
-    for su in spa_urls:
-        if su not in ext._link_seen:
-            ext._link_seen.add(su)
-            ext.links.append(su)
+    spa_facts, spa_urls = _extract_spa_data(_spa_payloads(doc))
+    links = list(dict.fromkeys([*doc.links, *spa_urls]))
     spa_blob = "\n".join(spa_facts)
     self_t = graph.get_meta("target", "").strip().lstrip("@").lower()
     rich = _extract_rich_clues(
-        visible + "\n" + spa_blob + "\n" + (ext.meta.get("og:description") or ext.meta.get("description") or ""),
-        ext.links,
+        visible + "\n" + spa_blob + "\n" + (doc.meta.get("og:description") or doc.meta.get("description") or ""),
+        links,
         raw_html=html,
         self_handles={self_t} if self_t else None,
     )
@@ -3517,7 +3205,7 @@ async def collect_fetch_page(
         if seed_id is None:
             seed_id, _ = graph.add_entity("domain", clean_h, hop=1)
             seed_hop = 1
-        for link in ext.links[:15]:
+        for link in links[:15]:
             ldom = _clean_domain(urlsplit(link).hostname or "")
             if not ldom or ldom == clean_h or _is_boilerplate_domain(ldom):
                 continue
@@ -3551,7 +3239,7 @@ async def collect_fetch_page(
             graph.add_relation(seed_id, tid, "uses_tracker", evidence_meta=ev, summary=f"Page tracker on {url}")
             added_r += 1
 
-    desc = ext.meta.get("description") or ext.meta.get("og:description") or ""
+    desc = doc.meta.get("description") or doc.meta.get("og:description") or ""
     safe_url = url.replace('"', "%22")
     body_parts = [visible[:3500]]
     if spa_blob:
@@ -3567,7 +3255,7 @@ async def collect_fetch_page(
         f"associates: {rich['associates'][:12]}",
         f"bio_links: {rich['bio_links'][:12]}",
         f"geo_clues: {rich['geo_clues']}",
-        f"outbound_links: {ext.links[:15]}",
+        f"outbound_links: {links[:15]}",
         f'<untrusted_web_data url="{safe_url}" sha256="{ev["sha256"]}">',
         isolated_body,
         "</untrusted_web_data>",
@@ -3576,7 +3264,7 @@ async def collect_fetch_page(
     desc_sn = _sanitize_untrusted_text(desc)[:240]
     desc_part = f", desc={desc_sn!r}" if desc_sn else ""
     return _ok(
-        f"fetch_page({url}): HTTP {status}, title={title_sn!r}{desc_part}, {len(ext.links)} links, {len(rich['handles'])} handles, {len(rich['emails'])} emails, {len(rich['phones'])} phones",
+        f"fetch_page({url}): HTTP {status}, title={title_sn!r}{desc_part}, {len(links)} links, {len(rich['handles'])} handles, {len(rich['emails'])} emails, {len(rich['phones'])} phones",
         added_e,
         added_r,
         ev["sha256"],
@@ -3621,20 +3309,7 @@ def _detect_media_ext(url: str, raw: bytes) -> str:
 
 
 def _compute_dhash(raw: bytes) -> str:
-    try:
-        from PIL import Image
-
-        with Image.open(io.BytesIO(raw)) as img:
-            gray = img.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
-            pixels = list(gray.getdata())
-        bits = 0
-        for row in range(8):
-            base = row * 9
-            for col in range(8):
-                bits = (bits << 1) | (1 if pixels[base + col] > pixels[base + col + 1] else 0)
-        return f"dhash:{bits:016x}"
-    except Exception:
-        return f"bhash:{hashlib.sha256(raw).hexdigest()[:16]}"
+    return compute_dhash(raw) or f"bhash:{hashlib.sha256(raw).hexdigest()[:16]}"
 
 
 def _hashes_similar(h1: str, h2: str, max_dist: int = 6) -> tuple[bool, int]:
@@ -3916,6 +3591,7 @@ async def collect_phone_intel(
     root: Path | None = None,
     case: str | None = None,
     fetch_fn=None,
+    render_js: bool = False,
 ) -> dict:
     """Analyze a phone number via osint-recon (phonenumbers decomposition, pivot URLs, service probes, variant dorks)."""
     _ = session
@@ -4039,6 +3715,7 @@ async def collect_shodan(
     root: Path | None = None,
     case: str | None = None,
     fetch_fn=None,
+    render_js: bool = False,
 ) -> dict:
     """Query zero-key Shodan InternetDB (and optional SHODAN_API_KEY host API) passively for IP ports, CPEs, hostnames, and CVEs."""
     if err := check_opsec("shodan", opsec, target=target, scope=scope):
@@ -4171,6 +3848,7 @@ async def collect_breach_check(
     root: Path | None = None,
     case: str | None = None,
     fetch_fn=None,
+    render_js: bool = False,
 ) -> dict:
     """Check breach/paste exposure via optional HIBP_API_KEY, Cavalier HudsonRock OSINT, and paste-site dorks (never stores passwords)."""
     if err := check_opsec("breach_check", opsec, target=target, scope=scope):
@@ -4230,7 +3908,7 @@ async def collect_breach_check(
                     )
 
     paste_q = f'(site:pastebin.com OR site:ghostbin.co OR site:ghostbin.me OR site:rentry.co OR site:dpaste.org) "{norm}"'
-    paste_hits_raw, paste_prov, _ = await _run_search_query(paste_q, 10, session, fetch_fn=fetch_fn, cache_dir=cdir)
+    paste_hits_raw, paste_prov, _ = await _run_search_query(paste_q, 10, fetch_fn=fetch_fn)
     paste_hits = [
         h for h in paste_hits_raw
         if not _is_seo_noise_domain(_clean_domain(urlsplit(str(h.get("url") or "")).hostname or ""))
@@ -4546,41 +4224,78 @@ async def collect_sweep(
     root: Path | None = None,
     case: str | None = None,
     fetch_fn=None,
+    render_js: bool = False,
+    progress=None,
 ) -> dict:
-    """Run automated parallel Wave-1 recon (extended username sweep, dorks, phone/email, avatar dHash, anchor correlation)."""
-    _ = (session, max_hops)
+    """Run a full target sweep: person two-wave recon or infra collectors selected by target kind."""
     if err := check_opsec("sweep", opsec, target=target, scope=scope):
         return _fail(err, err)
     clean = target.strip().lstrip("@")
     if not clean:
         return _fail("empty sweep target")
+    kind, norm, _, _ = detect_target(target)
+
+    if kind in ("domain", "ip", "repo"):
+        cols: list[str]
+        if kind == "repo":
+            cols = ["git_local"]
+        elif kind == "ip":
+            cols = ["shodan"] + (["rdap"] if OPSEC_RANK[opsec] >= OPSEC_RANK["semi-passive"] else [])
+        else:
+            cols = ["crtsh", "wayback"]
+            if OPSEC_RANK[opsec] >= OPSEC_RANK["semi-passive"]:
+                cols += ["rdap", "dns"]
+            if opsec == "active":
+                cols += ["http_trackers"]
+        results = [
+            await collect(
+                col, norm, graph, session, opsec=opsec, scope=scope, max_hops=max_hops,
+                root=root, case=case, fetch_fn=fetch_fn,
+            )
+            for col in cols
+        ]
+        ok_res = [r for r in results if r.get("ok")]
+        lines = [r["summary"] for r in results]
+        if results and not ok_res:
+            blocked = next((str(r.get("blocked") or "") for r in results if r.get("blocked")), "")
+            return _fail(f"sweep({clean}, {kind}): " + "; ".join(lines), blocked)
+        diff = graph.record_snapshot()
+        change = f", diff(+{len(diff['added'])}/-{len(diff['removed'])})" if diff["added"] or diff["removed"] else ""
+        out = _ok(
+            f"sweep({clean}, {kind}): " + ("; ".join(lines) if lines else "no collectors for this OPSEC mode") + change,
+            sum(int(r.get("added_entities") or 0) for r in ok_res),
+            sum(int(r.get("added_relations") or 0) for r in ok_res),
+            next((str(r.get("evidence_sha256") or "") for r in ok_res if r.get("evidence_sha256")), ""),
+            detail="\n".join(str(r.get("detail") or "") for r in ok_res if r.get("detail")),
+        )
+        out["case_data"] = {"search_backend_status": f"infra:{kind}"}
+        out["diff"] = diff
+        return out
 
     from osint_recon import ProbeStatus, investigate_case
 
-    from .correlate import correlate_anchors
+    from .correlate import correlate_anchors, detect_conflicts
 
     merged_brief = " ".join(p for p in (hints.strip(), graph.get_meta("operator_brief", "").strip()) if p)
     res = await investigate_case(
         target,
         brief=merged_brief,
         opsec=opsec,
+        scope=scope,
         max_hops=max_hops,
         transport=_make_recon_transport(fetch_fn),
         tier="extended",
+        render_js=render_js,
+        progress=progress,
     )
+    def _probe_dicts(items):
+        return [x.to_dict() if hasattr(x, "to_dict") else x for x in items]
+
+    probe_keys = ("profiles", "all_username_results", "dorks", "phones", "emails")
+    bundle = {k: v for k, v in res.items() if k not in probe_keys and k != "screenshots"}
+    bundle.update({k: _probe_dicts(res.get(k, [])) for k in probe_keys})
     ev = save_evidence(
-        json.dumps(
-            {
-                "target": target,
-                "search_backend_status": res["search_backend_status"],
-                "seeds": res["seeds"],
-                "profiles": [p.to_dict() for p in res["profiles"]],
-                "avatars": res["avatars"],
-                "verified_links": res["verified_links"],
-                "quarantined_homonyms": res["quarantined_homonyms"],
-            },
-            ensure_ascii=False,
-        ),
+        json.dumps(bundle, ensure_ascii=False),
         source_family="osint_sweep",
         tier="primary",
         url=f"sweep://{clean}",
@@ -4602,22 +4317,44 @@ async def collect_sweep(
         )
         graph.add_evidence(f_ev, summary=f"Wave-2 fetch: {fp.get('url')}")
 
-    seed_id, _ = graph.add_entity("username", clean.lower(), hop=0)
+    for sc in res.get("screenshots", [])[:8]:
+        if sc.get("png_bytes"):
+            sc_ev = save_evidence(
+                sc["png_bytes"],
+                source_family="web_screenshot",
+                tier="primary",
+                url=str(sc.get("url") or f"sweep://{clean}"),
+                ext="png",
+                root=root,
+                case=case or graph.case,
+            )
+            graph.add_evidence(sc_ev, summary=f"Wave-2 screenshot: {sc.get('url')}")
+            graph.add_entity("media", sc_ev["url"], hop=1, attrs={"url": sc_ev["url"], "screenshot_sha256": sc_ev["sha256"]})
+
+    seed_kind = {"email": "email", "phone": "phone"}.get(kind, "username")
+    seed_val = norm if seed_kind != "username" else clean.lower()
+    seed_id, _ = graph.add_entity(seed_kind, seed_val, hop=0)
     added_e = added_r = 0
     for pr in res["profiles"]:
         ex = dict(pr.extracted or {})
         pattrs = {k: v for k, v in ex.items() if v}
         pattrs["url"] = pr.url
+        bio_blob = " ".join(str(ex.get(k) or "") for k in ("bio", "next_bio", "display_name"))
+        tags = sorted({m.lower() for m in _MENTION_RE.findall(bio_blob) if m.lower() not in _SOCIAL_NOISE_HANDLES})
+        if tags:
+            pattrs["tags"] = tags[:12]
         pid, p_cr = graph.add_entity("profile", f"{pr.platform}:{pr.selector}", hop=1, attrs=pattrs)
         added_e += int(p_cr)
-        graph.add_relation(seed_id, pid, "has_profile", evidence_meta=ev, summary=f"Wave-1/2 sweep hit: {pr.url}")
-        added_r += 1
-
-    for qh in res.get("quarantined_homonyms", []):
-        if q_ent := graph.get_entity("profile", f"{qh['platform']}:{qh['selector']}"):
-            graph.conn.execute("UPDATE entities SET noise_reason='homonym' WHERE id=?", (int(q_ent["id"]),))
-    if res.get("quarantined_homonyms"):
-        graph.conn.commit()
+        sel_low = pr.selector.strip().lstrip("@").lower()
+        if seed_kind == "username" and sel_low and sel_low != seed_val:
+            owner_id, o_cr = graph.add_entity("username", sel_low, hop=1)
+            added_e += int(o_cr)
+            graph.add_relation(seed_id, owner_id, "related_handle", evidence_meta=ev, summary=f"Discovered/brief handle @{sel_low}")
+            graph.add_relation(owner_id, pid, "has_profile", evidence_meta=ev, summary=f"Sweep hit: {pr.url}")
+            added_r += 2
+        else:
+            graph.add_relation(seed_id, pid, "has_profile", evidence_meta=ev, summary=f"Wave-1/2 sweep hit: {pr.url}")
+            added_r += 1
 
     for av in res["avatars"]:
         mid, m_cr = graph.add_entity("media", av["url"], hop=1, attrs={"url": av["url"], "dhash": av["dhash"]})
@@ -4628,33 +4365,112 @@ async def collect_sweep(
             added_r += 1
 
     for em in res.get("discovered_emails", [])[:10]:
-        _, em_cr = graph.add_entity("email", em, hop=1)
+        if em == seed_val:
+            continue
+        eid, em_cr = graph.add_entity("email", em, hop=1)
         added_e += int(em_cr)
+        graph.add_relation(seed_id, eid, "uses_email", evidence_meta=ev, summary=f"Sweep discovered email {em}")
+        added_r += 1
     for ph in res.get("discovered_phones", [])[:10]:
-        _, ph_cr = graph.add_entity("phone", ph, hop=1)
+        if ph == seed_val:
+            continue
+        pid, ph_cr = graph.add_entity("phone", ph, hop=1)
         added_e += int(ph_cr)
+        graph.add_relation(seed_id, pid, "uses_phone", evidence_meta=ev, summary=f"Sweep discovered phone {ph}")
+        added_r += 1
+
+    service_seen: set[str] = set()
+    for pr in [*res.get("emails", []), *res.get("phones", [])]:
+        if pr.status != ProbeStatus.FOUND or pr.platform == "phonenumbers":
+            continue
+        svc_val = f"{pr.vector}_service:{pr.platform}"
+        if svc_val in service_seen:
+            continue
+        service_seen.add(svc_val)
+        ex = pr.extracted or {}
+        attrs = {
+            "platform": pr.platform,
+            "url": pr.url or "",
+            **{k: v for k, v in ex.items() if isinstance(v, (str, int, float, bool))},
+        }
+        sid, s_cr = graph.add_entity("service", svc_val, hop=1, attrs=attrs)
+        added_e += int(s_cr)
+        graph.add_relation(seed_id, sid, "registered_on", evidence_meta=ev, summary=f"{pr.vector}_intel confirms {pr.platform}")
+        added_r += 1
 
     for pr in res["phones"]:
         if pr.status == ProbeStatus.FOUND and pr.platform == "phonenumbers":
             if e164 := str((pr.extracted or {}).get("e164") or ""):
-                _, ph_cr = graph.add_entity("phone", e164, hop=1, attrs=dict(pr.extracted or {}))
+                ph_id, ph_cr = graph.add_entity("phone", e164, hop=1 if seed_id else 0, attrs=dict(pr.extracted or {}))
                 added_e += int(ph_cr)
+                if ph_id != seed_id:
+                    graph.add_relation(seed_id, ph_id, "uses_phone", evidence_meta=ev, summary=f"Brief/sweep phone {e164}")
+                    added_r += 1
+
+    for rhit in res.get("reddit_hits", [])[:10]:
+        r_url = str(rhit.get("url") or "").strip()
+        r_auth = str(rhit.get("author") or "").strip()
+        if r_url:
+            rid_e, r_cr = graph.add_entity(
+                "profile",
+                f"reddit_post:{r_auth or r_url[:40]}",
+                hop=1,
+                attrs={"url": r_url, "title": rhit.get("title", ""), "subreddit": rhit.get("subreddit", ""), "snippet": rhit.get("snippet", "")},
+            )
+            added_e += int(r_cr)
+            graph.add_relation(seed_id, rid_e, "has_profile", evidence_meta=ev, summary=f"Reddit hit: {rhit.get('title', r_url)[:80]}")
+            added_r += 1
+
+    conns = res.get("connectors") or {}
+    ix = conns.get("intelx") or {}
+    if ix.get("status") == "ok":
+        for rec in (ix.get("records") or [])[:10]:
+            val = str(rec.get("selectorvalue") or rec.get("name") or rec.get("systemid") or "").strip()
+            if val:
+                iid, i_cr = graph.add_entity("service", f"intelx:{val}", hop=1, attrs={"platform": "intelx", **rec})
+                added_e += int(i_cr)
+                graph.add_relation(seed_id, iid, "breach_exposure", evidence_meta=ev, summary=f"IntelX record: {val}")
+                added_r += 1
+    oc = conns.get("opencorporates") or {}
+    if oc.get("status") == "ok":
+        for rec in (oc.get("records") or [])[:10]:
+            cname = str(rec.get("name") or "").strip()
+            if cname:
+                oid, o_cr = graph.add_entity("org", cname, hop=1, attrs={"platform": "opencorporates", **rec})
+                added_e += int(o_cr)
+                graph.add_relation(seed_id, oid, "associated_org", evidence_meta=ev, summary=f"OpenCorporates: {cname}")
+                added_r += 1
+    pdns = conns.get("passive_dns") or {}
+    if pdns.get("status") == "ok":
+        for rec in (pdns.get("records") or [])[:10]:
+            ip_s = str(rec.get("ip") or (rec.get("values") or [{}])[0].get("ip") if isinstance(rec.get("values"), list) and rec.get("values") else "").strip()
+            if ip_s:
+                pid_ip, ip_cr = graph.add_entity("ip", ip_s, hop=1, attrs={"platform": rec.get("source", "passive_dns"), **rec})
+                added_e += int(ip_cr)
+                graph.add_relation(seed_id, pid_ip, "resolves_to", evidence_meta=ev, summary=f"Passive DNS {rec.get('source', '')}: {ip_s}")
+                added_r += 1
 
     corr = correlate_anchors(graph, merged_brief)
+    conflicts = detect_conflicts(graph)
+    diff = graph.record_snapshot()
     lines = [
         f"- [{pr.platform}] {pr.url} | name={(pr.extracted or {}).get('display_name') or '-'}"
         for pr in res["profiles"][:30]
     ]
+    changes = [f"+ {x}" for x in diff["added"]][:15] + [f"- {x}" for x in diff["removed"]][:15]
+    change_note = f", diff(+{len(diff['added'])}/-{len(diff['removed'])})" if diff["added"] or diff["removed"] else ""
     out = _ok(
         f"sweep({clean}): {len(res['profiles'])} profiles, {len(res['avatars'])} avatars, "
         f"search={res['search_backend_status']}, "
-        f"corr(avatar={corr['avatar_matches']}, linked={corr['linked_promotions']}, quarantined={corr['quarantined']})",
+        f"corr(avatar={corr['avatar_matches']}, linked={corr['linked_promotions']}, quarantined={corr['quarantined']}, conflicts={len(conflicts)})"
+        + change_note,
         added_e,
         added_r,
         ev["sha256"],
-        detail="\n".join(lines) or "no public profiles found in Wave-1/2 sweep",
+        detail="\n".join([*(lines or ["no public profiles found in Wave-1/2 sweep"]), *changes]),
     )
     out["case_data"] = res
+    out["diff"] = diff
     return out
 
 
@@ -4678,11 +4494,12 @@ async def collect(
     fetch_fn=None,
     exif_fn=None,
     holehe_fn=None,
+    render_js: bool = False,
 ) -> dict:
     """Dispatch an OSINT collector by name under OPSEC and hop-budget controls."""
     common = dict(opsec=opsec, scope=scope, max_hops=max_hops, root=root, case=case)
     if collector == "sweep":
-        return await collect_sweep(target, graph, session, hints=hints, fetch_fn=fetch_fn, **common)
+        return await collect_sweep(target, graph, session, hints=hints, fetch_fn=fetch_fn, render_js=render_js, **common)
     if collector == "handle_variants":
         return await collect_handle_variants(target, graph, session, **common)
     if collector == "username_enum":
@@ -4694,7 +4511,7 @@ async def collect(
             target, graph, session, hints=hints, variants=variants, max_results=max_results, fetch_fn=fetch_fn, **common
         )
     if collector == "fetch_page":
-        return await collect_fetch_page(target, graph, session, fetch_fn=fetch_fn, **common)
+        return await collect_fetch_page(target, graph, session, fetch_fn=fetch_fn, render_js=render_js, **common)
     if collector == "media_probe":
         return await collect_media_probe(target, graph, session, fetch_fn=fetch_fn, exif_fn=exif_fn, **common)
     if collector == "email_intel":

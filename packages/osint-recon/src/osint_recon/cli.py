@@ -6,6 +6,7 @@ import json
 import sys
 from collections.abc import Sequence
 
+from .manifests import validate_builtin_manifests
 from .models import ProbeResult, ProbeStatus
 from .search.dorks import ALL_SOURCES, build_full_dorks
 from .search.engine import search_dorks
@@ -57,6 +58,7 @@ def _add_common_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--delay", type=float, default=0.35, help="Per-host minimum delay in seconds")
     p.add_argument("--proxy", default=None, help="HTTP or SOCKS5 proxy URL (e.g. socks5h://127.0.0.1:9050)")
     p.add_argument("--backend", choices=["auto", "curl_cffi", "aiohttp", "httpx"], default="auto")
+    p.add_argument("--render-js", action="store_true", help="Retry WAF/challenge responses with Playwright when installed")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -93,7 +95,11 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--raw", action="store_true", help="Treat query as a raw search string instead of building dorks")
     pd.add_argument("--platforms", nargs="*", choices=ALL_SOURCES, help="Target source names")
     pd.add_argument("--max-results", type=int, default=10)
+    pd.add_argument("--pages", type=int, default=1, help="Search result pages per backend")
     _add_common_flags(pd)
+
+    pv = sub.add_parser("validate", help="Static lint of built-in site manifests")
+    pv.add_argument("--json", action="store_true", dest="as_json")
 
     return ap
 
@@ -102,12 +108,21 @@ async def run_cli(argv: Sequence[str] | None = None, *, transport: AsyncTranspor
     """Execute CLI asynchronously and return `(exit_code, rendered_stdout)`."""
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command == "validate":
+        rep = validate_builtin_manifests()
+        code = 0 if rep["ok"] else 1
+        if args.as_json:
+            return code, json.dumps(rep, indent=2, ensure_ascii=True)
+        lines = [f"manifests: {rep['counts']}"]
+        lines += [f"ERROR: {e}" for e in rep["errors"]]
+        return code, "\n".join(lines)
     cfg = TransportConfig(
         timeout=args.timeout,
         concurrency=args.concurrency,
         per_host_delay=args.delay,
         proxy=args.proxy,
         backend=args.backend,
+        render_js=args.render_js,
     )
 
     results: list[ProbeResult]
@@ -144,7 +159,9 @@ async def run_cli(argv: Sequence[str] | None = None, *, transport: AsyncTranspor
         else:
             plats = args.platforms or ["General Web", "Instagram", "Telegram", "Twitter/X", "Pastebin-style code shares"]
             queries = build_full_dorks(nicknames=[args.query], platforms=plats)
-        results = await search_dorks(queries, transport=transport, max_results=args.max_results, config=cfg)
+        results = await search_dorks(
+            queries, transport=transport, max_results=args.max_results, pages=args.pages, config=cfg,
+        )
 
     if args.as_json:
         return 0, json.dumps([r.to_dict() for r in results], indent=2, ensure_ascii=True)

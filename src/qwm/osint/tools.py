@@ -71,6 +71,7 @@ OSINT_SCHEMAS = [
                     "variants": {"type": "array", "items": {"type": "string"}, "description": "optional handle permutations for social_dork"},
                     "max_results": {"type": "integer", "description": "max search results for web_search or social_dork (default 10)"},
                     "default_region": {"type": "string", "description": "optional ISO-2 country code for phone_intel (e.g. UA, US, DE)"},
+                    "render_js": {"type": "boolean", "description": "Render JS with Playwright and capture screenshot.png in evidence"},
                     "force": {"type": "boolean", "description": "bypass per-case collector_runs cache and re-run collector"},
                 },
                 "required": ["collector", "target"],
@@ -81,7 +82,7 @@ OSINT_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "osint_graph",
-            "description": "Query or update the OSINT SQLite entity/relation graph (summary, entities, relations, unexpanded pivots, or manual corroborated record)",
+            "description": "Query or update the OSINT SQLite entity/relation graph (summary, entities, relations, unexpanded pivots, diff, evidence reader, or manual corroborated record)",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -94,6 +95,7 @@ OSINT_SCHEMAS = [
                             "pivots",
                             "search_evidence",
                             "read_evidence",
+                            "diff",
                             "add_entity",
                             "add_relation",
                         ],
@@ -263,6 +265,7 @@ async def run_osint_tool(
                     root=base,
                     case=case,
                     fetch_fn=fetch_fn,
+                    render_js=bool(args.get("render_js")),
                 )
                 out = res["summary"]
                 if res.get("evidence_sha256"):
@@ -320,6 +323,16 @@ async def run_osint_tool(
                         )
                         or f"no evidence matches for {q!r}"
                     )
+                elif action == "diff":
+                    d = graph.get_diff()
+                    if d["initial"] and not d["added"] and not d["removed"]:
+                        res = "no snapshot yet; run a sweep to record entity diff baseline"
+                    elif not d["added"] and not d["removed"]:
+                        res = "no entity changes since previous sweep"
+                    else:
+                        res = "\n".join(
+                            [f"+ {x}" for x in d["added"]] + [f"- {x}" for x in d["removed"]]
+                        )
                 elif action == "read_evidence":
                     sha = str(args.get("sha256") or "").strip()
                     if not sha:

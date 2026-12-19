@@ -1,8 +1,9 @@
 """osint-recon: standalone async Python 3.13+ OSINT reconnaissance library and CLI."""
 
+from .connectors import query_intelx, query_opencorporates, query_passive_dns, search_reddit_json
 from .extractors import HtmlDocument, extract_image_exif, is_soft_404, is_waf_challenge, resolve_json_path
 from .handlers import get_handler, list_handlers, register_handler
-from .manifests import execute_manifest_probe, load_manifests
+from .manifests import execute_manifest_probe, load_manifests, validate_builtin_manifests, validate_manifest_entries
 from .models import DorkQuery, HttpResponse, PhoneInfo, ProbeResult, ProbeStatus, SearchHit, SiteManifest
 from .search import (
     ALL_SOURCES,
@@ -12,12 +13,14 @@ from .search import (
     SearchEngine,
     build_combined_dork,
     build_context_dorks,
+    build_document_dorks,
     build_email_dorks,
     build_full_dorks,
     build_name_dorks,
     build_nickname_dorks,
     build_phone_dorks,
     build_phone_variant_dorks,
+    build_telegram_post_dorks,
     dedupe_hits,
     detect_input_type,
     extract_domains_from_hits,
@@ -26,7 +29,14 @@ from .search import (
     filter_relevant_hits,
     search_dorks,
 )
-from .sweep import compute_dhash, investigate_case, investigate_person
+from .sweep import (
+    compute_dhash,
+    dhash_distance,
+    investigate_case,
+    investigate_person,
+    is_dummy_phone,
+    is_placeholder_avatar,
+)
 from .transport import AsyncTransport, TransportConfig, classify_transport_block
 from .vectors import (
     generate_handle_variants,
@@ -57,16 +67,19 @@ __all__ = [
     "TransportConfig",
     "build_combined_dork",
     "build_context_dorks",
+    "build_document_dorks",
     "build_email_dorks",
     "build_full_dorks",
     "build_name_dorks",
     "build_nickname_dorks",
     "build_phone_dorks",
     "build_phone_variant_dorks",
+    "build_telegram_post_dorks",
     "classify_transport_block",
     "compute_dhash",
     "dedupe_hits",
     "detect_input_type",
+    "dhash_distance",
     "execute_manifest_probe",
     "extract_domains_from_hits",
     "extract_emails_from_hits",
@@ -77,6 +90,8 @@ __all__ = [
     "get_handler",
     "investigate_case",
     "investigate_person",
+    "is_dummy_phone",
+    "is_placeholder_avatar",
     "is_soft_404",
     "is_waf_challenge",
     "list_handlers",
@@ -85,10 +100,16 @@ __all__ = [
     "probe_email",
     "probe_phone",
     "probe_username",
+    "query_intelx",
+    "query_opencorporates",
+    "query_passive_dns",
     "register_handler",
     "resolve_json_path",
     "scan_email",
     "scan_phone",
     "scan_username",
     "search_dorks",
+    "search_reddit_json",
+    "validate_builtin_manifests",
+    "validate_manifest_entries",
 ]

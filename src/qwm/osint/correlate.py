@@ -3,6 +3,8 @@ import json
 import re
 import uuid
 
+from osint_recon import dhash_distance, is_placeholder_avatar
+
 from ..chat import _usage_cost, stream
 from .graph import OsintGraph
 
@@ -130,7 +132,6 @@ async def critique_all(
     return results
 
 
-_PLACEHOLDER_AVATARS = ("t_logo_2x.png", "telegram.jpg", "default_avatar", "placeholder", "no_avatar")
 _CJK_ARABIC_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\u0600-\u06ff\u0e00-\u0e7f]")
 _CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
 _LATIN_EURO_COUNTRIES = frozenset(
@@ -147,20 +148,6 @@ _CONTRADICT_GEO_TOKENS = frozenset(
         "riyadh", "tehran", "lagos", "nairobi", "são paulo", "sao paulo", "mexico city",
     }
 )
-
-
-def _dhash_dist(h1: str, h2: str) -> int | None:
-    if not (h1.startswith("dhash:") and h2.startswith("dhash:")):
-        return None
-    try:
-        return (int(h1.split(":", 1)[1], 16) ^ int(h2.split(":", 1)[1], 16)).bit_count()
-    except ValueError:
-        return None
-
-
-def _is_placeholder_avatar(url: str) -> bool:
-    low = (url or "").lower()
-    return any(tok in low for tok in _PLACEHOLDER_AVATARS)
 
 
 def _profile_handle(ent: dict) -> str:
@@ -195,7 +182,7 @@ def correlate_anchors(graph: OsintGraph, brief: str = "") -> dict[str, int]:
         pa = p.get("attrs") or {}
         dh = str(pa.get("avatar_dhash") or "")
         av_u = str(pa.get("avatar_url") or "")
-        if dh and not _is_placeholder_avatar(av_u):
+        if dh and not is_placeholder_avatar(av_u):
             prof_hashes.append((p, dh, av_u))
 
     for r in rels:
@@ -206,7 +193,7 @@ def correlate_anchors(graph: OsintGraph, brief: str = "") -> dict[str, int]:
                 ma = m.get("attrs") or {}
                 dh = str(ma.get("dhash") or "")
                 mu = str(ma.get("url") or m.get("value") or "")
-                if dh and not _is_placeholder_avatar(mu) and all(int(x[0]["id"]) != int(p["id"]) for x in prof_hashes):
+                if dh and not is_placeholder_avatar(mu) and all(int(x[0]["id"]) != int(p["id"]) for x in prof_hashes):
                     prof_hashes.append((p, dh, mu))
 
     for idx, (p1, dh1, u1) in enumerate(prof_hashes):
@@ -214,7 +201,7 @@ def correlate_anchors(graph: OsintGraph, brief: str = "") -> dict[str, int]:
             id1, id2 = int(p1["id"]), int(p2["id"])
             if id1 == id2 or (id1, id2, "same_avatar") in existing_pairs or (id2, id1, "same_avatar") in existing_pairs:
                 continue
-            dist = _dhash_dist(dh1, dh2)
+            dist = dhash_distance(dh1, dh2)
             if dist is not None and dist <= 4:
                 ev1 = save_evidence(f"{p1['value']} {dh1} {u1}", source_family="correlate_avatar_a", tier="primary", url=u1 or f"entity://{p1['value']}", ext="txt", root=graph.root, case=graph.case)
                 ev2 = save_evidence(f"{p2['value']} {dh2} {u2}", source_family="correlate_avatar_b", tier="primary", url=u2 or f"entity://{p2['value']}", ext="txt", root=graph.root, case=graph.case)
@@ -280,3 +267,141 @@ def correlate_anchors(graph: OsintGraph, brief: str = "") -> dict[str, int]:
         "linked_promotions": linked_promotions,
         "quarantined": quarantined,
     }
+
+
+def _parse_lat_lon(ent: dict) -> tuple[float, float] | None:
+    attrs = ent.get("attrs") or {}
+    if "lat" in attrs and "lon" in attrs:
+        try:
+            return float(attrs["lat"]), float(attrs["lon"])
+        except (TypeError, ValueError):
+            pass
+    coords = str(attrs.get("coords") or ent.get("value") or "")
+    m = re.search(r"(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)", coords)
+    if m:
+        return float(m.group(1)), float(m.group(2))
+    return None
+
+
+def detect_conflicts(graph: OsintGraph) -> list[dict]:
+    """Detect geo, identity, timeline, and infrastructure ownership contradictions across sources."""
+    from .evidence import save_evidence
+    from .geo import geocode_city, haversine_km
+
+    ents = graph.list_entities(limit=2000)
+    rels = graph.list_relations(limit=4000)
+    by_id = {int(e["id"]): e for e in ents}
+    conflicts: list[dict] = []
+
+    def _emit(src_id: int, key: str, reason: str, summary: str) -> None:
+        cid, _ = graph.add_entity("conflict", key, hop=1, attrs={"conflict_reason": reason, "summary": summary})
+        ev1 = save_evidence(summary, source_family="conflict_check_a", tier="primary", url=f"conflict://{key}", ext="txt", root=graph.root, case=graph.case)
+        ev2 = save_evidence(reason, source_family="conflict_check_b", tier="secondary", url=f"conflict://{key}", ext="txt", root=graph.root, case=graph.case)
+        rid = graph.add_relation(src_id, cid, "conflicts_with", attrs={"conflict_reason": reason}, evidence_meta=ev1, summary=summary)
+        graph.add_evidence(ev2, relation_id=rid, summary=reason)
+        graph.recompute_status(rid)
+        conflicts.append({"key": key, "reason": reason, "summary": summary})
+
+    # 1. Geo conflict: bio location city vs EXIF GPS > 100 km
+    geo_ents = [e for e in ents if e["kind"] == "geo"]
+    geo_pts = [(g, pt) for g in geo_ents if (pt := _parse_lat_lon(g)) is not None]
+    if geo_pts:
+        for p in ents:
+            if p["kind"] != "profile" or p.get("noise_reason"):
+                continue
+            loc = str((p.get("attrs") or {}).get("location") or "").strip()
+            if not loc:
+                continue
+            city_pt = geocode_city(loc)
+            if not city_pt:
+                continue
+            for ge, gpt in geo_pts:
+                dist = haversine_km(city_pt[0], city_pt[1], gpt[0], gpt[1])
+                if dist > 100.0:
+                    _emit(
+                        int(p["id"]),
+                        f"geo:{p['value']}:{ge['value']}",
+                        "geo_mismatch",
+                        f"Profile {p['value']} claims '{loc}' but EXIF GPS {ge['value']} is {dist:.0f} km away",
+                    )
+
+    # 2. Identity conflict: linked profiles with incompatible display names
+    for r in rels:
+        if r.get("rel_type") in ("same_actor", "alias_of", "same_avatar") and r.get("status") != "REFUTED":
+            s = by_id.get(int(r["src_id"]))
+            d = by_id.get(int(r["dst_id"]))
+            if not (s and d and s["kind"] == "profile" and d["kind"] == "profile"):
+                continue
+            n1 = str((s.get("attrs") or {}).get("display_name") or "").strip().lower()
+            n2 = str((d.get("attrs") or {}).get("display_name") or "").strip().lower()
+            if n1 and n2 and n1 != n2 and n1 not in n2 and n2 not in n1:
+                w1, w2 = set(re.findall(r"\w{3,}", n1)), set(re.findall(r"\w{3,}", n2))
+                if w1 and w2 and not (w1 & w2):
+                    _emit(
+                        int(s["id"]),
+                        f"identity:{s['value']}:{d['value']}",
+                        "identity_mismatch",
+                        f"Linked profiles {s['value']} ({n1}) and {d['value']} ({n2}) have conflicting display names",
+                    )
+
+    # 3. Timeline conflict: dates outside Case Charter time_range (YYYY..YYYY)
+    charter = graph.get_charter()
+    if tr := charter.get("time_range", ""):
+        yrs = [int(y) for y in re.findall(r"\b(19\d{2}|20\d{2})\b", tr)]
+        if len(yrs) >= 2:
+            lo_y, hi_y = min(yrs), max(yrs)
+            for e in ents:
+                if e["kind"] == "conflict":
+                    continue
+                ea = e.get("attrs") or {}
+                date_vals = [
+                    str(ea.get(k) or "")
+                    for k in ("created", "updated", "transferred", "date", "created_at", "timestamp", "first_seen")
+                ]
+                for ev_item in ea.get("events") or []:
+                    if isinstance(ev_item, dict):
+                        for ek, ev_dt in ev_item.items():
+                            if str(ek).lower() not in ("eventaction", "action"):
+                                date_vals.append(str(ev_dt or ""))
+                for dv in date_vals:
+                    if m := re.search(r"\b(19\d{2}|20\d{2})\b", dv):
+                        ey = int(m.group(1))
+                        if ey < lo_y or ey > hi_y:
+                            _emit(
+                                int(e["id"]),
+                                f"timeline:{e['kind']}:{e['value']}",
+                                "timeline_outside_range",
+                                f"Entity {e['kind']}:{e['value']} date {dv} falls outside charter time_range {tr}",
+                            )
+                            break
+
+    # 4. Infrastructure ownership conflict: RDAP registrant/creation mismatch or multiple registered_to owners
+    reg_orgs_by_dom: dict[int, list[str]] = {}
+    for r in rels:
+        if r.get("rel_type") == "registered_to":
+            roles = [str(x).lower() for x in ((r.get("attrs") or {}).get("roles") or [])]
+            if not roles or any(role in ("registrant", "admin", "owner") for role in roles):
+                reg_orgs_by_dom.setdefault(int(r["src_id"]), []).append(str(r["dst_value"]))
+
+    for e in ents:
+        if e["kind"] == "domain":
+            a = e.get("attrs") or {}
+            old_owner = str(a.get("prev_registrant") or a.get("old_owner") or "").strip()
+            new_owner = str(a.get("registrant") or a.get("owner") or "").strip()
+            orgs = list(dict.fromkeys(reg_orgs_by_dom.get(int(e["id"]), [])))
+            if old_owner and new_owner and old_owner.lower() != new_owner.lower():
+                _emit(
+                    int(e["id"]),
+                    f"infra:{e['value']}",
+                    "infra_ownership_mismatch",
+                    f"Domain {e['value']} registrant changed: {old_owner} -> {new_owner}",
+                )
+            elif len(orgs) >= 2:
+                _emit(
+                    int(e["id"]),
+                    f"infra:{e['value']}",
+                    "infra_ownership_mismatch",
+                    f"Domain {e['value']} has conflicting registered_to owners: {', '.join(orgs[:4])}",
+                )
+
+    return conflicts

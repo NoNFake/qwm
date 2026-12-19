@@ -81,6 +81,10 @@ class HtmlDocument(HTMLParser):
         self.next_data: dict[str, Any] | list[Any] | None = None
         self.json_ld: list[dict[str, Any] | list[Any]] = []
         self.links: list[str] = []
+        self.headings: list[str] = []
+        self.canonical: str = ""
+        self._in_heading = False
+        self._heading_buf: list[str] = []
         self._link_seen: set[str] = set()
         self._skip_depth = 0
         self._in_title = False
@@ -119,6 +123,12 @@ class HtmlDocument(HTMLParser):
             return
         if t == "title":
             self._in_title = True
+        elif t in ("h1", "h2"):
+            self._in_heading = True
+            self._heading_buf = []
+        elif t == "link":
+            if "canonical" in attr_map.get("rel", "").lower() and attr_map.get("href"):
+                self.canonical = attr_map["href"].strip()
         elif t == "meta":
             key = (attr_map.get("property") or attr_map.get("name") or "").strip().lower()
             val = attr_map.get("content", "").strip()
@@ -149,6 +159,11 @@ class HtmlDocument(HTMLParser):
             self._skip_depth -= 1
         elif t == "title":
             self._in_title = False
+        elif t in ("h1", "h2") and self._in_heading:
+            self._in_heading = False
+            h_txt = " ".join("".join(self._heading_buf).split()).strip()
+            if h_txt:
+                self.headings.append(h_txt)
 
     def handle_data(self, data: str) -> None:
         if self._script_kind:
@@ -159,6 +174,8 @@ class HtmlDocument(HTMLParser):
             return
         if self._in_title:
             self.title += data
+        if self._in_heading:
+            self._heading_buf.append(data)
         clean = " ".join(data.split())
         if clean and self._chars < self.max_chars:
             piece = clean[: self.max_chars - self._chars]

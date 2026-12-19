@@ -53,7 +53,14 @@ class CircuitBreaker:
         return False
 
 
-class _DdgHtmlParser(HTMLParser):
+class _ResultParser(HTMLParser):
+    """Generic SERP HTML parser: link/snippet class tokens, direct hrefs, single hit stream."""
+
+    source = ""
+    link_tokens: tuple[str, ...] = ()
+    snippet_tokens: tuple[str, ...] = ()
+    snippet_tags: tuple[str, ...] = ("a", "div", "span", "td", "p")
+
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.hits: list[SearchHit] = []
@@ -61,26 +68,21 @@ class _DdgHtmlParser(HTMLParser):
         self._cap = ""
         self._buf: list[str] = []
 
-    @staticmethod
-    def _unwrap(href: str) -> str:
-        if href.startswith("//"):
-            href = "https:" + href
-        if "duckduckgo.com/l/?" in href or href.startswith("/l/?"):
-            qs = parse_qs(urlsplit(href).query)
-            if uddg := qs.get("uddg"):
-                return uddg[0]
+    def _unwrap(self, href: str) -> str:
         return href
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         amap = {k.lower(): (v or "") for k, v in attrs}
-        cls = amap.get("class", "")
-        if tag == "a" and ("result__a" in cls or "result-link" in cls):
-            if self._cur and self._cur.url:
-                self.hits.append(self._cur)
-            self._cur = SearchHit(title="", url=self._unwrap(amap.get("href", "")), snippet="", source="duckduckgo")
-            self._cap = "title"
-            self._buf = []
-        elif ("result__snippet" in cls or "result-snippet" in cls) and self._cur is not None:
+        tokens = set(amap.get("class", "").split())
+        if tag == "a" and tokens & set(self.link_tokens):
+            href = self._unwrap(amap.get("href", ""))
+            if href.startswith(("http://", "https://")):
+                if self._cur and self._cur.url:
+                    self.hits.append(self._cur)
+                self._cur = SearchHit(title="", url=href, snippet="", source=self.source)
+                self._cap = "title"
+                self._buf = []
+        elif self._cur is not None and tokens & set(self.snippet_tokens) and tag in self.snippet_tags:
             self._cap = "snippet"
             self._buf = []
 
@@ -88,7 +90,7 @@ class _DdgHtmlParser(HTMLParser):
         if self._cap == "title" and tag == "a" and self._cur is not None:
             self._cur.title = " ".join("".join(self._buf).split())
             self._cap = ""
-        elif self._cap == "snippet" and tag in ("a", "div", "span", "td") and self._cur is not None:
+        elif self._cap == "snippet" and tag in self.snippet_tags and self._cur is not None:
             self._cur.snippet = " ".join("".join(self._buf).split())[:300]
             self._cap = ""
 
@@ -103,15 +105,45 @@ class _DdgHtmlParser(HTMLParser):
         return [h for h in self.hits if h.url.startswith(("http://", "https://"))]
 
 
-class _BingParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.hits: list[SearchHit] = []
-        self._in_algo = False
-        self._in_h2 = False
-        self._cap = ""
-        self._cur: SearchHit | None = None
-        self._buf: list[str] = []
+class _DdgHtmlParser(_ResultParser):
+    source = "duckduckgo"
+    link_tokens = ("result__a", "result-link")
+    snippet_tokens = ("result__snippet", "result-snippet")
+
+    def _unwrap(self, href: str) -> str:
+        if href.startswith("//"):
+            href = "https:" + href
+        if "duckduckgo.com/l/?" in href or href.startswith("/l/?"):
+            qs = parse_qs(urlsplit(href).query)
+            if uddg := qs.get("uddg"):
+                return uddg[0]
+        return href
+
+
+class _BingParser(_ResultParser):
+    source = "bing"
+    link_tokens = ("b_algo",)
+    snippet_tokens = ("b_caption",)
+    snippet_tags = ("p", "div")
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        amap = {k.lower(): (v or "") for k, v in attrs}
+        cls = amap.get("class", "")
+        if tag == "li" and "b_algo" in cls:
+            if self._cur and self._cur.url:
+                self.hits.append(self._cur)
+            self._cur = SearchHit(title="", url="", snippet="", source="bing")
+        elif self._cur is not None and not self._cur.url and tag == "a" and "href" in amap:
+            href = self._unwrap(amap.get("href", ""))
+            if href.startswith(("http://", "https://")):
+                self._cur.url = href
+                self._cap = "title"
+                self._buf = []
+        elif self._cur is not None and self._cur.url and tag in self.snippet_tags and (
+            tag == "p" or "b_caption" in cls
+        ) and not self._cur.snippet:
+            self._cap = "snippet"
+            self._buf = []
 
     @staticmethod
     def _unwrap(href: str) -> str:
@@ -127,137 +159,41 @@ class _BingParser(HTMLParser):
                             return dec
         return href
 
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        amap = {k.lower(): (v or "") for k, v in attrs}
-        cls = amap.get("class", "")
-        if tag == "li" and "b_algo" in cls:
-            if self._cur and self._cur.url:
-                self.hits.append(self._cur)
-            self._in_algo = True
-            self._cur = SearchHit(title="", url="", snippet="", source="bing")
-        elif self._in_algo and tag == "h2":
-            self._in_h2 = True
-        elif self._in_algo and self._in_h2 and tag == "a" and self._cur is not None:
-            href = self._unwrap(amap.get("href", ""))
-            if href.startswith(("http://", "https://")):
-                self._cur.url = href
-            self._cap = "title"
-            self._buf = []
-        elif self._in_algo and self._cur is not None and (tag == "p" or "b_caption" in cls) and not self._cur.snippet:
-            self._cap = "snippet"
-            self._buf = []
-
     def handle_endtag(self, tag: str) -> None:
         if self._cap == "title" and tag == "a" and self._cur is not None:
             self._cur.title = " ".join("".join(self._buf).split())
             self._cap = ""
-        elif tag == "h2":
-            self._in_h2 = False
         elif self._cap == "snippet" and tag in ("p", "div") and self._cur is not None:
             snip = " ".join("".join(self._buf).split())
             if snip:
                 self._cur.snippet = snip[:300]
             self._cap = ""
-        elif tag == "li" and self._in_algo:
-            if self._cur and self._cur.url:
+        elif tag == "li" and self._cur is not None:
+            if self._cur.url:
                 self.hits.append(self._cur)
             self._cur = None
-            self._in_algo = False
             self._cap = ""
 
-    def handle_data(self, data: str) -> None:
-        if self._cap:
-            self._buf.append(data)
 
-    def finalize(self) -> list[SearchHit]:
-        if self._cur and self._cur.url:
-            self.hits.append(self._cur)
-            self._cur = None
-        return [h for h in self.hits if h.url.startswith(("http://", "https://"))]
+class _MojeekParser(_ResultParser):
+    source = "mojeek"
+    link_tokens = ("title", "ob")
+    snippet_tokens = ("s",)
+    snippet_tags = ("p",)
 
 
-class _MojeekParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.hits: list[SearchHit] = []
-        self._cur: SearchHit | None = None
-        self._cap = ""
-        self._buf: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        amap = {k.lower(): (v or "") for k, v in attrs}
-        cls = amap.get("class", "").split()
-        if tag == "a" and ("title" in cls or "ob" in cls):
-            href = amap.get("href", "")
-            if href.startswith(("http://", "https://")):
-                if self._cur and self._cur.url:
-                    self.hits.append(self._cur)
-                self._cur = SearchHit(title="", url=href, snippet="", source="mojeek")
-                self._cap = "title"
-                self._buf = []
-        elif tag == "p" and "s" in cls and self._cur is not None:
-            self._cap = "snippet"
-            self._buf = []
-
-    def handle_endtag(self, tag: str) -> None:
-        if self._cap == "title" and tag == "a" and self._cur is not None:
-            self._cur.title = " ".join("".join(self._buf).split())
-            self._cap = ""
-        elif self._cap == "snippet" and tag == "p" and self._cur is not None:
-            self._cur.snippet = " ".join("".join(self._buf).split())[:300]
-            self._cap = ""
-
-    def handle_data(self, data: str) -> None:
-        if self._cap:
-            self._buf.append(data)
-
-    def finalize(self) -> list[SearchHit]:
-        if self._cur and self._cur.url:
-            self.hits.append(self._cur)
-            self._cur = None
-        return [h for h in self.hits if h.url.startswith(("http://", "https://"))]
+class _StartpageParser(_ResultParser):
+    source = "startpage"
+    link_tokens = ("result-link", "w-gl__result-title")
+    snippet_tokens = ("w-gl__description",)
+    snippet_tags = ("p",)
 
 
-class _StartpageParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.hits: list[SearchHit] = []
-        self._cur: SearchHit | None = None
-        self._cap = ""
-        self._buf: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        amap = {k.lower(): (v or "") for k, v in attrs}
-        cls = amap.get("class", "")
-        if tag == "a" and ("result-link" in cls or "w-gl__result-title" in cls):
-            href = amap.get("href", "")
-            if href.startswith(("http://", "https://")):
-                if self._cur and self._cur.url:
-                    self.hits.append(self._cur)
-                self._cur = SearchHit(title="", url=href, snippet="", source="startpage")
-                self._cap = "title"
-                self._buf = []
-        elif tag == "p" and "w-gl__description" in cls and self._cur is not None:
-            self._cap = "snippet"
-            self._buf = []
-
-    def handle_endtag(self, tag: str) -> None:
-        if self._cap == "title" and tag == "a" and self._cur is not None:
-            self._cur.title = " ".join("".join(self._buf).split())
-            self._cap = ""
-        elif self._cap == "snippet" and tag == "p" and self._cur is not None:
-            self._cur.snippet = " ".join("".join(self._buf).split())[:300]
-            self._cap = ""
-
-    def handle_data(self, data: str) -> None:
-        if self._cap:
-            self._buf.append(data)
-
-    def finalize(self) -> list[SearchHit]:
-        if self._cur and self._cur.url:
-            self.hits.append(self._cur)
-            self._cur = None
-        return [h for h in self.hits if h.url.startswith(("http://", "https://"))]
+class _YandexParser(_ResultParser):
+    source = "yandex"
+    link_tokens = ("OrganicTitle-Link", "Link_theme_normal", "serp-item__title-link")
+    snippet_tokens = ("OrganicTextContentSpan", "OrganicTextDescription", "TextContainer")
+    snippet_tags = ("span", "div", "p")
 
 
 _BACKENDS: dict[str, tuple[str, type[HTMLParser]]] = {
@@ -266,6 +202,15 @@ _BACKENDS: dict[str, tuple[str, type[HTMLParser]]] = {
     "bing": ("https://www.bing.com/search?q={q}", _BingParser),
     "mojeek": ("https://www.mojeek.com/search?q={q}", _MojeekParser),
     "startpage": ("https://www.startpage.com/sp/search?query={q}", _StartpageParser),
+    "yandex": ("https://yandex.com/search/?text={q}", _YandexParser),
+}
+_PAGE_URL_SUFFIX = {
+    "ddg_html": lambda page: f"s={page * 30}",
+    "ddg_lite": lambda page: f"s={page * 30}",
+    "bing": lambda page: f"first={1 + page * 10}",
+    "mojeek": lambda page: f"s={page * 10}",
+    "startpage": lambda page: f"start={page * 10}",
+    "yandex": lambda page: f"p={page}",
 }
 
 
@@ -360,6 +305,27 @@ def filter_relevant_hits(query: str, hits: list[SearchHit]) -> list[SearchHit]:
     return kept
 
 
+def rank_hits(query: str, hits: list[SearchHit]) -> list[SearchHit]:
+    """Stable relevance sort: quoted/digit matches in title rank above snippet/url-only echoes."""
+    _sites, quoted, digits, tokens = _extract_query_constraints(query)
+    if not (quoted or digits or tokens):
+        return list(hits)
+
+    def _score(hit: SearchHit) -> int:
+        title = hit.title.lower()
+        snip = hit.snippet.lower()
+        url = hit.url.lower()
+        score = 0
+        for q in quoted:
+            score += 6 if q in title else 3 if q in snip else 1 if q in url else 0
+        for tok in tokens:
+            score += 3 if tok in title else 2 if tok in snip else 1 if tok in url else 0
+        for d in digits:
+            score += 5 if d in title or d in snip else 2 if d in url else 0
+        return score
+
+    return [h for _, h in sorted(enumerate(hits), key=lambda ih: (-_score(ih[1]), ih[0]))]
+
 class SearchEngine:
     """Async multi-backend dork search engine with throttling, backend rotation, and circuit breaker."""
 
@@ -367,12 +333,12 @@ class SearchEngine:
         self,
         transport: AsyncTransport,
         *,
-        backends: tuple[str, ...] = ("ddg_html", "ddg_lite", "bing", "mojeek", "startpage"),
+        backends: tuple[str, ...] = ("ddg_html", "ddg_lite", "bing", "mojeek", "startpage", "yandex"),
         min_interval: float = 0.5,
         breaker: CircuitBreaker | None = None,
     ) -> None:
         self.transport = transport
-        self.backends = tuple(b for b in backends if b in _BACKENDS) or ("ddg_html", "ddg_lite", "bing", "mojeek", "startpage")
+        self.backends = tuple(b for b in backends if b in _BACKENDS) or ("ddg_html", "ddg_lite", "bing", "mojeek", "startpage", "yandex")
         self._rotator = cycle(self.backends)
         self.min_interval = max(0.0, float(min_interval))
         self.breaker = breaker or CircuitBreaker(threshold=5, cooldown=5.0)
@@ -400,8 +366,9 @@ class SearchEngine:
         platform: str = "",
         max_results: int = 10,
         backend: str | None = None,
+        pages: int = 1,
     ) -> tuple[list[SearchHit], ProbeStatus, str | None]:
-        """Run one query across configured API backends first, then rotated HTML backends."""
+        """Run one query across API backends first, then rotated HTML backends (with optional pagination)."""
         if not backend and (api_hits := await self._api_cascade(query, max_results, platform=platform)):
             return api_hits, ProbeStatus.FOUND, None
 
@@ -409,6 +376,7 @@ class SearchEngine:
         last_status = ProbeStatus.NOT_FOUND
         last_err: str | None = None
         saw_block: ProbeStatus | None = None
+        page_limit = max(1, min(int(pages), 5))
 
         for bname in ordered:
             brk = self._breakers.get(bname, self.breaker)
@@ -416,39 +384,49 @@ class SearchEngine:
                 saw_block = saw_block or ProbeStatus.RATE_LIMITED
                 last_err = f"{bname}: search circuit breaker active"
                 continue
-            await self._throttle()
             tmpl, parser_cls = _BACKENDS[bname]
-            url = tmpl.format(q=quote(query))
-            try:
-                resp = await self.transport.request("GET", url)
-            except Exception as exc:  # noqa: BLE001 - isolate network/backend failures per search backend
-                last_status = ProbeStatus.ERROR
-                last_err = f"{type(exc).__name__}: {exc}"
-                brk.record(success=False)
-                continue
+            collected: list[SearchHit] = []
+            for page in range(page_limit):
+                await self._throttle()
+                url = tmpl.format(q=quote(query))
+                if page > 0:
+                    url += "&" + _PAGE_URL_SUFFIX[bname](page)
+                try:
+                    resp = await self.transport.request("GET", url)
+                except Exception as exc:  # noqa: BLE001 - isolate network/backend failures per search backend
+                    last_status = ProbeStatus.ERROR
+                    last_err = f"{type(exc).__name__}: {exc}"
+                    brk.record(success=False)
+                    break
 
-            if blk := classify_transport_block(resp):
-                last_status = blk
-                saw_block = blk
-                last_err = f"{bname}: {blk} (HTTP {resp.status_code})"
-                brk.record(success=False)
-                continue
+                if blk := classify_transport_block(resp):
+                    last_status = blk
+                    saw_block = blk
+                    last_err = f"{bname}: {blk} (HTTP {resp.status_code})"
+                    brk.record(success=False)
+                    break
 
-            if resp.status_code != 200:
-                last_status = ProbeStatus.ERROR if resp.status_code >= 500 else ProbeStatus.NOT_FOUND
-                last_err = f"{bname}: HTTP {resp.status_code}"
-                continue
+                if resp.status_code != 200:
+                    last_status = ProbeStatus.ERROR if resp.status_code >= 500 else ProbeStatus.NOT_FOUND
+                    last_err = f"{bname}: HTTP {resp.status_code}"
+                    break
 
-            parser = parser_cls()
-            with contextlib.suppress(ValueError):
-                parser.feed(resp.text or "")
-            parsed = filter_relevant_hits(query, parser.finalize())
-            for hit in parsed:
-                if platform and not hit.platform:
-                    hit.platform = platform
-            brk.record(success=True)
-            if parsed:
-                return parsed[:max_results], ProbeStatus.FOUND, None
+                parser = parser_cls()
+                with contextlib.suppress(ValueError):
+                    parser.feed(resp.text or "")
+                parsed = filter_relevant_hits(query, parser.finalize())
+                for hit in parsed:
+                    if platform and not hit.platform:
+                        hit.platform = platform
+                brk.record(success=True)
+                if not parsed:
+                    break
+                collected.extend(parsed)
+                if len(collected) >= max_results:
+                    break
+            if collected:
+                hits = rank_hits(query, dedupe_hits(collected))[:max_results]
+                return hits, ProbeStatus.FOUND, None
 
         if saw_block is not None and last_status == ProbeStatus.NOT_FOUND:
             last_status = saw_block
@@ -521,13 +499,55 @@ class SearchEngine:
         return []
 
 
+_browser_search_fn = None
+
+
+async def _browser_search_fallback(
+    queries: list[DorkQuery],
+    *,
+    max_results: int = 10,
+) -> dict[str, list[SearchHit]]:
+    """Run up to 6 priority dorks in one reused headless Chromium context when HTTP engines block."""
+    if os.environ.get("QWM_BROWSER_SEARCH", "1").strip().lower() in ("0", "false", "off"):
+        return {}
+    batch = queries[:6]
+    if _browser_search_fn is not None:
+        return await _browser_search_fn([dq.query for dq in batch], max_results=max_results)
+    out: dict[str, list[SearchHit]] = {}
+    with contextlib.suppress(Exception):
+        from playwright.async_api import async_playwright
+
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            try:
+                page = await browser.new_page()
+                for dq in batch:
+                    for tmpl, parser_cls in (
+                        ("https://www.startpage.com/sp/search?query={q}", _StartpageParser),
+                        ("https://html.duckduckgo.com/html/?q={q}", _DdgHtmlParser),
+                    ):
+                        with contextlib.suppress(Exception):
+                            await page.goto(tmpl.format(q=quote(dq.query)), wait_until="domcontentloaded", timeout=15000)
+                            html = await page.content()
+                            p = parser_cls()
+                            p.feed(html)
+                            hits = filter_relevant_hits(dq.query, dedupe_hits(p.finalize()))
+                            if hits:
+                                out[dq.query] = hits[:max_results]
+                                break
+            finally:
+                await browser.close()
+    return out
+
+
 async def search_dorks(
     queries: list[DorkQuery] | list[str],
     *,
     transport: AsyncTransport | None = None,
     max_results: int = 10,
     config: TransportConfig | None = None,
-    backends: tuple[str, ...] = ("ddg_html", "ddg_lite", "bing", "mojeek", "startpage"),
+    backends: tuple[str, ...] = ("ddg_html", "ddg_lite", "bing", "mojeek", "startpage", "yandex"),
+    pages: int = 1,
 ) -> list[ProbeResult]:
     """Execute DorkQuery or raw query strings asynchronously and return unified ProbeResult items."""
     normalized: list[DorkQuery] = [
@@ -541,13 +561,17 @@ async def search_dorks(
     async def _run(active_transport: AsyncTransport) -> list[ProbeResult]:
         engine = SearchEngine(active_transport, backends=backends, min_interval=0.05 if transport else 0.4)
         out: list[ProbeResult] = []
+        blocked_idx: list[int] = []
         for dq in normalized:
             hits, status, err = await engine.execute_search(
                 dq.query,
                 platform=dq.platform,
                 max_results=max_results,
+                pages=pages,
             )
             deduped = filter_relevant_hits(dq.query, dedupe_hits(hits))
+            if not deduped and status in (ProbeStatus.RATE_LIMITED, ProbeStatus.WAF_BLOCKED):
+                blocked_idx.append(len(out))
             extracted = {
                 "query": dq.query,
                 "hits": [
@@ -567,6 +591,29 @@ async def search_dorks(
                     error=err if not deduped else None,
                 )
             )
+        if blocked_idx and all(r.status != ProbeStatus.FOUND for r in out):
+            b_queries = [normalized[i] for i in blocked_idx[:6]]
+            b_hits = await _browser_search_fallback(b_queries, max_results=max_results)
+            for i in blocked_idx[:6]:
+                dq = normalized[i]
+                hits_i = filter_relevant_hits(dq.query, dedupe_hits(b_hits.get(dq.query, [])))
+                if hits_i:
+                    out[i] = ProbeResult(
+                        platform=dq.platform,
+                        vector="search",
+                        selector=dq.query,
+                        status=ProbeStatus.FOUND,
+                        url=hits_i[0].url,
+                        extracted={
+                            "query": dq.query,
+                            "hits": [
+                                {"title": h.title, "url": h.url, "snippet": h.snippet, "source": h.source}
+                                for h in hits_i
+                            ],
+                            "urls": [h.url for h in hits_i],
+                        },
+                        error=None,
+                    )
         return out
 
     if transport is not None:

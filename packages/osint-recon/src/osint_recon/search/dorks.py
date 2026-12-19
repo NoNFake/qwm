@@ -176,6 +176,30 @@ def build_phone_variant_dorks(variants: list[str], *, platforms: list[str] | Non
     return out
 
 
+def build_document_dorks(selectors: list[str]) -> list[DorkQuery]:
+    """Build document/spreadsheet and Google Docs dorks targeting public lists and leaked tables."""
+    uniq = [s.strip() for s in dict.fromkeys(selectors) if s.strip()][:6]
+    if not uniq:
+        return []
+    or_expr = "(" + " OR ".join(f'"{v}"' for v in uniq) + ")" if len(uniq) > 1 else f'"{uniq[0]}"'
+    return [
+        DorkQuery.from_query(
+            "Documents",
+            f"(filetype:pdf OR filetype:xls OR filetype:xlsx OR filetype:doc OR filetype:docx) {or_expr}",
+        ),
+        DorkQuery.from_query("GoogleDocs", f"site:docs.google.com {or_expr}"),
+    ]
+
+
+def build_telegram_post_dorks(selectors: list[str]) -> list[DorkQuery]:
+    """Build Telegram public post/channel dorks (site:t.me/s/)."""
+    uniq = [s.strip().lstrip("@") for s in dict.fromkeys(selectors) if s.strip().lstrip("@")][:6]
+    if not uniq:
+        return []
+    or_expr = "(" + " OR ".join(f'"{v}"' for v in uniq) + ")" if len(uniq) > 1 else f'"{uniq[0]}"'
+    return [DorkQuery.from_query("TelegramPosts", f"site:t.me/s/ {or_expr}")]
+
+
 def build_full_dorks(
     names: list[str] | None = None,
     emails: list[str] | None = None,
@@ -185,6 +209,8 @@ def build_full_dorks(
     companies: list[str] | None = None,
     universities: list[str] | None = None,
     platforms: list[str] | None = None,
+    *,
+    include_docs: bool = False,
 ) -> list[DorkQuery]:
     """Master dork builder migrating OsintWebTool/core/dorks.py:build_full_dorks."""
     all_dorks: list[DorkQuery] = []
@@ -195,4 +221,8 @@ def build_full_dorks(
     all_dorks.extend(
         build_context_dorks((locations or []) + (companies or []) + (universities or []), platforms)
     )
+    if include_docs:
+        sels = [*(nicknames or []), *(names or []), *(emails or []), *(phones or [])]
+        all_dorks.extend(build_document_dorks(sels))
+        all_dorks.extend(build_telegram_post_dorks(sels))
     return all_dorks
