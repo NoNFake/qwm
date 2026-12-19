@@ -1,6 +1,24 @@
 Changelog
 =========
 
+0.3.6 - 2026-12-19
+------------------
+added
+  - structured Case Charter (`goal`, `object`, `hypothesis`, `time_range`, `data_types`, `/case` REPL command) and synced `hypothesis_status` (`open` | `confirmed` | `refuted`) column with legacy DB backfill in `src/qwm/osint/graph.py`
+  - offline city geocoding + Haversine distance + optional passive Nominatim fallback (`src/qwm/osint/geo.py`) and deterministic `detect_conflicts()` (geo `>100 km`, identity, timeline, RDAP ownership) in `src/qwm/osint/correlate.py`
+  - document/spreadsheet and Telegram post dorks (`build_document_dorks`, `build_telegram_post_dorks`), optional key-gated connectors (`query_intelx` two-step flow, `query_opencorporates`, `query_passive_dns`), and zero-key `search_reddit_json` (`packages/osint-recon/src/osint_recon/connectors.py`)
+  - Wave-3 recursive `@tag` handle pivoting across high-signal platforms (`_HIGH_SIGNAL_PLATFORMS`), per-handle `username:<handle>` graph ownership via `related_handle`, and `render_js=True` Playwright screenshot capture into Chain-of-Custody
+  - headless Chromium search fallback (`QWM_BROWSER_SEARCH`, up to 6 blocked dorks) in `packages/osint-recon/src/osint_recon/search/engine.py` and upgraded `/pivot <handle_or_url>` mini-sweep (`username_enum` + `social_dork` + correlation + re-export)
+  - self-contained HTML dossier export (`reports/osint_dossier_<slug>.html`), consistent ZIP case bundle (`reports/osint_case_<slug>.zip` via SQLite WAL checkpoint + `backup()`), `## Confirmed Facts` vs `## Open Questions & Unverified Hypotheses` separation, `## Contradictions & Conflicts`, chronological `## Investigation Log`, and rich `PROFILES & CONTEXT` in `build_llm_digest()` (`max_chars=6000`)
+  - live single-line progress bar (`\r\x1b[2K`) across `scan_username`, Wave-2/Wave-3 fetches, and `_run_osint_single_pass`
+  - rewritten 5-section terminal-friendly `/osint-guide` (`src/qwm/osint/guide.py`) and synced plain-text `README` + `packages/osint-recon/README.md`
+fixed
+  - `TypeError: stream() missing 1 required keyword-only argument: 'sid'` and duplicate `ANALYST ASSESSMENT` printout in OSINT single-call synthesis (`src/qwm/__init__.py`)
+  - `extended`-tier soft-404/login/captcha/parked-domain/shutdown rejection and mandatory `{username}` presence check (`title`, `og:title`, `og:description`, `canonical`, `h1`/`h2`) in `extractors.py` and `manifests.py`
+  - explicit brief `platform: handle` seed priority, `uses_phone` graph linking in `collect_sweep`, Wave-2 restriction to social/bio URLs, site-logo avatar filtering, generic role email filtering (`academyonline@*`, `info@*`, `support@*`, etc.), and removal of standalone `[LEAD]` clusters from `Identity & Aliases`
+  - `collector_runs` Investigation Log query column (`ts`, `summary`) and SQLite WAL-safe `graph.db` snapshot in `export_zip`
+  - Pillow `Palette` transparency warning in `compute_dhash`
+
 0.3.5 - 2026-12-17
 ------------------
 added

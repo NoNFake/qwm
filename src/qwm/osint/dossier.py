@@ -1,14 +1,19 @@
 """OSINT dossier and graph export (Markdown with Chain-of-Custody verification, JSON, GraphML)."""
 import contextlib
+import html as _html
 import json
+import sqlite3
+import tempfile
 import xml.etree.ElementTree as ET
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
+from osint_recon import is_dummy_phone
+
 from .collect import (
     _is_boilerplate_domain,
-    _is_dummy_phone,
     _is_generic_pgp_query,
     _is_noise_bio_link,
     _is_person_blocked_infra_domain,
@@ -75,7 +80,11 @@ _IMAGE_CDN_HINTS = (
     "cdn.bsky.app",
     "i.pinimg.com",
 )
-_PLACEHOLDER_IMAGE_MARKERS = ("t_logo_2x.png", "telegram.jpg", "default_avatar", "identicon", "blank.png")
+_PLACEHOLDER_IMAGE_MARKERS = (
+    "logo", "slogan", "og-default", "og_", "meta-image", "banner",
+    "share-explore", "favicon", "default_profile", "t_logo",
+    "telegram.jpg", "default_avatar", "identicon", "blank.png",
+)
 
 
 def _is_real_image_url(url: str) -> bool:
@@ -239,6 +248,7 @@ def build_actor_clusters(
             continue
         non_barrier_groups.setdefault(find(eid), []).append(ent)
 
+    has_any_hop0 = any(int(e["hop"]) == 0 for e in ents)
     raw_target = graph.get_meta("target", "").strip().lstrip("@")
     raw_target_low = raw_target.lower()
     primary_targets = (
@@ -308,7 +318,7 @@ def build_actor_clusters(
                 if not _is_noise_bio_link(blog_u):
                     bio_links.add(blog_u)
             for ph_v in (attrs.get("phones") or []):
-                if isinstance(ph_v, str) and ph_v.strip() and not _is_dummy_phone(ph_v):
+                if isinstance(ph_v, str) and ph_v.strip() and not is_dummy_phone(ph_v):
                     phones.add(ph_v.strip())
             if isinstance(gc := attrs.get("geo_clues"), dict):
                 past_locations.update(str(x).strip() for x in (gc.get("past") or ()) if str(x).strip())
@@ -341,7 +351,7 @@ def build_actor_clusters(
                         continue
                     emails.add(oval)
                 elif okind == "phone" and rt in ("uses_phone", "contains_phone"):
-                    if not _is_dummy_phone(oval):
+                    if not is_dummy_phone(oval):
                         phones.add(oval)
                 elif okind == "pgp_key" and rt == "has_pgp_key":
                     pgp_keys.add(oval)
@@ -408,7 +418,8 @@ def build_actor_clusters(
                 or any(int(m["hop"]) == 0 and str(m["value"]).lower() in primary_targets for m in members)
             )
         )
-        if best_status not in ("VERIFIED", "HYPOTHESIS") and not is_primary_target:
+        has_hop0_seed = any(int(m["hop"]) == 0 for m in members)
+        if best_status not in ("VERIFIED", "HYPOTHESIS") and not (has_hop0_seed if has_any_hop0 else is_primary_target):
             return None
         if is_stub and len(profiles) <= 1 and best_status == "LEAD":
             return None
@@ -685,6 +696,8 @@ def export_markdown(
         f"- **Scope:** `{meta.get('scope', '-') or 'unset'}`",
         f"- **OPSEC Mode:** `{meta.get('opsec_mode', 'passive')}` (max_hops=`{meta.get('max_hops', '2')}`)",
     ]
+    if charter := graph.get_charter():
+        lines.append("- **Case Charter:** " + " | ".join(f"{k}=`{v}`" for k, v in charter.items()))
     if brief := (meta.get("operator_brief") or "").strip():
         brief_lines = [ln.strip() for ln in brief.splitlines() if ln.strip()]
         if len(brief_lines) == 1:
@@ -708,11 +721,26 @@ def export_markdown(
         f"{summ['noise_entities']} filtered noise nodes",
     ]
     if verified:
-        lines += ["", "### Verified Facts", ""]
+        lines += ["", "## Confirmed Facts", ""]
         lines.extend(_rel_line(r) for r in verified)
+    else:
+        lines += ["", "## Confirmed Facts", "", "_None yet._"]
     if hyps:
-        lines += ["", "### Working Hypotheses", ""]
+        lines += ["", "## Open Questions & Unverified Hypotheses", ""]
         lines.extend(_rel_line(r) for r in hyps[:25])
+
+    conflict_ents = [e for e in entities if e["kind"] == "conflict"]
+    conflict_rels = [r for r in rels if r.get("rel_type") == "conflicts_with"]
+    lines += ["", "## Contradictions & Conflicts", ""]
+    if conflict_ents or conflict_rels:
+        for ce in conflict_ents[:20]:
+            ca = ce.get("attrs") or {}
+            lines.append(f"- `{ca.get('conflict_reason', 'conflict')}`: {ca.get('summary') or ce['value']}")
+        for cr in conflict_rels[:20]:
+            if not any(ce["value"] == cr["dst_value"] for ce in conflict_ents):
+                lines.append(_rel_line(cr))
+    else:
+        lines.append("_None observed._")
 
     # 2. Identity & Aliases
     lines += ["", "## Identity & Aliases", ""]
@@ -737,7 +765,7 @@ def export_markdown(
             {p for cl in target_clusters for p in cl.get("phones", [])}
             | {str(e["value"]) for e in entities if e["kind"] == "phone" and not e.get("noise_reason")}
         )
-        if not _is_dummy_phone(p)
+        if not is_dummy_phone(p)
     )
     emails_all = sorted({em for cl in target_clusters for em in cl.get("emails", [])})
     if not emails_all:
@@ -958,6 +986,12 @@ def export_markdown(
     if not refuted and not noisy:
         lines.append("_None._")
 
+    # 7.5 Connectors & Reddit Findings
+    conn_rels = [r for r in rels if r.get("rel_type") in ("breach_exposure", "associated_org", "resolves_to") or str(r.get("dst_value") or "").startswith("reddit_post:")]
+    if conn_rels:
+        lines += ["", "## Connectors & Direct Searches", ""]
+        lines.extend(_rel_line(r) for r in conn_rels[:20])
+
     # 8. Recommended Next Pivots
     lines += ["", "## Recommended Next Pivots", ""]
     if final_pivots:
@@ -997,7 +1031,29 @@ def export_markdown(
             )
             lines.append(f"| {mid_label} | `{u_cell}` | {rev_cell} |")
 
-    # 9. Chain of Custody
+    # 9. Investigation Log (chronological audit of collector_runs and evidence captures)
+    log_entries: list[tuple[str, str, str, str]] = []
+    for e in sorted(unique_ev.values(), key=lambda x: str(x.get("captured_utc") or "")):
+        log_entries.append((str(e.get("captured_utc") or "-"), str(e.get("source_family") or "-"), str(e.get("url") or "-"), str(e.get("sha256") or "")[:12]))
+    with contextlib.suppress(Exception):
+        for r in graph.conn.execute("SELECT collector, target, ts, summary FROM collector_runs ORDER BY ts").fetchall():
+            tgt_s = str(r["target"] or "-")
+            sum_s = str(r["summary"] or "").strip()
+            log_entries.append((str(r["ts"] or "-"), f"collector:{r['collector']}", f"{tgt_s} ({sum_s[:60]})" if sum_s else tgt_s, "-"))
+    log_entries.sort(key=lambda item: item[0])
+    lines += [
+        "",
+        "## Investigation Log",
+        "",
+        "| Timestamp (UTC) | Action / Source | Target / URL | SHA-256 (12) |",
+        "|---|---|---|---|",
+    ]
+    for ts_u, act_s, tgt_u, sha_s in log_entries[:60]:
+        lines.append(f"| `{ts_u}` | {act_s} | `{tgt_u.replace('|', '%7C')}` | `{sha_s}` |")
+    if not log_entries:
+        lines.append("| - | - | - | - |")
+
+    # 10. Chain of Custody
     ok_cnt = bad_cnt = 0
     lines += [
         "",
@@ -1123,9 +1179,9 @@ def build_llm_digest(
     graph: OsintGraph,
     *,
     case_data: dict | None = None,
-    max_chars: int = 5000,
+    max_chars: int = 6000,
 ) -> str:
-    """Build a compact <= 5 KB structured Investigation Digest for single-call LLM synthesis."""
+    """Build a compact <= 6 KB structured Investigation Digest for single-call LLM synthesis."""
     meta = graph.all_meta()
     entities = graph.list_entities(limit=2000)
     rels = graph.list_relations(limit=4000)
@@ -1139,6 +1195,8 @@ def build_llm_digest(
         f"TARGET: {meta.get('target', '-')} (mode={meta.get('target_mode', '-')}, opsec={meta.get('opsec_mode', 'passive')})",
         f"BRIEF: {meta.get('operator_brief', '').strip() or '(none)'}",
     ]
+    if charter := graph.get_charter():
+        lines.append("CHARTER: " + " | ".join(f"{k}={v}" for k, v in charter.items()))
     sb_status = str((case_data or {}).get("search_backend_status") or "")
     if sb_status == "html_fallback_rate_limited":
         lines.append("SEARCH_BACKEND_WARNING: HTML search fallback rate-limited; configure QWM_SEARXNG_URL or BRAVE_API_KEY.")
@@ -1146,18 +1204,71 @@ def build_llm_digest(
         lines.append(f"SEARCH_BACKEND: {sb_status}")
 
     lines.append("")
-    lines.append("VERIFIED & HYPOTHESIS FINDINGS:")
-    vh = [r for r in rels if r.get("status") in ("VERIFIED", "HYPOTHESIS")]
-    for r in vh[:30]:
+    lines.append("## Confirmed Facts")
+    verified = [
+        r for r in rels
+        if r.get("status") == "VERIFIED" and int(r.get("distinct_families") or 0) >= 2 and r.get("hypothesis_status", "open") == "confirmed"
+    ]
+    for r in verified[:25]:
+        shas = ",".join(sha_by_rel.get(int(r["id"]), [])[:2]) or "-"
+        lines.append(
+            f"- [VERIFIED] {r['src_kind']}:{r['src_value']} --{r['rel_type']}--> {r['dst_kind']}:{r['dst_value']} (sha={shas})"
+        )
+    if not verified:
+        lines.append("- (none)")
+
+    lines.append("")
+    lines.append("## Open Questions & Unverified Hypotheses")
+    open_items = [
+        r for r in rels
+        if r.get("status") in ("HYPOTHESIS", "LEAD") and r.get("hypothesis_status", "open") == "open"
+    ]
+    for r in open_items[:18]:
         shas = ",".join(sha_by_rel.get(int(r["id"]), [])[:2]) or "-"
         lines.append(
             f"- [{r['status']}] {r['src_kind']}:{r['src_value']} --{r['rel_type']}--> {r['dst_kind']}:{r['dst_value']} (sha={shas})"
         )
-    if not vh:
+    if not open_items:
         lines.append("- (none)")
 
+    prof_ents = [e for e in entities if e["kind"] == "profile" and not e.get("noise_reason")]
+    if prof_ents:
+        lines.append("")
+        lines.append("PROFILES & CONTEXT:")
+        for pe in prof_ents[:20]:
+            pa = pe.get("attrs") or {}
+            dn = str(pa.get("display_name") or "-")[:50]
+            bio = " ".join(str(pa.get("bio") or pa.get("next_bio") or "").split())[:160]
+            ol = [str(x) for x in (pa.get("outbound_links") or pa.get("bio_links") or [])][:4]
+            tgs = [f"@{str(x).lstrip('@')}" for x in (pa.get("tags") or [])][:6]
+            parts = [f"- {pe['value']} | name={dn}"]
+            if bio:
+                parts.append(f"bio={bio}")
+            if ol:
+                parts.append(f"links={','.join(ol)}")
+            if tgs:
+                parts.append(f"tags={','.join(tgs)}")
+            lines.append(" | ".join(parts))
+
+    search_hits: list[tuple[str, str]] = []
+    seen_hit_urls: set[str] = set()
+    for dr in (case_data or {}).get("dorks") or []:
+        ex = dr.get("extracted") if isinstance(dr, dict) else getattr(dr, "extracted", {}) or {}
+        for h in ex.get("hits") or []:
+            if not isinstance(h, dict):
+                continue
+            u = str(h.get("url") or "").strip()
+            if u and u not in seen_hit_urls:
+                seen_hit_urls.add(u)
+                search_hits.append((str(h.get("title") or "-")[:90], u))
+    if search_hits:
+        lines.append("")
+        lines.append("TOP SEARCH HITS:")
+        lines += [f"- {t} | {u}" for t, u in search_hits[:8]]
+
     clusters = build_actor_clusters(graph, entities=entities, rels=rels)
-    target_clusters = [c for c in clusters if c.get("is_target")] or clusters[:1]
+    non_stub = [c for c in clusters if not c.get("is_stub")]
+    target_clusters = [c for c in non_stub if c.get("is_primary_target")] or non_stub[:1]
     if target_clusters:
         cl = target_clusters[0]
         lines.append("")
@@ -1177,6 +1288,25 @@ def build_llm_digest(
     if not ranked_leads:
         lines.append("- (none)")
 
+    conn_rels = [
+        r for r in rels
+        if r.get("rel_type") in ("breach_exposure", "associated_org", "resolves_to")
+        or str(r.get("dst_value") or "").startswith("reddit_post:")
+    ]
+    if conn_rels:
+        lines.append("")
+        lines.append("CONNECTOR & REDDIT FINDINGS:")
+        for r in conn_rels[:10]:
+            lines.append(f"- {r['rel_type']}: {r['dst_kind']}:{r['dst_value']}")
+
+    conflicts = [e for e in entities if e["kind"] == "conflict"]
+    if conflicts:
+        lines.append("")
+        lines.append("CONTRADICTIONS & CONFLICTS:")
+        for c in conflicts[:8]:
+            ca = c.get("attrs") or {}
+            lines.append(f"- {ca.get('conflict_reason', 'conflict')}: {ca.get('summary') or c['value']}")
+
     homonyms = [e for e in entities if e.get("noise_reason") == "homonym"]
     if homonyms:
         lines.append("")
@@ -1190,6 +1320,67 @@ def build_llm_digest(
     return digest
 
 
+def export_html(md_path: Path, out_path: Path, *, title: str = "OSINT Investigation Dossier") -> Path:
+    """Render a self-contained HTML report with inline CSS from the Markdown dossier."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    md_text = md_path.read_text(encoding="utf-8", errors="replace")
+    body_parts: list[str] = []
+    for ln in md_text.splitlines():
+        esc = _html.escape(ln)
+        if ln.startswith("### "):
+            body_parts.append(f"<h3>{_html.escape(ln[4:])}</h3>")
+        elif ln.startswith("## "):
+            body_parts.append(f"<h2>{_html.escape(ln[3:])}</h2>")
+        elif ln.startswith("# "):
+            body_parts.append(f"<h1>{_html.escape(ln[2:])}</h1>")
+        elif ln.startswith("- "):
+            body_parts.append(f"<div class='item'>&bull; {_html.escape(ln[2:])}</div>")
+        elif ln.startswith("|"):
+            body_parts.append(f"<div class='row'>{esc}</div>")
+        elif ln.strip():
+            body_parts.append(f"<p>{esc}</p>")
+    doc = (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        f"<title>{_html.escape(title)}</title>"
+        "<style>body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;background:#0f1419;color:#e6edf3;line-height:1.5}"
+        "h1,h2,h3{color:#79c0ff;border-bottom:1px solid #30363d;padding-bottom:.25rem}"
+        ".item{margin:.25rem 0 .25rem 1rem}.row{font-family:monospace;font-size:.85rem;white-space:pre;overflow-x:auto;background:#161b22;padding:.2rem .5rem}"
+        "p{margin:.4rem 0}</style></head><body>"
+        + "\n".join(body_parts)
+        + "</body></html>\n"
+    )
+    out_path.write_text(doc, encoding="utf-8")
+    return out_path
+
+
+def export_zip(graph: OsintGraph, out_path: Path, *, files: list[Path]) -> Path:
+    """Bundle dossier reports, graph exports, WAL-checkpointed graph.db, and evidence/ into a ZIP archive."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for f in files:
+            if f.is_file():
+                zf.write(f, arcname=f.name)
+        if graph.db_path.is_file():
+            with contextlib.suppress(sqlite3.Error):
+                graph.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            with tempfile.TemporaryDirectory() as tmpd:
+                snap_db = Path(tmpd) / "graph.db"
+                src_conn = sqlite3.connect(str(graph.db_path))
+                dst_conn = sqlite3.connect(str(snap_db))
+                try:
+                    src_conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+                    src_conn.close()
+                zf.write(snap_db, arcname="graph.db")
+        ev_dir = graph.case_path / "evidence"
+        if ev_dir.is_dir():
+            for evf in sorted(ev_dir.iterdir()):
+                if evf.is_file() and not evf.is_symlink():
+                    zf.write(evf, arcname=f"evidence/{evf.name}")
+    return out_path
+
+
 def export_all(
     graph: OsintGraph,
     out_dir: Path,
@@ -1199,22 +1390,28 @@ def export_all(
     assessment: str = "",
     next_pivots: list[str] | None = None,
 ) -> dict:
-    """Export per-case Markdown dossier, JSON snapshot, and GraphML into out_dir."""
+    """Export per-case Markdown, HTML, JSON, GraphML, and ZIP bundle into out_dir."""
     base_out = out_dir.resolve()
     base_out.mkdir(parents=True, exist_ok=True)
     cslug = case_slug(slug or graph.case or graph.get_meta("target") or "default")
     md_path = _safe_out(base_out, f"osint_dossier_{cslug}.md")
+    html_path = _safe_out(base_out, f"osint_dossier_{cslug}.html")
     json_path = _safe_out(base_out, f"osint_graph_{cslug}.json")
     graphml_path = _safe_out(base_out, f"osint_graph_{cslug}.graphml")
+    zip_path = _safe_out(base_out, f"osint_case_{cslug}.zip")
     md_stats = export_markdown(
         graph, md_path, root=root, verify_hashes=True, assessment=assessment, next_pivots=next_pivots,
     )
+    export_html(md_path, html_path, title=f"OSINT Dossier: {cslug}")
     export_json(graph, json_path, assessment=assessment, next_pivots=next_pivots)
     export_graphml(graph, graphml_path)
+    export_zip(graph, zip_path, files=[md_path, html_path, json_path, graphml_path])
     return {
         **md_stats,
         "case": cslug,
         "md": str(md_path),
+        "html": str(html_path),
         "json": str(json_path),
         "graphml": str(graphml_path),
+        "zip": str(zip_path),
     }

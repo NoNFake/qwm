@@ -36,16 +36,22 @@ class TransportConfig:
     proxy: str | None = None
     backend: Literal["auto", "curl_cffi", "aiohttp", "httpx"] = "auto"
     user_agent: str | None = None
+    render_js: bool = False
+
+    def proxy_candidates(self) -> list[str]:
+        """Return proxy list from explicit comma/newline-separated proxy or env fallback."""
+        raw = (self.proxy or "").strip()
+        if not raw:
+            for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+                raw = os.getenv(key, "").strip()
+                if raw:
+                    break
+        return [p.strip() for p in raw.replace("\n", ",").split(",") if p.strip()]
 
     def resolved_proxy(self) -> str | None:
-        """Return explicit proxy or fall back to HTTPS_PROXY / HTTP_PROXY / ALL_PROXY env vars."""
-        if self.proxy and self.proxy.strip():
-            return self.proxy.strip()
-        for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
-            val = os.getenv(key, "").strip()
-            if val:
-                return val
-        return None
+        """Return the first configured proxy candidate, or None."""
+        cands = self.proxy_candidates()
+        return cands[0] if cands else None
 
 
 _SESSION_KEY_HOSTS: dict[str, tuple[tuple[str, ...], str]] = {
@@ -105,13 +111,18 @@ class AsyncTransport:
         config: TransportConfig | None = None,
         *,
         request_fn: RequestCallable | None = None,
+        browser_fn: Callable[[str, float], Awaitable[HttpResponse]] | None = None,
     ) -> None:
         self.config = config or TransportConfig()
         self._request_fn = request_fn
+        self._browser_fn = browser_fn
+        self._pw: Any = None
+        self._browser: Any = None
         self._sem = asyncio.Semaphore(max(1, int(self.config.concurrency)))
         self._host_locks: dict[str, asyncio.Lock] = {}
         self._last_hit: dict[str, float] = {}
-        self._session: Any = None
+        self._sessions: dict[str, Any] = {}
+        self._proxy_idx = 0
         self._active_backend: str = "mock" if request_fn is not None else "uninitialized"
         self._session_cookies: dict[str, dict[str, str]] | None = None
 
@@ -130,74 +141,118 @@ class AsyncTransport:
     async def __aenter__(self) -> Self:
         if self._request_fn is not None:
             return self
-        await self._open_session()
+        await self._open_session(self.config.resolved_proxy())
         return self
 
     async def __aexit__(self, *args: object) -> None:
         await self.close()
 
-    async def _open_session(self) -> None:
-        if self._session is not None or self._request_fn is not None:
+    def _next_proxy(self) -> str | None:
+        cands = self.config.proxy_candidates()
+        if not cands:
+            return None
+        proxy = cands[self._proxy_idx % len(cands)]
+        self._proxy_idx += 1
+        return proxy
+
+    async def _open_session(self, proxy: str | None) -> None:
+        key = proxy or ""
+        if key in self._sessions or self._request_fn is not None:
             return
-        proxy = self.config.resolved_proxy()
         backend = self.config.backend
-
-        if backend in ("auto", "curl_cffi"):
+        candidates = ["curl_cffi", "aiohttp", "httpx"] if backend == "auto" else [backend]
+        for cand in candidates:
             try:
-                from curl_cffi.requests import AsyncSession
+                if cand == "curl_cffi":
+                    from curl_cffi.requests import AsyncSession
 
-                kwargs: dict[str, Any] = {
-                    "impersonate": self.config.impersonate,
-                    "timeout": self.config.timeout,
-                }
-                if proxy:
-                    kwargs["proxies"] = {"http": proxy, "https": proxy}
-                self._session = AsyncSession(**kwargs)
-                self._active_backend = "curl_cffi"
-                return
+                    kwargs: dict[str, Any] = {
+                        "impersonate": self.config.impersonate,
+                        "timeout": self.config.timeout,
+                    }
+                    if proxy:
+                        kwargs["proxies"] = {"http": proxy, "https": proxy}
+                    sess: Any = AsyncSession(**kwargs)
+                elif cand == "aiohttp":
+                    import aiohttp
+
+                    sess = aiohttp.ClientSession(
+                        trust_env=not proxy,
+                        timeout=aiohttp.ClientTimeout(total=self.config.timeout),
+                    )
+                elif cand == "httpx":
+                    import httpx
+
+                    sess = httpx.AsyncClient(
+                        proxy=proxy,
+                        timeout=self.config.timeout,
+                        follow_redirects=True,
+                    )
+                else:
+                    raise RuntimeError(f"unsupported transport backend: {cand!r}")
             except ImportError:
-                if backend == "curl_cffi":
+                if backend == cand:
                     raise
-
-        if backend in ("auto", "aiohttp"):
-            try:
-                import aiohttp
-
-                self._session = aiohttp.ClientSession(
-                    trust_env=True,
-                    timeout=aiohttp.ClientTimeout(total=self.config.timeout),
-                )
-                self._active_backend = "aiohttp"
-                return
-            except ImportError:
-                if backend == "aiohttp":
-                    raise
-
-        if backend in ("auto", "httpx"):
-            import httpx
-
-            self._session = httpx.AsyncClient(
-                proxy=proxy,
-                timeout=self.config.timeout,
-                follow_redirects=True,
-            )
-            self._active_backend = "httpx"
+                continue
+            self._sessions[key] = sess
+            self._active_backend = cand
             return
-
-        raise RuntimeError(f"unsupported transport backend: {backend!r}")
+        raise RuntimeError(f"no usable HTTP backend for {backend!r}")
 
     async def close(self) -> None:
-        """Close the underlying async HTTP session."""
-        if self._session is None:
-            return
-        with contextlib.suppress(Exception):
-            if hasattr(self._session, "close"):
-                res = self._session.close()
-                if asyncio.iscoroutine(res):
-                    await res
-            elif hasattr(self._session, "aclose"):
-                await self._session.aclose()
-        self._session = None
+        """Close the underlying async HTTP sessions and optional browser."""
+        for session in self._sessions.values():
+            with contextlib.suppress(Exception):
+                if hasattr(session, "close"):
+                    res = session.close()
+                    if asyncio.iscoroutine(res):
+                        await res
+                elif hasattr(session, "aclose"):
+                    await session.aclose()
+        self._sessions.clear()
+        if self._browser is not None:
+            with contextlib.suppress(Exception):
+                await self._browser.close()
+            self._browser = None
+        if self._pw is not None:
+            with contextlib.suppress(Exception):
+                await self._pw.stop()
+            self._pw = None
+
+    def _should_render(self, resp: HttpResponse) -> bool:
+        enabled = self.config.render_js or os.getenv("QWM_RENDER_JS", "").strip().lower() in ("1", "true", "yes")
+        if not enabled:
+            return False
+        if resp.status_code in (403, 429, 503):
+            return True
+        return is_waf_challenge(resp.status_code, resp.headers or {}, resp.text or "")
+
+    async def _render_browser(self, url: str, timeout: float) -> HttpResponse | None:
+        if self._browser_fn is not None:
+            return await self._browser_fn(url, timeout)
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError:
+            return None
+        try:
+            if self._browser is None:
+                self._pw = await async_playwright().start()
+                launch_kwargs: dict[str, Any] = {"headless": True}
+                if proxy := self.config.resolved_proxy():
+                    launch_kwargs["proxy"] = {"server": proxy}
+                self._browser = await self._pw.chromium.launch(**launch_kwargs)
+            context = await self._browser.new_context()
+            try:
+                page = await context.new_page()
+                nav = await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout * 1000))
+                html = await page.content()
+                status = int(nav.status) if nav is not None else 200
+                final_url = str(page.url or url)
+            finally:
+                await context.close()
+            return HttpResponse(status, final_url, {"content-type": "text/html"}, html, html.encode("utf-8", errors="replace"))
+        except Exception:  # noqa: BLE001 - optional renderer failure falls back to raw HTTP response
+            return None
 
     async def _throttle_host(self, url: str) -> None:
         delay = float(self.config.per_host_delay)
@@ -239,10 +294,19 @@ class AsyncTransport:
         async with self._sem:
             await self._throttle_host(url)
             if self._request_fn is not None:
-                return await self._request_fn(method.upper(), url, req_headers, json_body, form_body, req_timeout)
-            if self._session is None:
-                await self._open_session()
-            return await self._dispatch_backend(method.upper(), url, req_headers, json_body, form_body, req_timeout)
+                resp = await self._request_fn(method.upper(), url, req_headers, json_body, form_body, req_timeout)
+            else:
+                proxy = self._next_proxy()
+                await self._open_session(proxy)
+                sess = self._sessions.get(proxy or "")
+                resp = await self._dispatch_backend(
+                    method.upper(), url, req_headers, json_body, form_body, req_timeout, sess, proxy,
+                )
+            if self._should_render(resp):
+                rendered = await self._render_browser(url, req_timeout)
+                if rendered is not None:
+                    return rendered
+            return resp
 
     async def _dispatch_backend(
         self,
@@ -252,8 +316,12 @@ class AsyncTransport:
         json_body: Any,
         form_body: dict[str, str] | None,
         timeout: float,
+        session: Any = None,
+        proxy: str | None = None,
     ) -> HttpResponse:
-        proxy = self.config.resolved_proxy()
+        if session is None:
+            session = next(iter(self._sessions.values()), None)
+            proxy = self.config.resolved_proxy()
         if self._active_backend == "curl_cffi":
             kwargs: dict[str, Any] = {
                 "headers": headers,
@@ -264,7 +332,7 @@ class AsyncTransport:
                 kwargs["json"] = json_body
             if form_body is not None:
                 kwargs["data"] = form_body
-            resp = await self._session.request(method, url, **kwargs)
+            resp = await session.request(method, url, **kwargs)
             raw_bytes = bytes(resp.content or b"")
             txt = resp.text if isinstance(resp.text, str) else raw_bytes.decode("utf-8", errors="replace")
             return HttpResponse(
@@ -290,7 +358,7 @@ class AsyncTransport:
                 kwargs["json"] = json_body
             if form_body is not None:
                 kwargs["data"] = form_body
-            async with self._session.request(method, url, **kwargs) as resp:
+            async with session.request(method, url, **kwargs) as resp:
                 raw_bytes = await resp.read()
                 txt = raw_bytes.decode("utf-8", errors="replace")
                 return HttpResponse(
@@ -311,7 +379,7 @@ class AsyncTransport:
                 kwargs["json"] = json_body
             if form_body is not None:
                 kwargs["data"] = form_body
-            resp = await self._session.request(method, url, **kwargs)
+            resp = await session.request(method, url, **kwargs)
             raw_bytes = bytes(resp.content or b"")
             return HttpResponse(
                 status_code=int(resp.status_code),

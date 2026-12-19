@@ -16,7 +16,7 @@ async def test_cli_json_and_text_modes() -> None:
                 {"content-type": "application/json"},
                 json.dumps({"login": "alice_cli", "name": "Alice CLI"}),
             )
-        if url == "https://t.me/+380665521451":
+        if url == "https://t.me/+12025550147":
             return HttpResponse(
                 200,
                 url,
@@ -41,16 +41,16 @@ async def test_cli_json_and_text_modes() -> None:
     assert parsed_u[0]["extracted"]["display_name"] == "Alice CLI"
 
     code_p, out_p = await run_cli(
-        ["phone", "+380665521451", "--no-dorks", "--json"],
+        ["phone", "+12025550147", "--no-dorks", "--json"],
         transport=transport,
     )
     assert code_p == 0
     parsed_p = json.loads(out_p)
     pn_row = next(item for item in parsed_p if item["platform"] == "phonenumbers")
-    assert pn_row["extracted"]["country_code"] == "380"
+    assert pn_row["extracted"]["country_code"] == "1"
     assert pn_row["extracted"]["pivot_urls"] == {
-        "telegram": "https://t.me/+380665521451",
-        "whatsapp": "https://wa.me/380665521451",
+        "telegram": "https://t.me/+12025550147",
+        "whatsapp": "https://wa.me/12025550147",
     }
     assert all(item["platform"] not in ("telegram_phone", "whatsapp_phone") for item in parsed_p)
 

@@ -14,9 +14,7 @@ from ..chat import Reply
 from ..tools import passive_block, run as run_core_tool
 from . import DEFAULT_MAX_HOPS, OsintGraph, case_dir, case_slug, detect_noise, save_evidence, verify_evidence
 from .collect import (
-    _ENUM_PLATFORMS,
     _is_target_host,
-    _parse_platform_hit,
     check_opsec,
     collect,
     generate_handle_variants,
@@ -35,20 +33,20 @@ def selftest() -> None:
         root = Path(d)
 
         # 1. Per-target case isolation & traversal-free slugging
-        assert case_slug("@Shadd_Di") == "shadd_di"
+        assert case_slug("@Demo_User") == "demo_user"
         assert case_slug("NoNFake") == "nonfake"
         assert case_slug("https://Example.COM/") == "example.com"
         trav_slug = case_slug("../../etc/passwd")
         assert "/" not in trav_slug and ".." not in trav_slug, trav_slug
-        c1 = case_dir("@Shadd_Di", root=root)
+        c1 = case_dir("@Demo_User", root=root)
         c2 = case_dir("NoNFake", root=root)
         assert c1 != c2 and c1.is_relative_to((root / ".qwm" / "osint").resolve())
 
-        with OsintGraph(root=root, case="@Shadd_Di") as ga, OsintGraph(root=root, case="NoNFake") as gb:
-            ga.add_entity("username", "@Shadd_Di", hop=0, attrs={"aliases": ["@Shadd_Di"]})
+        with OsintGraph(root=root, case="@Demo_User") as ga, OsintGraph(root=root, case="NoNFake") as gb:
+            ga.add_entity("username", "@Demo_User", hop=0, attrs={"aliases": ["@Demo_User"]})
             gb.add_entity("username", "NoNFake", hop=0)
-            assert ga.get_entity("username", "shadd_di") is not None
-            assert gb.get_entity("username", "shadd_di") is None
+            assert ga.get_entity("username", "demo_user") is not None
+            assert gb.get_entity("username", "demo_user") is None
             assert ga.get_entity("username", "nonfake") is None
             assert ga.db_path != gb.db_path
 
@@ -176,8 +174,8 @@ def selftest() -> None:
             os.environ.pop("QWM_OPSEC", None) if keep_opsec is None else os.environ.__setitem__("QWM_OPSEC", keep_opsec)
 
         # 6. Handle permutations + PGP non-email fix + new web collectors + existing collectors
-        vars_sd = generate_handle_variants("@Shadd_Di")
-        for expected in ("shadd_di", "shadddi", "shadd.di", "shadd-di", "shadd_d"):
+        vars_sd = generate_handle_variants("@Demo_User")
+        for expected in ("demo_user", "demouser", "demo.user", "demo-user", "demo_u"):
             assert expected in vars_sd, (expected, vars_sd)
 
         mock_map: dict[str, tuple[bytes, int, dict]] = {
@@ -196,99 +194,99 @@ def selftest() -> None:
                 200,
                 {},
             ),
-            "https://api.github.com/users/shadd_di": (
+            "https://api.github.com/users/demo_user": (
                 json.dumps({
-                    "login": "shadd_di", "html_url": "https://github.com/shadd_di",
-                    "name": "Shadd Di", "company": "@AcmeCorp", "blog": "acme.example",
-                    "bio": "builder @shadddi_alt", "email": "shadd@acme.example",
+                    "login": "demo_user", "html_url": "https://github.com/demo_user",
+                    "name": "Demo User", "company": "@AcmeCorp", "blog": "acme.example",
+                    "bio": "builder @demouser_alt", "email": "demo@acme.example",
                 }).encode(),
                 200,
                 {},
             ),
-            "https://api.github.com/users/shadd_di/repos?per_page=30&sort=updated": (
-                json.dumps([{"full_name": "shadd_di/tool", "html_url": "https://github.com/shadd_di/tool", "fork": False}]).encode(),
+            "https://api.github.com/users/demo_user/repos?per_page=30&sort=updated": (
+                json.dumps([{"full_name": "demo_user/tool", "html_url": "https://github.com/demo_user/tool", "fork": False}]).encode(),
                 200,
                 {},
             ),
-            "https://api.github.com/users/shadd_di/events/public?per_page=30": (
+            "https://api.github.com/users/demo_user/events/public?per_page=30": (
                 json.dumps([
-                    {"created_at": "2025-05-01T14:22:00Z", "payload": {"commits": [{"author": {"email": "1+shadd@users.noreply.github.com"}}]}},
+                    {"created_at": "2025-05-01T14:22:00Z", "payload": {"commits": [{"author": {"email": "1+demo@users.noreply.github.com"}}]}},
                     {"created_at": "2025-05-01T14:55:00Z", "payload": {}},
                 ]).encode(),
                 200,
                 {},
             ),
-            "https://keyserver.ubuntu.com/pks/lookup?op=index&options=mr&search=Shadd_Di": (
+            "https://keyserver.ubuntu.com/pks/lookup?op=index&options=mr&search=Demo_User": (
                 b"info:1:1\npub:ABCD1234ABCD1234ABCD1234ABCD1234ABCD1234:1:4096:1700000000::\n"
-                b"uid:Shadd%20Di%20%3Cshadd%40acme.example%3E:1700000000::\n",
+                b"uid:Demo%20User%20%3Cdemo%40acme.example%3E:1700000000::\n",
                 200,
                 {},
             ),
-            "https://keys.openpgp.org/pks/lookup?op=index&options=mr&search=Shadd_Di": (
+            "https://keys.openpgp.org/pks/lookup?op=index&options=mr&search=Demo_User": (
                 b"Bad request", 400, {},
             ),
-            "https://keys.openpgp.org/pks/lookup?op=index&options=mr&search=shadd%40acme.example": (
+            "https://keys.openpgp.org/pks/lookup?op=index&options=mr&search=demo%40acme.example": (
                 b"info:1:1\npub:ABCD1234ABCD1234ABCD1234ABCD1234ABCD1234:1:4096:1700000000::\n"
-                b"uid:Shadd%20Di%20%3Cshadd%40acme.example%3E:1700000000::\n",
+                b"uid:Demo%20User%20%3Cdemo%40acme.example%3E:1700000000::\n",
                 200,
                 {},
             ),
-            "https://gitlab.com/api/v4/users?username=shadd_di": (
+            "https://gitlab.com/api/v4/users?username=demo_user": (
                 json.dumps([{
-                    "id": 42, "username": "shadd_di", "name": "Shadd Di",
-                    "web_url": "https://gitlab.com/shadd_di", "organization": "AcmeCorp",
-                    "website_url": "https://acme.example", "public_email": "shadd@acme.example",
+                    "id": 42, "username": "demo_user", "name": "Demo User",
+                    "web_url": "https://gitlab.com/demo_user", "organization": "AcmeCorp",
+                    "website_url": "https://acme.example", "public_email": "demo@acme.example",
                     "bio": "same author",
                 }]).encode(),
                 200,
                 {},
             ),
             "https://gitlab.com/api/v4/users/42/projects?per_page=20&order_by=updated_at": (
-                json.dumps([{"path_with_namespace": "shadd_di/infra", "web_url": "https://gitlab.com/shadd_di/infra"}]).encode(),
+                json.dumps([{"path_with_namespace": "demo_user/infra", "web_url": "https://gitlab.com/demo_user/infra"}]).encode(),
                 200,
                 {},
             ),
-            "https://t.me/shadd_di": (
-                b'<html><head><title>Telegram: Shadd Notes</title>'
-                b'<meta property="og:title" content="Shadd Notes">'
-                b'<meta property="og:description" content="notes by @shadd_di; backup @shadd_alt"></head>'
-                b'<body><div class="tgme_page_title">Shadd Notes</div></body></html>',
+            "https://t.me/demo_user": (
+                b'<html><head><title>Telegram: Demo Notes</title>'
+                b'<meta property="og:title" content="Demo Notes">'
+                b'<meta property="og:description" content="notes by @demo_user; backup @demo_alt"></head>'
+                b'<body><div class="tgme_page_title">Demo Notes</div></body></html>',
                 200,
                 {},
             ),
-            "https://t.me/s/shadd_di": (
-                b'<html><head><title>Telegram: Shadd Notes</title>'
-                b'<meta property="og:description" content="notes by @shadd_di; backup @shadd_alt"></head>'
-                b'<body><div class="tgme_channel_info_header_title">Shadd Notes</div>'
-                b'<div class="tgme_widget_message_text">Hello from Berlin, ping shadd@acme.example '
+            "https://t.me/s/demo_user": (
+                b'<html><head><title>Telegram: Demo Notes</title>'
+                b'<meta property="og:description" content="notes by @demo_user; backup @demo_alt"></head>'
+                b'<body><div class="tgme_channel_info_header_title">Demo Notes</div>'
+                b'<div class="tgme_widget_message_text">Hello from Berlin, ping demo@acme.example '
                 b'<a href="https://dev.acme.example/post">post</a></div><script>evil()</script></body></html>',
                 200,
                 {},
             ),
-            "https://www.reddit.com/user/shadd_di/about.json": (
-                json.dumps({"data": {"name": "shadd_di", "subreddit": {"title": "Shadd", "public_description": "sec research"}}}).encode(),
+            "https://www.reddit.com/user/demo_user/about.json": (
+                json.dumps({"data": {"name": "demo_user", "subreddit": {"title": "Demo", "public_description": "sec research"}}}).encode(),
                 200,
                 {},
             ),
-            "https://medium.com/@shadd_di": (
+            "https://medium.com/@demo_user": (
                 b"<html><head><title>Just a moment...</title></head><body>Checking your browser...</body></html>",
                 200,
                 {},
             ),
-            "https://pypi.org/user/shadd_di/": (
+            "https://pypi.org/user/demo_user/": (
                 b"<html><head><title>Client Challenge</title></head><body>Client Challenge</body></html>",
                 200,
                 {},
             ),
-            "https://habr.com/en/users/shadd_di/": (
+            "https://habr.com/en/users/demo_user/": (
                 b"<html><head><title>Habr</title></head><body>User not found</body></html>",
                 200,
                 {},
             ),
-            "https://html.duckduckgo.com/html/?q=Shadd_Di": (
+            "https://html.duckduckgo.com/html/?q=Demo_User": (
                 b'<html><body><div class="result">'
-                b'<a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Ft.me%2Fs%2Fshadd_di">Shadd Notes on Telegram</a>'
-                b'<a class="result__snippet">Posts by @shadd_di and contact shadd@acme.example</a>'
+                b'<a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Ft.me%2Fs%2Fdemo_user">Demo Notes on Telegram</a>'
+                b'<a class="result__snippet">Posts by @demo_user and contact demo@acme.example</a>'
                 b'</div></body></html>',
                 200,
                 {},
@@ -301,8 +299,8 @@ def selftest() -> None:
             "https://gravatar.com/ef652651f6e5fb2c5884a02d062fa8fa.json": (
                 json.dumps({
                     "entry": [{
-                        "preferredUsername": "shadd_di",
-                        "accounts": [{"username": "shadd_x", "shortname": "twitter"}],
+                        "preferredUsername": "demo_user",
+                        "accounts": [{"username": "demo_x", "shortname": "twitter"}],
                         "urls": [{"value": "https://acme.example"}],
                     }]
                 }).encode(),
@@ -353,14 +351,14 @@ def selftest() -> None:
         (git_repo / "README.md").write_text("hi\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(git_repo), "add", "README.md"], check=True, capture_output=True)
         subprocess.run(
-            ["git", "-C", str(git_repo), "-c", "user.name=Shadd", "-c", "user.email=shadd@acme.example",
+            ["git", "-C", str(git_repo), "-c", "user.name=Demo", "-c", "user.email=demo@acme.example",
              "commit", "-m", "init", "--date", "2025-05-01T14:00:00+02:00"],
             check=True, capture_output=True,
         )
 
         root2 = root / "workspace2"
         root2.mkdir()
-        case_name = "@Shadd_Di"
+        case_name = "@Demo_User"
         with OsintGraph(root=root2, case=case_name) as g2:
             g2.set_meta("target", case_name)
             g2.set_meta("scope", "*.acme.example")
@@ -368,19 +366,19 @@ def selftest() -> None:
             g2.set_meta("max_hops", str(DEFAULT_MAX_HOPS))
 
             async def _run_collectors():
-                r_hv = await collect("handle_variants", "@Shadd_Di", g2, None, opsec="passive", root=root2, case=case_name)
-                r_en = await collect("username_enum", "@Shadd_Di", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
-                r_ws = await collect("web_search", "Shadd_Di", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
-                r_fp_tg = await collect("fetch_page", "https://t.me/s/shadd_di", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_hv = await collect("handle_variants", "@Demo_User", g2, None, opsec="passive", root=root2, case=case_name)
+                r_en = await collect("username_enum", "@Demo_User", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_ws = await collect("web_search", "Demo_User", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_fp_tg = await collect("fetch_page", "https://t.me/s/demo_user", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
                 r_fp_blk = await collect("fetch_page", "https://private.acme.example/about", g2, None, opsec="passive", scope="*.acme.example", root=root2, case=case_name, fetch_fn=mock_fetch)
                 r_fp_act = await collect("fetch_page", "https://private.acme.example/about", g2, None, opsec="active", scope="*.acme.example", root=root2, case=case_name, fetch_fn=mock_fetch)
                 r_fp_ssrf = await collect("fetch_page", "http://127.0.0.1/secret", g2, None, opsec="active", scope="127.0.0.1", root=root2, case=case_name, fetch_fn=mock_fetch)
                 r_crt = await collect("crtsh", "acme.example", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
                 r_wb = await collect("wayback", "acme.example", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
-                r_gh = await collect("github", "@Shadd_Di", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
-                r_gl = await collect("gitlab", "@Shadd_Di", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
-                r_pg = await collect("pgp", "@Shadd_Di", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
-                r_pg_em = await collect("pgp", "shadd@acme.example", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_gh = await collect("github", "@Demo_User", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_gl = await collect("gitlab", "@Demo_User", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_pg = await collect("pgp", "@Demo_User", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
+                r_pg_em = await collect("pgp", "demo@acme.example", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
                 r_git = await collect("git_local", str(git_repo), g2, None, opsec="passive", root=root2, case=case_name)
                 r_gv = await collect("gravatar", "octo@acme.example", g2, None, opsec="passive", root=root2, case=case_name, fetch_fn=mock_fetch)
                 r_rd = await collect("rdap", "acme.example", g2, None, opsec="semi-passive", root=root2, case=case_name, fetch_fn=mock_fetch)
@@ -393,17 +391,12 @@ def selftest() -> None:
 
             out = asyncio.run(_run_collectors())
             r_hv, r_en, r_ws, r_fp_tg, r_fp_blk, r_fp_act, r_fp_ssrf, r_crt, r_wb, r_gh, r_gl, r_pg, r_pg_em, *rest = out
-            assert r_hv["ok"] and "shadd_d" in r_hv["detail"]
+            assert r_hv["ok"] and "demo_u" in r_hv["detail"]
             assert r_en["ok"] and "[telegram]" in r_en["detail"] and "[reddit]" in r_en["detail"], r_en
             for dead_plat in ("medium", "pypi", "habr"):
                 assert f"[{dead_plat}]" not in r_en["detail"], r_en["detail"]
-                assert g2.get_entity("profile", f"{dead_plat}:shadd_di") is None
-            assert _parse_platform_hit(
-                "medium", "https://medium.com/@nobody", "html", 200,
-                b"<html><title>404</title><body>Out of nothing, something. Page not found</body></html>",
-                "nobody",
-            ) is None
-            assert r_ws["ok"] and "https://t.me/s/shadd_di" in r_ws["detail"], r_ws
+                assert g2.get_entity("profile", f"{dead_plat}:demo_user") is None
+            assert r_ws["ok"] and "https://t.me/s/demo_user" in r_ws["detail"], r_ws
             assert r_fp_tg["ok"] and "Hello from Berlin" in r_fp_tg["detail"] and "evil()" not in r_fp_tg["detail"], r_fp_tg
             assert not r_fp_blk["ok"] and "OPSEC mode (passive)" in r_fp_blk["summary"], r_fp_blk
             assert r_fp_act["ok"] and "Internal About" in r_fp_act["detail"], r_fp_act
@@ -411,14 +404,14 @@ def selftest() -> None:
             for r in rest:
                 assert r["ok"], r
 
-            assert g2.get_entity("profile", "telegram:shadd_di") is not None
-            assert g2.get_entity("username", "shadd_alt") is not None
+            assert g2.get_entity("profile", "telegram:demo_user") is not None
+            assert g2.get_entity("username", "demo_alt") is not None
             assert r_pg["ok"] and "ABCD1234" in r_pg["detail"] and "staged in evidence" in r_pg["summary"], r_pg
             assert r_pg_em["ok"] and g2.get_entity("pgp_key", "ABCD1234ABCD1234ABCD1234ABCD1234ABCD1234") is not None
-            assert g2.get_entity("repo", "shadd_di/infra") is not None
+            assert g2.get_entity("repo", "demo_user/infra") is not None
 
-            gh_ent = g2.get_entity("username", "shadd_di")
-            assert gh_ent and "@Shadd_Di" in gh_ent["attrs"].get("aliases", []), gh_ent
+            gh_ent = g2.get_entity("username", "demo_user")
+            assert gh_ent and "@Demo_User" in gh_ent["attrs"].get("aliases", []), gh_ent
             assert gh_ent["attrs"]["hour_histogram"].get("14") == 2, gh_ent
             cf_ip = g2.get_entity("ip", "104.16.10.10")
             assert cf_ip and cf_ip["noise_reason"] == "cdn:cloudflare", cf_ip
@@ -471,10 +464,10 @@ def selftest() -> None:
             assert c_no and c_no["new_status"] == "REFUTED", c_no
 
             exp = export_all(g2, root2 / "reports", root=root2, slug=case_name)
-            assert Path(exp["md"]).name == "osint_dossier_shadd_di.md"
+            assert Path(exp["md"]).name == "osint_dossier_demo_user.md"
             assert exp["verified"] == 1 and exp["refuted"] == 1 and exp["evidence_bad"] == 0, exp
             md_txt = Path(exp["md"]).read_text(encoding="utf-8")
-            assert "### Verified Facts" in md_txt and "**OK**" in md_txt
+            assert "## Confirmed Facts" in md_txt and "**OK**" in md_txt
             parsed_json = json.loads(Path(exp["json"]).read_text(encoding="utf-8"))
             assert len(parsed_json["entities"]) >= 5 and len(parsed_json["relations"]) >= 5
             xml_root = ET.fromstring(Path(exp["graphml"]).read_text(encoding="utf-8"))
@@ -511,7 +504,7 @@ def selftest() -> None:
                 os.environ["QWM_API_KEY"] = keep_key
             os.environ.pop("QWM_CONFIG", None) if keep_cfg is None else os.environ.__setitem__("QWM_CONFIG", keep_cfg)
 
-        # 8. Interactive `/osint @Shadd_Di` single-call OSINT synthesis loop (zero tool loop)
+        # 8. Interactive `/osint @Demo_User` single-call OSINT synthesis loop (zero tool loop)
         import osint_recon as _recon
         import qwm as _qwm
 
@@ -523,7 +516,7 @@ def selftest() -> None:
             tool_names = [t["function"]["name"] for t in (tools or [])]
             step_calls.append(tool_names)
             return Reply(
-                "ANALYST ASSESSMENT\n  Confirmed target @Shadd_Di.\n\nRECOMMENDED NEXT PIVOTS\n  - Check GitHub.",
+                "ANALYST ASSESSMENT\n  Confirmed target @Demo_User.\n\nRECOMMENDED NEXT PIVOTS\n  - Check GitHub.",
                 [],
                 None,
                 0.0,
@@ -534,7 +527,7 @@ def selftest() -> None:
             return {
                 "target": target,
                 "brief": kw.get("brief", ""),
-                "seeds": {"handles": ["shadd_di"], "emails": [], "phones": [], "names": [], "locations": []},
+                "seeds": {"handles": ["demo_user"], "emails": [], "phones": [], "names": [], "locations": []},
                 "search_backend_status": "searxng_ok",
                 "profiles": [],
                 "all_username_results": [],
@@ -554,7 +547,7 @@ def selftest() -> None:
         real_stream = _qwm.stream
         real_sys = _qwm.sys
         real_inv = _recon.investigate_case
-        fake_stdin = io.StringIO("/osint @Shadd_Di\n/exit\n")
+        fake_stdin = io.StringIO("/osint @Demo_User\n/exit\n")
         fake_stdin.isatty = lambda: False  # type: ignore[method-assign]
         _qwm.stream = fake_loop_stream
         _recon.investigate_case = fake_investigate_case
@@ -577,15 +570,15 @@ def selftest() -> None:
 
         assert "LLM session required" not in loop_buf.getvalue(), loop_buf.getvalue()
         assert step_calls == [[]], step_calls
-        assert (repl_dir / ".qwm" / "osint" / "shadd_di" / "graph.db").is_file()
-        assert (repl_dir / "reports" / "osint_dossier_shadd_di.md").is_file()
-        assert (repl_dir / "reports" / "osint_graph_shadd_di.graphml").is_file()
+        assert (repl_dir / ".qwm" / "osint" / "demo_user" / "graph.db").is_file()
+        assert (repl_dir / "reports" / "osint_dossier_demo_user.md").is_file()
+        assert (repl_dir / "reports" / "osint_graph_demo_user.graphml").is_file()
 
         # Verify tools.run forwards osint_* cleanly
         with contextlib.chdir(repl_dir):
             async def _allow_all(_q: str) -> bool:
                 return True
-            fwd_out = asyncio.run(run_core_tool("osint_graph", {"action": "summary"}, _allow_all, case="shadd_di"))
+            fwd_out = asyncio.run(run_core_tool("osint_graph", {"action": "summary"}, _allow_all, case="demo_user"))
             assert "entities=" in fwd_out, fwd_out
 
         # 9. Tool schema, _clean preservation across isolated cases, and OSINT guide
@@ -601,11 +594,16 @@ def selftest() -> None:
             (repl_dir / ".qwm" / "osint_cache" / "cached.json").write_text("{}", encoding="utf-8")
             n_del, _ = _qwm._clean()
             assert n_del == 2
-            assert (repl_dir / ".qwm" / "osint" / "shadd_di" / "graph.db").is_file()
-            assert list((repl_dir / ".qwm" / "osint" / "shadd_di" / "evidence").glob("*.json"))
+            assert (repl_dir / ".qwm" / "osint" / "demo_user" / "graph.db").is_file()
+            assert list((repl_dir / ".qwm" / "osint" / "demo_user" / "evidence").glob("*.json"))
 
         guide = format_osint_guide()
-        for needle in ("/osint @Shadd_Di", "--mode osint", "--osint", "osint_dossier_<slug>.md", "osint_graph_<slug>.graphml", "Gephi", "qwm --clean"):
+        for needle in (
+            "QUICKSTART WORKFLOW", "REPL COMMANDS", "PIPELINE & VERIFICATION",
+            "SEARCH BACKENDS, SESSIONS & API KEYS", "OUTPUTS & RESULT VIEWERS",
+            "/osint", "/case", "/pivot", "osint_dossier_<slug>.md", "osint_dossier_<slug>.html",
+            "osint_graph_<slug>.graphml", "osint_case_<slug>.zip", "Gephi", "qwm --clean",
+        ):
             assert needle in guide, needle
 
         # 10. Upgraded DNS, fetch_page SPA/isolation, web_search captcha/SearXNG, github commits, media_probe, FTS5, clusters
@@ -796,7 +794,7 @@ def selftest() -> None:
 
     # 11. _parse_osint_args & per-case operator_brief persistence in graph.db + dossier
     from .. import _init_osint_case, _parse_osint_args
-    assert _parse_osint_args("@Shadd_Di kurd, lives in Europe") == ("@Shadd_Di", "kurd, lives in Europe")
+    assert _parse_osint_args("@Demo_User kurd, lives in Europe") == ("@Demo_User", "kurd, lives in Europe")
     assert _parse_osint_args('"Иван Иванов" живет в Киеве') == ("Иван Иванов", "живет в Киеве")
     assert _parse_osint_args("'John Doe' doesn't use O'Connor's email") == (
         "John Doe",
@@ -808,16 +806,14 @@ def selftest() -> None:
 
     with tempfile.TemporaryDirectory() as d_brief:
         root_b = Path(d_brief)
-        slug_b, prompt_b = _init_osint_case("@Shadd_Di kurd, doesn't use real name", root=root_b)
-        assert slug_b == "shadd_di", slug_b
-        assert "Operator Brief (unverified hints" in prompt_b and "kurd, doesn't use real name" in prompt_b, prompt_b
-        slug_b2, prompt_b2 = _init_osint_case("@Shadd_Di linked to channel X", root=root_b)
-        assert slug_b2 == "shadd_di"
-        assert "kurd, doesn't use real name" in prompt_b2 and "linked to channel X" in prompt_b2, prompt_b2
+        slug_b = _init_osint_case("@Demo_User", context="kurd, doesn't use real name", root=root_b)
+        assert slug_b == "demo_user", slug_b
+        slug_b2 = _init_osint_case("@Demo_User", context="linked to channel X", root=root_b)
+        assert slug_b2 == "demo_user"
         with OsintGraph(root=root_b, case=slug_b) as gb:
-            ent_b = gb.get_entity("username", "shadd_di")
+            ent_b = gb.get_entity("username", "demo_user")
             assert ent_b is not None and ent_b["hop"] == 0, ent_b
-            assert gb.get_meta("target") == "@Shadd_Di"
+            assert gb.get_meta("target") == "@Demo_User"
             stored_b = gb.get_meta("operator_brief")
             assert "kurd, doesn't use real name" in stored_b and "linked to channel X" in stored_b, stored_b
             summ_b = asyncio.run(run_osint_tool("osint_graph", {"action": "summary"}, root=root_b, case=slug_b))
@@ -1215,8 +1211,7 @@ def selftest() -> None:
             gb15.add_relation(u_sh, p_gh15, "has_profile", evidence_meta=ev_b1, summary="gh")
             gb15.add_relation(u_sh, p_tg15, "has_profile", evidence_meta=ev_b1, summary="tg")
             cl_sep = build_actor_clusters(gb15)
-            gh_c = [c for c in cl_sep if "github:sharednick" in c["profiles"]]
-            assert len(gh_c) == 1 and "telegram:sharednick" not in gh_c[0]["profiles"], cl_sep
+            assert cl_sep == [], cl_sep
 
             r_sa = gb15.add_relation(p_gh15, p_gl15, "same_actor", evidence_meta=ev_b1, summary="same dev")
             gb15.add_evidence(ev_b2, relation_id=r_sa, summary="gitlab match")
@@ -1227,11 +1222,10 @@ def selftest() -> None:
             assert "telegram:sharednick" not in merged_c[0]["profiles"], merged_c
 
         # 16. Person target_mode guard, translit variants, 30+ enum platforms, multi-engine social_dork, clean clusters & 9-section dossier
-        assert len(_ENUM_PLATFORMS) >= 30, len(_ENUM_PLATFORMS)
-        slug16, prompt16 = _init_osint_case("@NoNFake", root=root15)
-        assert "target_mode=person" in prompt16 and "social_dork" in prompt16, prompt16
+        slug16 = _init_osint_case("@NoNFake", root=root15)
         with OsintGraph(root=root15, case=slug16) as gp16:
             assert gp16.get_meta("target_mode") == "person"
+            assert gp16.get_meta("target_kind") == "username"
             edu_blk = asyncio.run(collect("crtsh", "duikt.edu.ua", gp16, None, opsec="passive", root=root15, case=slug16))
             unpkg_blk = asyncio.run(collect("dns", "unpkg.com", gp16, None, opsec="semi-passive", root=root15, case=slug16))
             assert not edu_blk["ok"] and edu_blk["blocked"] == "person_mode_infra_guard", edu_blk
@@ -1242,18 +1236,6 @@ def selftest() -> None:
         assert any("diana" in v for v in vars_ua) and any("diyana" in v for v in vars_ua), vars_ua
         vars_y = generate_handle_variants("@NoNFake", max_variants=12)
         assert any(v.startswith(("its_", "the_", "real_")) or v.endswith(("_official", "dev")) for v in vars_y), vars_y
-
-        # Social login-wall rejection when target handle is absent from title/meta
-        assert _parse_platform_hit(
-            "instagram", "https://www.instagram.com/nonfake/", "html", 200,
-            b"<html><title>Login - Instagram</title><body>Welcome back to Instagram</body></html>",
-            "nonfake",
-        ) is None
-        assert _parse_platform_hit(
-            "instagram", "https://www.instagram.com/nonfake/", "html", 200,
-            b'<html><title>@nonfake on Instagram</title><meta property="og:description" content="Kiev -> Copenhagen | linktr.ee/nonfake"><body>@nonfake</body></html>',
-            "nonfake",
-        ) is not None
 
         # Multi-engine Bing fallback + social_dork clue extraction (phones, emails, bio_links, geo_clues, associates)
         with OsintGraph(root=root15, case="dork_case") as gd16:
@@ -1519,12 +1501,12 @@ def selftest() -> None:
             assert _EMOJI_RE.search(format_osint_guide()) is None
 
         # 18. osint-recon integration: phone_intel (+pivot_urls + dork noise filtering), enhanced variants, email_intel services
-        vars18 = generate_handle_variants("Shadd_Di", max_variants=20)
-        for exp_v in ("di_shadd", "dishadd", "di.shadd", "shad", "di_shad", "_shadd_di_", "_di_shadd_", "_di_shad_"):
+        vars18 = generate_handle_variants("Demo_User", max_variants=20)
+        for exp_v in ("user_demo", "userdemo", "user.demo", "demo", "_demo_user_", "_user_demo_"):
             assert exp_v in vars18, (exp_v, vars18)
 
         with OsintGraph(root=root15, case="case18") as g18:
-            g18.set_meta("target", "+380665521451")
+            g18.set_meta("target", "+12025550147")
             g18.set_meta("target_mode", "person")
 
             async def fetch18(url: str, _headers=None):
@@ -1535,7 +1517,7 @@ def selftest() -> None:
                     html_b = (
                         '<ol id="b_results">'
                         f'<li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&&u={u_good}">Alice TG</a></h2>'
-                        '<div class="b_caption"><p>Ping +380665521451 on Telegram</p></div></li>'
+                        '<div class="b_caption"><p>Ping +12025550147 on Telegram</p></div></li>'
                         f'<li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&&u={u_noise}">ChatGPT</a></h2>'
                         '<div class="b_caption"><p>AI chat unrelated</p></div></li>'
                         "</ol>"
@@ -1548,16 +1530,16 @@ def selftest() -> None:
             ph_out = asyncio.run(
                 run_osint_tool(
                     "osint_collect",
-                    {"collector": "phone_intel", "target": "+380665521451"},
+                    {"collector": "phone_intel", "target": "+12025550147"},
                     root=root15,
                     case="case18",
                     fetch_fn=fetch18,
                 )
             )
-            assert "region=UA" in ph_out and "https://t.me/+380665521451" in ph_out and "https://wa.me/380665521451" in ph_out, ph_out
+            assert "region=US" in ph_out and "https://t.me/+12025550147" in ph_out and "https://wa.me/12025550147" in ph_out, ph_out
             assert "https://t.me/alice_ua" in ph_out and "chatgpt.com" not in ph_out, ph_out
-            ph_ent = g18.get_entity("phone", "+380665521451")
-            assert ph_ent and ph_ent["attrs"]["pivot_urls"]["whatsapp"] == "https://wa.me/380665521451", ph_ent
+            ph_ent = g18.get_entity("phone", "+12025550147")
+            assert ph_ent and ph_ent["attrs"]["pivot_urls"]["whatsapp"] == "https://wa.me/12025550147", ph_ent
             assert g18.get_entity("service", "phone_service:telegram_phone") is None
 
             em18 = asyncio.run(
@@ -1567,15 +1549,15 @@ def selftest() -> None:
 
             doss18 = export_all(g18, root15 / "reports18", root=root15, slug="case18")
             md18 = Path(doss18["md"]).read_text(encoding="utf-8")
-            assert "https://t.me/+380665521451" in md18 and "https://wa.me/380665521451" in md18, md18
+            assert "https://t.me/+12025550147" in md18 and "https://wa.me/12025550147" in md18, md18
             prompt_osint = (Path(__file__).resolve().parents[3] / "prompt" / "modes" / "osint").read_text(encoding="utf-8")
             assert _EMOJI_RE.search(prompt_osint) is None and _EMOJI_RE.search(md18) is None
 
             # username_enum status breakdown (not_found/waf_blocked) + social_dork target operator sanitization
             from .collect import _sanitize_social_dork_target
-            assert _sanitize_social_dork_target('site:x.com "shadd_di" OR site:twitter.com "shadd_di"') == "shadd_di"
-            assert _sanitize_social_dork_target('site:instagram.com "shadd_di"') == "shadd_di"
-            assert _sanitize_social_dork_target("@Shadd_Di") == "@Shadd_Di"
+            assert _sanitize_social_dork_target('site:x.com "demo_user" OR site:twitter.com "demo_user"') == "demo_user"
+            assert _sanitize_social_dork_target('site:instagram.com "demo_user"') == "demo_user"
+            assert _sanitize_social_dork_target("@Demo_User") == "@Demo_User"
 
             async def enum_status_fetch(url: str, _headers=None):
                 if url == "https://api.github.com/users/stat_user":
@@ -1597,14 +1579,11 @@ def selftest() -> None:
             assert "not_found (1): gitlab" in stat_out and "waf_blocked (1): x" in stat_out, stat_out
 
         # 19. Dossier quality: Bluesky stub rejection, reserved handle noise, dummy phones, isolated geo, image-only reverse pivots
-        from .collect import _extract_rich_clues, _is_dummy_phone
-        assert _parse_platform_hit(
-            "bluesky", "https://bsky.app/profile/nobody.bsky.social", "html", 200,
-            b"<html><head><title>Bluesky</title></head><body>Bluesky</body></html>",
-            "nobody",
-        ) is None
+        from osint_recon import is_dummy_phone as _is_dummy_phone
+
+        from .collect import _extract_rich_clues
         clues19 = _extract_rich_clues(
-            "Footer @tos @workshop @market @discussions @habr_eng friend @real_friend +380000000000 +380000000001 +380665521451 support@instagram.com press@reddit.com abuse@telegram.org support@duckduckgo.com info@startpage.com help@google.com real@example.org",
+            "Footer @tos @workshop @market @discussions @habr_eng friend @real_friend +12000000000 +12000000001 +12025550147 support@instagram.com press@reddit.com abuse@telegram.org support@duckduckgo.com info@startpage.com help@google.com real@example.org",
             [
                 "https://linktr.ee/blog/post?utm_source=footer",
                 "https://account.beacons.ai/signup",
@@ -1615,38 +1594,38 @@ def selftest() -> None:
         for bad_h in ("tos", "workshop", "market", "discussions", "habr_eng"):
             assert bad_h not in clues19["handles"], clues19["handles"]
         assert "real_friend" in clues19["handles"], clues19["handles"]
-        assert _is_dummy_phone("+380000000000") and _is_dummy_phone("+380000000001")
-        assert clues19["phones"] == ["+380665521451"], clues19["phones"]
+        assert _is_dummy_phone("+12000000000") and _is_dummy_phone("+12000000001")
+        assert clues19["phones"] == ["+12025550147"], clues19["phones"]
         assert clues19["bio_links"] == ["https://linktr.ee/target_u"], clues19["bio_links"]
 
         with OsintGraph(root=root15, case="case19") as g19:
-            g19.set_meta("target", "shadd_di")
+            g19.set_meta("target", "demo_user")
             g19.set_meta("target_mode", "person")
-            u_t19, _ = g19.add_entity("username", "shadd_di", hop=0)
+            u_t19, _ = g19.add_entity("username", "demo_user", hop=0)
             p_real19, _ = g19.add_entity(
-                "profile", "instagram:_di_shad_", hop=1,
-                attrs={"url": "https://www.instagram.com/_di_shad_/", "display_name": "Di Shad"},
+                "profile", "instagram:demo_alt", hop=1,
+                attrs={"url": "https://www.instagram.com/demo_alt/", "display_name": "Demo Alt"},
             )
             p_bsky_stub, _ = g19.add_entity(
-                "profile", "bluesky:shadd_di", hop=1,
-                attrs={"url": "https://bsky.app/profile/shadd_di.bsky.social", "display_name": "Bluesky", "bio": "Bluesky"},
+                "profile", "bluesky:demo_user", hop=1,
+                attrs={"url": "https://bsky.app/profile/demo_user.bsky.social", "display_name": "Bluesky", "bio": "Bluesky"},
             )
             p_hom19, _ = g19.add_entity(
-                "profile", "threads:shadsi", hop=1,
-                attrs={"url": "https://www.threads.net/@shadsi", "display_name": "DILSHAD", "location": "Tokyo", "past_location": "DILSHAD"},
+                "profile", "threads:other_alt", hop=1,
+                attrs={"url": "https://www.threads.net/@other_alt", "display_name": "OTHERNAME", "location": "Tokyo", "past_location": "OTHERNAME"},
             )
             p_tg_probe, _ = g19.add_entity(
-                "profile", "telegram:dishadd", hop=1,
-                attrs={"url": "https://t.me/s/dishadd", "display_name": ""},
+                "profile", "telegram:userdemo", hop=1,
+                attrs={"url": "https://t.me/s/userdemo", "display_name": ""},
             )
-            g19.add_entity("phone", "+380000000000", hop=1)
-            g19.add_entity("phone", "+380665521451", hop=1)
-            g19.add_entity("media", "media:html_bad", hop=1, attrs={"url": "https://t.me/s/shadd_di"})
+            g19.add_entity("phone", "+12000000000", hop=1)
+            g19.add_entity("phone", "+12025550147", hop=1)
+            g19.add_entity("media", "media:html_bad", hop=1, attrs={"url": "https://t.me/s/demo_user"})
             g19.add_entity("media", "media:logo_bad", hop=1, attrs={"url": "https://telegram.org/img/t_logo_2x.png"})
             g19.add_entity("media", "media:real_img", hop=1, attrs={"url": "https://cdn4.telesco.pe/file/avatar19.jpg"})
 
-            ev19a = save_evidence(b"ig", source_family="profile_enum", tier="primary", url="https://www.instagram.com/_di_shad_/", root=root15, case="case19")
-            ev19b = save_evidence(b"th", source_family="social_dork", tier="secondary", url="https://www.threads.net/@_di_shad_", root=root15, case="case19")
+            ev19a = save_evidence(b"ig", source_family="profile_enum", tier="primary", url="https://www.instagram.com/demo_alt/", root=root15, case="case19")
+            ev19b = save_evidence(b"th", source_family="social_dork", tier="secondary", url="https://www.threads.net/@demo_alt", root=root15, case="case19")
             r19 = g19.add_relation(u_t19, p_real19, "same_actor", evidence_meta=ev19a, summary="verified target ig")
             g19.add_evidence(ev19b, relation_id=r19, summary="threads link")
             g19.record_critic(r19, "PROMOTE", "verified target profile")
@@ -1657,20 +1636,20 @@ def selftest() -> None:
                 return b"<!doctype html><html><title>Login</title></html>", 200, {"content-type": "text/html"}
 
             mp_html_res = asyncio.run(
-                collect("media_probe", "https://t.me/s/shadd_di", g19, None, opsec="passive", root=root15, case="case19", fetch_fn=html_media_fetch)
+                collect("media_probe", "https://t.me/s/demo_user", g19, None, opsec="passive", root=root15, case="case19", fetch_fn=html_media_fetch)
             )
             assert not mp_html_res["ok"] and "HTML page" in mp_html_res["summary"], mp_html_res
 
             doss19 = export_all(g19, root15 / "reports19", root=root15, slug="case19")
             md19 = Path(doss19["md"]).read_text(encoding="utf-8")
-            assert "Primary Subject Cluster:** `shadd_di / Di Shad`" in md19, md19
-            assert "Shadd_Di / Bluesky" not in md19 and "threads:shadsi" not in md19.split("## Identity & Aliases", 1)[1].split("## Contacts", 1)[0], md19
-            assert "+380000000000" not in md19 and "+380665521451" in md19, md19
-            assert "https://t.me/s/dishadd" not in md19.split("## Contacts & Identifiers", 1)[1].split("## Social Media", 1)[0], md19
+            assert "Primary Subject Cluster:** `demo_user / Demo Alt`" in md19, md19
+            assert "Demo_User / Bluesky" not in md19 and "threads:other_alt" not in md19.split("## Identity & Aliases", 1)[1].split("## Contacts", 1)[0], md19
+            assert "+12000000000" not in md19 and "+12025550147" in md19, md19
+            assert "https://t.me/s/userdemo" not in md19.split("## Contacts & Identifiers", 1)[1].split("## Social Media", 1)[0], md19
             geo19 = md19.split("## Geography, Timeline & Activity", 1)[1].split("## Social Circle", 1)[0]
-            assert "Tokyo" not in geo19 and "DILSHAD" not in geo19, geo19
+            assert "Tokyo" not in geo19 and "OTHERNAME" not in geo19, geo19
             vis19 = md19.split("### Visual / Avatar Reverse-Image Pivots", 1)[1].split("## Chain of Custody", 1)[0]
-            assert "avatar19.jpg" in vis19 and "t.me/s/shadd_di" not in vis19 and "t_logo_2x.png" not in vis19, vis19
+            assert "avatar19.jpg" in vis19 and "t.me/s/demo_user" not in vis19 and "t_logo_2x.png" not in vis19, vis19
 
             # 20. osint_graph(action="read_evidence") HTML extraction & pagination
             ev20 = save_evidence(
@@ -1706,7 +1685,7 @@ def selftest() -> None:
 
             # 22. Extended-tier person sweep & batched multi-variant social_dorks
             from .collect import _build_social_dorks
-            d22 = dict(_build_social_dorks("shadd_di", [f"var_{i}" for i in range(12)], "Dana Kharkiv Copenhagen"))
+            d22 = dict(_build_social_dorks("demo_user", [f"var_{i}" for i in range(12)], "Dana Kharkiv Copenhagen"))
             assert "site:carrd.co" in d22["bio_aggregators"] and '"var_8"' in d22["bio_aggregators"], d22
             assert '"var_9"' not in d22["bio_aggregators"] and "site:last.fm" in d22["lifestyle_gaming"], d22
             assert "inurl:forum" in d22["forums_communities"] and '"Kharkiv"' in d22["hint_context"], d22
@@ -1732,10 +1711,10 @@ def selftest() -> None:
             assert "tg_pal" in clues23["handles"] and "76561198000000099" in clues23["handles"] and "bsky_pal.bsky.social" in clues23["handles"], clues23
 
             with OsintGraph(root=root15, case="case23") as g23:
-                g23.set_meta("target", "shadd_di")
+                g23.set_meta("target", "demo_user")
                 g23.set_meta("target_mode", "person")
-                g23.add_entity("profile", "instagram:shadd_di", hop=1, attrs={"url": "https://www.instagram.com/shadd_di", "avatar_dhash": "dhash:00000000000000ff", "avatar_url": "https://cdn.example/a.jpg", "bio_links": ["https://www.threads.net/@shadd_di"]})
-                g23.add_entity("profile", "threads:shadd_di", hop=1, attrs={"url": "https://www.threads.net/@shadd_di", "avatar_dhash": "dhash:00000000000000fe", "avatar_url": "https://cdn.example/b.jpg"})
+                g23.add_entity("profile", "instagram:demo_user", hop=1, attrs={"url": "https://www.instagram.com/demo_user", "avatar_dhash": "dhash:00000000000000ff", "avatar_url": "https://cdn.example/a.jpg", "bio_links": ["https://www.threads.net/@demo_user"]})
+                g23.add_entity("profile", "threads:demo_user", hop=1, attrs={"url": "https://www.threads.net/@demo_user", "avatar_dhash": "dhash:00000000000000fe", "avatar_url": "https://cdn.example/b.jpg"})
                 g23.add_entity("profile", "twitter:homonym_jp", hop=1, attrs={"url": "https://x.com/homonym_jp", "display_name": "田中", "location": "Tokyo"})
                 c23 = correlate_anchors(g23, "Dana from Kharkiv, Ukraine")
                 assert c23["avatar_matches"] >= 1 and c23["linked_promotions"] >= 1 and c23["quarantined"] == 1, c23
@@ -1745,6 +1724,159 @@ def selftest() -> None:
                 from .dossier import build_llm_digest
                 dig = build_llm_digest(g23, case_data={"search_backend_status": "html_fallback_rate_limited"}, max_chars=5000)
                 assert len(dig) <= 5000 and "SEARCH_BACKEND_WARNING" in dig and "QUARANTINED HOMONYMS" in dig, dig
+
+            # 24. sweep dispatches domain targets to infra collectors instead of username probes
+            from .collect import collect_sweep
+
+            async def infra_fetch(url: str, _headers=None):
+                if "crt.sh" in url:
+                    return json.dumps([{"name_value": "www.example.com", "issuer_name": "Test CA"}]).encode(), 200, {}
+                if "web.archive.org" in url:
+                    return b'[["original","timestamp","statuscode"],["https://www.example.com/x","20200102000000","200"]]', 200, {}
+                return b"", 404, {}
+
+            with OsintGraph(root=root15, case="case24") as g24:
+                g24.set_meta("target", "example.com")
+                g24.set_meta("target_kind", "domain")
+                g24.set_meta("target_mode", "infra")
+                sw24 = asyncio.run(collect_sweep("example.com", g24, None, opsec="passive", root=root15, case="case24", fetch_fn=infra_fetch))
+                assert sw24["ok"] and "crtsh" in sw24["summary"] and "wayback" in sw24["summary"], sw24
+                assert sw24["case_data"]["search_backend_status"] == "infra:domain"
+                assert g24.get_entity("username", "example.com") is None
+                assert g24.get_entity("domain", "www.example.com") is not None
+
+            # 25. Snapshot diff / monitoring surface
+            with OsintGraph(root=root15, case="case25") as g25:
+                g25.add_entity("username", "alice", hop=0)
+                d25a = g25.record_snapshot()
+                assert d25a["initial"] and not d25a["added"] and not d25a["removed"], d25a
+                g25.add_entity("profile", "github:alice", hop=1)
+                d25b = g25.record_snapshot()
+                assert d25b["added"] == ["profile:github:alice"] and not d25b["removed"], d25b
+                diff_out = asyncio.run(run_osint_tool("osint_graph", {"action": "diff"}, root=root15, case="case25"))
+                assert "+ profile:github:alice" in diff_out, diff_out
+
+            # 26. Case charter, hypothesis_status, geo/identity/RDAP conflicts, Investigation Log, HTML & ZIP export
+            import zipfile
+            from .correlate import detect_conflicts
+            from .dossier import build_llm_digest
+            with OsintGraph(root=root15, case="case26_charter") as g26:
+                g26.set_meta("target", "alice_example")
+                ch26 = g26.set_charter(
+                    goal="Verify account linkage",
+                    object="alice_example",
+                    hypothesis="Single operator in Berlin",
+                    time_range="2020..2025",
+                    data_types="social,exif,rdap",
+                )
+                assert ch26["goal"] == "Verify account linkage" and ch26["time_range"] == "2020..2025"
+                p_b, _ = g26.add_entity("profile", "github:alice_example", hop=1, attrs={"display_name": "Alice Example", "location": "Berlin"})
+                p_w, _ = g26.add_entity("profile", "x:alice_example", hop=1, attrs={"display_name": "Bob Different"})
+                g26.add_entity("geo", "52.2297, 21.0122", hop=1, attrs={"lat": 52.2297, "lon": 21.0122})
+                g26.add_entity("domain", "example.org", hop=1, attrs={"prev_registrant": "Old Corp", "registrant": "New Corp"})
+                ev26a = save_evidence(b"a", source_family="gh", tier="primary", url="https://github.com/alice_example", root=root15, case="case26_charter")
+                ev26b = save_evidence(b"b", source_family="x", tier="primary", url="https://x.com/alice_example", root=root15, case="case26_charter")
+                ev26c = save_evidence(b"c", source_family="dork", tier="secondary", url="https://example.org/alice", root=root15, case="case26_charter")
+                r26 = g26.add_relation(p_b, p_w, "same_actor", evidence_meta=ev26a, summary="linked")
+                g26.add_evidence(ev26b, relation_id=r26, summary="second")
+                g26.add_evidence(ev26c, relation_id=r26, summary="third")
+                g26.record_critic(r26, "PROMOTE", "verified")
+                assert g26.summary()["hypothesis_by_status"]["confirmed"] >= 1
+
+                confs26 = detect_conflicts(g26)
+                reasons26 = {c["reason"] for c in confs26}
+                assert {"geo_mismatch", "identity_mismatch", "infra_ownership_mismatch"} <= reasons26, confs26
+
+                dig26 = build_llm_digest(g26, max_chars=5000)
+                assert "## Confirmed Facts" in dig26 and "## Open Questions & Unverified Hypotheses" in dig26, dig26
+                assert "CONTRADICTIONS & CONFLICTS" in dig26, dig26
+
+                exp26 = export_all(g26, root15 / "reports26", root=root15, slug="case26_charter")
+                md26 = Path(exp26["md"]).read_text(encoding="utf-8")
+                html26 = Path(exp26["html"]).read_text(encoding="utf-8")
+                assert "## Contradictions & Conflicts" in md26 and "## Investigation Log" in md26, md26
+                assert "<title>OSINT Dossier: case26_charter</title>" in html26, html26
+                with zipfile.ZipFile(exp26["zip"]) as zf26:
+                    names26 = set(zf26.namelist())
+                    assert {"osint_dossier_case26_charter.md", "osint_dossier_case26_charter.html", "graph.db"} <= names26, names26
+                    zf26.extract("graph.db", root15 / "unzip26")
+                import sqlite3 as _sq
+                with _sq.connect(str(root15 / "unzip26" / "graph.db")) as zc:
+                    cnt26 = zc.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
+                    assert cnt26 >= 4, cnt26
+
+            # 27. Legacy DB hypothesis_status backfill, collector_runs log, RDAP conflicts, render_js, and connector/reddit ingest
+            legacy_db = root15 / "legacy.db"
+            with _sq.connect(str(legacy_db)) as lc:
+                lc.executescript("""
+                    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    CREATE TABLE entities (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, value TEXT NOT NULL, hop INTEGER NOT NULL, noise_reason TEXT NOT NULL DEFAULT '', attrs_json TEXT NOT NULL DEFAULT '{}', first_seen_utc TEXT NOT NULL, UNIQUE(kind, value));
+                    CREATE TABLE relations (id INTEGER PRIMARY KEY AUTOINCREMENT, src_id INTEGER NOT NULL, dst_id INTEGER NOT NULL, rel_type TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'LEAD', confidence REAL NOT NULL DEFAULT 0.0, critic_decision TEXT NOT NULL DEFAULT '', critic_reason TEXT NOT NULL DEFAULT '', attrs_json TEXT NOT NULL DEFAULT '{}', UNIQUE(src_id, dst_id, rel_type));
+                    CREATE TABLE evidence (id INTEGER PRIMARY KEY AUTOINCREMENT, sha256 TEXT NOT NULL, path TEXT NOT NULL, source_family TEXT NOT NULL, tier TEXT NOT NULL, url TEXT NOT NULL, captured_utc TEXT NOT NULL, relation_id INTEGER, entity_id INTEGER, summary TEXT NOT NULL DEFAULT '');
+                    CREATE TABLE collector_runs (collector TEXT NOT NULL, target TEXT NOT NULL, ts TEXT NOT NULL, summary TEXT NOT NULL, PRIMARY KEY (collector, target));
+                    INSERT INTO entities(kind, value, hop, first_seen_utc) VALUES ('username', 'alice_example', 0, '2024-01-01T00:00:00Z'), ('profile', 'github:alice_example', 1, '2024-01-01T00:00:00Z');
+                    INSERT INTO relations(src_id, dst_id, rel_type, status, confidence) VALUES (1, 2, 'has_profile', 'VERIFIED', 0.95);
+                    INSERT INTO evidence(sha256, path, source_family, tier, url, captured_utc, relation_id) VALUES ('abc123', '.qwm/a.txt', 'gh', 'primary', 'https://github.com/alice_example', '2024-01-01T00:00:00Z', 1), ('def456', '.qwm/b.txt', 'dork', 'secondary', 'https://example.org', '2024-01-01T00:00:00Z', 1);
+                    INSERT INTO collector_runs VALUES ('github', 'alice_example', '2024-01-01T00:00:00Z', 'github ok');
+                """)
+            with OsintGraph(db_path=legacy_db, root=root15, case="legacy") as lg:
+                assert lg.summary()["hypothesis_by_status"]["confirmed"] == 1
+                ldig = build_llm_digest(lg, max_chars=5000)
+                assert "## Confirmed Facts" in ldig and "github:alice_example" in ldig, ldig
+                lexp = export_all(lg, root15 / "reports_leg", root=root15, slug="legacy")
+                lmd = Path(lexp["md"]).read_text(encoding="utf-8")
+                assert "collector:github" in lmd and "github ok" in lmd, lmd
+
+            # Genuine collect_rdap conflict + render_js plumbing
+            with OsintGraph(root=root15, case="case27_rdap") as g27:
+                g27.set_charter(time_range="2020..2025")
+                async def rdap_conflict_fetch(url: str, _headers=None):
+                    return json.dumps({
+                        "ldhName": "example.org",
+                        "events": [{"eventAction": "registration", "eventDate": "2010-01-01T00:00:00Z"}],
+                        "entities": [
+                            {"roles": ["registrant"], "vcardArray": ["vcard", [["fn", {}, "text", "Old Org"]]]},
+                            {"roles": ["registrant"], "vcardArray": ["vcard", [["fn", {}, "text", "New Org"]]]},
+                        ],
+                    }).encode(), 200, {}
+                asyncio.run(collect("rdap", "example.org", g27, None, opsec="semi-passive", root=root15, case="case27_rdap", fetch_fn=rdap_conflict_fetch))
+                rconfs = detect_conflicts(g27)
+                assert {"timeline_outside_range", "infra_ownership_mismatch"} <= {c["reason"] for c in rconfs}, rconfs
+                fp_rjs = asyncio.run(collect("fetch_page", "https://bio.example/p", g27, None, opsec="passive", root=root15, case="case27_rdap", fetch_fn=og_fetch, render_js=True))
+                assert fp_rjs["ok"], fp_rjs
+
+            # 28. Role email filtering, site-logo avatar exclusion, and no standalone LEAD clusters
+            clues28 = _extract_rich_clues("Contact academyonline@appian.com info@example.org alice@example.org", [])
+            assert clues28["emails"] == ["alice@example.org"], clues28["emails"]
+            with OsintGraph(root=root15, case="case28_clean") as g28:
+                g28.set_meta("target", "alice_example")
+                u28, _ = g28.add_entity("username", "alice_example", hop=0)
+                p28_lead, _ = g28.add_entity("profile", "kitchen:alice_example", hop=1, attrs={"url": "https://kitchen.example/alice_example", "display_name": "All recipes"})
+                ev28 = save_evidence(b"lead", source_family="sweep", tier="primary", url="https://kitchen.example/alice_example", root=root15, case="case28_clean")
+                g28.add_relation(u28, p28_lead, "has_profile", evidence_meta=ev28, summary="lead hit")
+                g28.add_entity("media", "https://cdn.example/cc-logo.png", hop=1, attrs={"url": "https://cdn.example/cc-logo.png"})
+                g28.add_entity("media", "https://cdn.example/real_avatar.jpg", hop=1, attrs={"url": "https://cdn.example/real_avatar.jpg"})
+                cls28 = build_actor_clusters(g28)
+                assert all("kitchen:alice_example" not in c["profiles"] for c in cls28), cls28
+                exp28 = export_all(g28, root15 / "reports28", root=root15, slug="case28_clean")
+                md28 = Path(exp28["md"]).read_text(encoding="utf-8")
+                assert "cc-logo.png" not in md28 and "real_avatar.jpg" in md28, md28
+
+            # 29. build_llm_digest surfaces display_name, bio, outbound_links, and @tags
+            with OsintGraph(root=root15, case="case29_ctx") as g29:
+                g29.set_meta("target", "alice_example")
+                g29.add_entity(
+                    "profile", "github:alice_example", hop=1,
+                    attrs={
+                        "display_name": "Alice Example",
+                        "bio": "Security engineer in Berlin @berlin_sec",
+                        "outbound_links": ["https://alice.example.org"],
+                        "tags": ["berlin_sec"],
+                    },
+                )
+                dig29 = build_llm_digest(g29, max_chars=6000)
+                assert "PROFILES & CONTEXT:" in dig29 and "Alice Example" in dig29, dig29
+                assert "Security engineer in Berlin" in dig29 and "@berlin_sec" in dig29 and "https://alice.example.org" in dig29, dig29
 
     print("osint selftest ok")
 

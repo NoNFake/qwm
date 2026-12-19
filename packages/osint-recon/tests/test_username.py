@@ -13,20 +13,18 @@ from osint_recon import (
 
 
 def test_generate_handle_variants_and_extended_manifests() -> None:
-    v_en = generate_handle_variants("Shadd_Di", max_variants=20, depth=2)
+    v_en = generate_handle_variants("Demo_User", max_variants=20, depth=2)
     for expected in (
-        "shadd_di",
-        "shadddi",
-        "shadd.di",
-        "shadd-di",
-        "di_shadd",
-        "dishadd",
-        "di.shadd",
-        "shad",
-        "di_shad",
-        "_shadd_di_",
-        "_di_shadd_",
-        "_di_shad_",
+        "demo_user",
+        "demouser",
+        "demo.user",
+        "demo-user",
+        "user_demo",
+        "userdemo",
+        "user.demo",
+        "demo",
+        "_demo_user_",
+        "_user_demo_",
     ):
         assert expected in v_en, (expected, v_en)
 
@@ -141,12 +139,12 @@ async def test_live_false_positives_and_case_dedupe() -> None:
             return HttpResponse(400, url, {"content-type": "application/json"}, json.dumps({"error": "InvalidRequest"}))
         if url in ("https://pypi.org/user/ghost_logo/", "https://www.npmjs.com/~ghost_logo"):
             return HttpResponse(404, url, {"content-type": "text/html"}, "<html><title>404 Client Challenge?</title></html>")
-        if url.lower() == "https://t.me/shadd_di":
+        if url.lower() == "https://t.me/demo_user":
             return HttpResponse(
                 200,
-                "https://t.me/Shadd_Di",
+                "https://t.me/Demo_User",
                 {"content-type": "text/html"},
-                '<html><meta property="og:title" content="Shadd"><div class="tgme_page_title">Shadd</div></html>',
+                '<html><meta property="og:title" content="Demo"><div class="tgme_page_title">Demo</div></html>',
             )
         return HttpResponse(404, url, {}, "Not Found")
 
@@ -175,17 +173,43 @@ async def test_live_false_positives_and_case_dedupe() -> None:
     c_hn = await scan_username("ghost_text", platforms=["hackernews"], transport=transport)
     assert c_hn[0].status == ProbeStatus.NOT_FOUND
 
-    # Case-insensitive duplicate URL collapse across variants (`shadd_di` vs `shadddi` or mocked same URL)
+    # Case-insensitive duplicate URL collapse across variants (`demo_user` vs `demouser` or mocked same URL)
     from osint_recon.models import ProbeResult
     from osint_recon.vectors.username import _dedupe_probe_results
 
     mans = load_manifests("username", platforms=["telegram"])
     dup_list = [
-        ProbeResult("telegram", "username", "Shadd_Di", ProbeStatus.FOUND, "https://t.me/Shadd_Di/", {"display_name": "S"}),
-        ProbeResult("telegram", "username", "shadd_di", ProbeStatus.FOUND, "https://t.me/shadd_di", {"display_name": "S"}),
+        ProbeResult("telegram", "username", "Demo_User", ProbeStatus.FOUND, "https://t.me/Demo_User/", {"display_name": "S"}),
+        ProbeResult("telegram", "username", "demo_user", ProbeStatus.FOUND, "https://t.me/demo_user", {"display_name": "S"}),
     ]
     deduped = _dedupe_probe_results(dup_list)
     assert len(deduped) == 1 and mans[0].url == "https://t.me/{username}"
 
-    var_tg = await scan_username("Shadd_Di", platforms=["telegram"], include_variants=True, transport=transport)
+    var_tg = await scan_username("Demo_User", platforms=["telegram"], include_variants=True, transport=transport)
     assert sum(1 for r in var_tg if r.status == ProbeStatus.FOUND) == 1
+
+
+async def test_extended_tier_requires_username_and_rejects_generic_pages() -> None:
+    from osint_recon import SiteManifest, execute_manifest_probe
+
+    ext_man = SiteManifest(
+        platform="kitchen_ext",
+        vector="username",
+        tier="extended",
+        category="other",
+        url="https://example.org/u/{username}",
+        response_type="html",
+    )
+
+    async def mock_req(method, url, headers, json_body, form_body, timeout):
+        _ = (method, headers, json_body, form_body, timeout)
+        if "bot_check" in url:
+            return HttpResponse(200, url, {"content-type": "text/html"}, "<html><title>Making sure you're not a bot!</title><body>Verifying your browser</body></html>")
+        if "generic" in url:
+            return HttpResponse(200, url, {"content-type": "text/html"}, "<html><title>All recipes | KitchenAid US</title><body>Welcome</body></html>")
+        return HttpResponse(200, url, {"content-type": "text/html"}, "<html><title>Site</title><body><h1>alice_example</h1></body></html>")
+
+    t = AsyncTransport(request_fn=mock_req)
+    assert (await execute_manifest_probe(ext_man, "bot_check", {"username": "bot_check"}, t)).status == ProbeStatus.NOT_FOUND
+    assert (await execute_manifest_probe(ext_man, "generic", {"username": "generic"}, t)).status == ProbeStatus.NOT_FOUND
+    assert (await execute_manifest_probe(ext_man, "alice_example", {"username": "alice_example"}, t)).status == ProbeStatus.FOUND

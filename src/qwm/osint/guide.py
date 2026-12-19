@@ -3,104 +3,96 @@
 _GUIDE = """\
 qwm OSINT Guide
 ===============
-Interactive, LLM-driven OSINT investigation mode with per-target case isolation
-(.qwm/osint/<slug>/), Chain-of-Custody SHA-256 artifacts, OPSEC tool gating,
-and an adversarial Defense Counsel critic.
+Deterministic multi-wave OSINT/SOCMINT engine with isolated case storage
+(.qwm/osint/<slug>/), SHA-256 Chain-of-Custody evidence, conflict detection,
+and single-call LLM synthesis.
 
-1. Quick Start (copy & run)
+1. QUICKSTART WORKFLOW
+----------------------
+  1) /opsec passive
+  2) /case goal="Verify footprint" object="alice_example" hypothesis="Single operator" time_range="2022..2026" data_types="social,docs,media"
+  3) /osint @Demo_User instagram: demo_alt; threads: demo_alt; city: Berlin
+  4) /pivot <discovered_handle_or_url>
+
+  CLI shortcut:
+    qwm --mode osint --opsec passive --max-hops 2
+    qwm --osint @Demo_User --opsec passive
+
+2. REPL COMMANDS
+----------------
+  /osint <target> [brief]   run Wave 1/2/3 sweep, correlate, synthesize, export dossier
+  /case [k=v ...]           show or set Case Charter (goal, object, hypothesis, time_range, data_types)
+  /pivot <handle_or_url>    targeted mini-sweep (username_enum + social_dork or fetch_page) + re-export
+  /brief [text|clear]       show, append, or clear unverified operator hints in graph.db
+  /opsec [tier]             show or set OPSEC mode (passive | semi-passive | active)
+  /scope <text>             set authorized scope (or /scope - to clear)
+  /dossier [dir]            re-export Markdown, HTML, JSON, GraphML, and ZIP bundle
+  /osint-guide              print this reference
+
+3. PIPELINE & VERIFICATION
+--------------------------
+  Wave 1   Parallel seed sweep: explicit brief handles + permutations across 677
+           manifests (extended tier with soft-404/login/captcha gating), batched
+           social/document/Telegram dorks, phone & email checks, Reddit JSON,
+           and optional key-gated connectors.
+  Wave 2   Auto-pivot bio/social URLs, download real avatars (logo/placeholder
+           assets excluded), compute perceptual dHash, probe new emails/phones.
+  Wave 3   Recursive @tag handle pivot (up to 5 discovered handles) across
+           high-signal platforms and targeted dorks.
+  Correlate  Matches same_avatar (dHash dist <= 4), promotes self-linked profiles,
+             quarantines regional/script homonyms, and detects geo (>100 km),
+             identity, timeline, and RDAP ownership conflicts.
+  Synthesis  Single LLM completion on a compact <= 6 KB Investigation Digest
+             strictly separating Confirmed Facts from Open Questions.
+
+  Status labels:
+    VERIFIED      2+ primary + 1 secondary (or 3 primary for infra) + critic PROMOTE
+    HYPOTHESIS    2+ distinct source_family entries (hypothesis_status=open)
+    LEAD          1 source_family entry (shown in leads table, not Actor Clusters)
+    REFUTED       contradicted / critic REFUTE
+    QUARANTINED   noise_reason=homonym (excluded from primary cluster & geography)
+
+4. SEARCH BACKENDS, SESSIONS & API KEYS
+---------------------------------------
+  Search backend priority:
+    1) QWM_SEARXNG_URL              self-hosted SearXNG JSON endpoint
+    2) BRAVE_API_KEY / SERPER_API_KEY  official search APIs
+    3) HTTP fallbacks               ddg_html -> ddg_lite -> bing -> mojeek -> startpage -> yandex
+    4) Headless Playwright          enabled unless QWM_BROWSER_SEARCH=0 (up to 6 blocked dorks)
+
+  Session cookies (optional):
+    ~/.config/qwm/osint_sessions.json
+    Keys: instagram_sessionid, x_auth_token, linkedin_li_at
+
+  Optional connector keys (gracefully skipped when unset):
+    INTELX_API_KEY              two-step Intelligence X search
+    OPENCORPORATES_API_KEY      OpenCorporates company/officer lookup
+    SECURITYTRAILS_API_KEY      SecurityTrails passive DNS history
+    VT_API_KEY                  VirusTotal passive DNS resolutions
+    SHODAN_API_KEY              enriches zero-key Shodan InternetDB
+    HIBP_API_KEY                Have I Been Pwned breach checks
+    TG_API_ID / TG_API_HASH     optional Telethon phone contact resolver
+
+5. OUTPUTS & RESULT VIEWERS
 ---------------------------
-  # Interactive chat: switch into isolated OSINT case & run autonomous pivot loop
-  qwm
-  > /osint @Shadd_Di
+  Case workspace (preserved by qwm --clean):
+    .qwm/osint/<slug>/graph.db           SQLite WAL graph + FTS5 evidence index
+    .qwm/osint/<slug>/evidence/<sha>.*   immutable raw artifacts (0o600)
 
-  # CLI autonomous OSINT investigation (uses LLM pivoting when QWM_API_KEY is set;
-  # falls back to deterministic passive collectors + dossier export when unset)
-  qwm --osint @Shadd_Di --opsec passive
+  Exported deliverables:
+    reports/osint_dossier_<slug>.md      Markdown dossier + Investigation Log + Chain of Custody
+    reports/osint_dossier_<slug>.html    self-contained HTML report (inline CSS)
+    reports/osint_graph_<slug>.json      full JSON snapshot
+    reports/osint_graph_<slug>.graphml   GraphML 1.0 XML (Gephi / yEd / Cytoscape)
+    reports/osint_case_<slug>.zip        ZIP bundle (reports + consistent graph.db + evidence/)
 
-  # Domain reconnaissance (passive + RDAP/DNS) + interactive follow-ups in REPL
-  qwm --osint example.com --opsec semi-passive --scope "*.example.com"
-
-  # Open interactive OSINT mode directly with hop budget = 2
-  qwm --mode osint --opsec passive --scope "*.example.com" --max-hops 2
-
-2. OPSEC Tiers & Collectors
----------------------------
-  Tier           Target Contact   Model Tools Allowed        Collectors
-  ------------   --------------   ------------------------   ------------------------------------------
-  passive        Zero (3rd-party  osint_collect/graph/       handle_variants, username_enum (38+ core sites +
-                 APIs & platforms critic/dossier, read_file, maigret/sherlock), web_search, social_dork,
-                 only)            search (NO bash/write)     fetch_page (3rd-party), media_probe (dHash +
-                                                             EXIF GEOINT), email_intel (Gravatar/Keybase/
-                                                             GitHub commits/PGP/service checks/holehe),
-                                                             phone_intel (phonenumbers + pivot URLs + dorks),
-                                                             breach_check (HIBP/HudsonRock/pastes), shodan
-                                                             (InternetDB), wayback (+ archive.ph timemap),
-                                                             crtsh, github, gitlab, pgp, git_local, gravatar
-  semi-passive   DNS/RDAP         Same as passive            + rdap, dns
-  active         Direct HTTP      Same + bash (scope-gated)  + http_trackers, direct fetch_page
-
-  PGP automatically queries keys.openpgp.org for emails/keyIDs (with fallback to
-  keyserver.ubuntu.com) and keyserver.ubuntu.com directly for handles.
-  Optional keys: HIBP_API_KEY (for breach_check), SHODAN_API_KEY (enriches shodan InternetDB).
-  Even if bash is enabled in active mode, QWM_OPSEC=passive blocks non-passive hosts.
-
-3. 4-Phase Autonomous Investigative Workflow
---------------------------------------------
-  Inside REPL (`/osint <target>`) or CLI (`qwm --osint <target>`):
-    1) Discovery:   person mode: handle_variants -> username_enum (38+ platforms + maigret/sherlock)
-                    -> social_dork -> github, gitlab, pgp; email_intel & breach_check on emails;
-                    phone_intel on phone numbers;
-                    infra mode: crtsh, wayback (+ archive.ph timemap), shodan (non-CDN IPs), rdap, dns
-    2) Deep Read:   fetch_page reads profiles, t.me/s/<handle> posts, bio-aggregators & search hits;
-                    media_probe computes avatar dHash, extracts EXIF GPS/device anchors, and dossier
-                    generates one-click Yandex/Google Lens/TinEye reverse-image links
-    3) Pivoting:    osint_graph(action="pivots") enforces --max-hops and noise filtering;
-                    links same-person accounts via rel_type="same_actor" / "alias_of"
-    4) Critique:    osint_critic falsifies homonyms/CDNs -> osint_dossier exports reports/
-                    and summarizes Subject Assessment, Contacts, Geography, Social Circle & SHA-256.
-
-  Useful REPL commands: /osint <target>, /opsec <tier>, /scope <text>, /dossier, /osint-guide
-
-4. Proof Standard (Berkeley Protocol)
--------------------------------------
-  Status       Deterministic Graph Rule
-  ----------   ------------------------------------------------------------------
-  LEAD         1 source_family (echoes from same source_family do NOT stack)
-  HYPOTHESIS   2 distinct source_family entries
-  VERIFIED     Critic PROMOTE + 3 distinct primary source_family (infra/domains)
-               OR Critic PROMOTE + 2 primary + 1 secondary (people/accounts/PGP/profile)
-  REFUTED      Critic REFUTE (CDN, shared NS/MX, parked domain, homonym collision)
-
-  Auto-noise entities (Cloudflare/Fastly IPs, 1.1.1.1/8.8.8.8, noreply emails,
-  gmail.com, cloudflare.com) stay in the graph for context but cannot pivot further.
-
-5. Case Isolation & Generated Files
------------------------------------
-  Each target gets its own isolated workspace (no cross-target bleed):
-    .qwm/osint/<slug>/graph.db           SQLite WAL entity/relation/evidence database
-    .qwm/osint/<slug>/evidence/<sha>.*   raw immutable responses (0o600, symlink-safe)
-    reports/osint_dossier_<slug>.md      Markdown dossier with Chain-of-Custody OK/MISMATCH table
-    reports/osint_graph_<slug>.json      full JSON export (meta, summary, entities, relations, evidence)
-    reports/osint_graph_<slug>.graphml   GraphML 1.0 XML for visual graph analysis
-
-6. How to View & Inspect Results
---------------------------------
-  # Read the Markdown dossier
-  less reports/osint_dossier_<slug>.md
-
-  # Filter verified & cross-actor relations from JSON
-  jq '.summary, (.relations[] | select(.status == "VERIFIED" or .rel_type == "same_actor"))' \\
-    reports/osint_graph_<slug>.json
-
-  # Query the SQLite graph directly
-  sqlite3 -header -column .qwm/osint/<slug>/graph.db \\
-    "SELECT id, status, rel_type, printf('%.2f', confidence) AS conf, critic_reason FROM relations;"
-
-  # Visualize pivots & clusters
-  Open reports/osint_graph_<slug>.graphml in Gephi, yEd, Cytoscape, or Maltego.
-
-  # Clean HTTP cache without touching your investigations
-  qwm --clean     (removes .qwm/osint_cache/ and SAST scan files; KEEPS .qwm/osint/<slug>/)
+  Commands to inspect results:
+    less reports/osint_dossier_<slug>.md
+    xdg-open reports/osint_dossier_<slug>.html
+    Open reports/osint_graph_<slug>.graphml in Gephi or yEd
+    sqlite3 -header -column .qwm/osint/<slug>/graph.db "SELECT id, status, hypothesis_status, rel_type FROM relations;"
+    unzip -l reports/osint_case_<slug>.zip
+    qwm --clean   (removes .qwm/osint_cache/ and SAST artifacts; keeps .qwm/osint/<slug>/)
 """
 
 

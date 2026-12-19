@@ -1,5 +1,6 @@
 """SQLite WAL entity/relation graph with hop budget, noise filtering, FTS5 search, and 3-source proof rules."""
 import contextlib
+import hashlib
 import html as _html
 import ipaddress
 import json
@@ -8,6 +9,7 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 DEFAULT_MAX_HOPS = 2
 _PERSON_KINDS = frozenset({"username", "email", "person", "pgp_key", "profile", "phone"})
@@ -52,7 +54,37 @@ def case_slug(target: str) -> str:
     while ".." in s:
         s = s.replace("..", "_")
     s = s.strip("._-")[:64].strip("._-")
-    return s if s and s not in (".", "..") else "default"
+    if not s:
+        s = "case_" + hashlib.sha256(target.strip().lower().encode("utf-8")).hexdigest()[:12]
+    return s if s not in (".", "..") else "default"
+
+
+def detect_target(target: str) -> tuple[str, str, str, str]:
+    """Classify a target into (kind, normalized_value, raw_target, case_slug)."""
+    raw_t = target.strip()
+    slug = case_slug(raw_t)
+    try:
+        return "ip", str(ipaddress.ip_address(raw_t)), raw_t, slug
+    except ValueError:
+        pass
+    if raw_t.startswith(("http://", "https://")):
+        host = (urlsplit(raw_t).hostname or "").lower().rstrip(".")
+        if host:
+            return "domain", host, raw_t, slug
+    if "@" in raw_t and "." in raw_t.split("@", 1)[-1] and not raw_t.startswith("@"):
+        return "email", raw_t.lower(), raw_t, slug
+    if re.fullmatch(r"\+?[\d\s\-()]{7,18}", raw_t):
+        from osint_recon import parse_phone
+
+        pinfo = parse_phone(raw_t)
+        if pinfo.digits and len(pinfo.digits) >= 7:
+            return "phone", pinfo.e164, raw_t, slug
+    p = Path(raw_t).expanduser()
+    if p.is_dir() and (p / ".git").exists():
+        return "repo", str(p.resolve()), raw_t, slug
+    if "." in raw_t and not raw_t.startswith("@") and "/" not in raw_t:
+        return "domain", raw_t.lower().rstrip("."), raw_t, slug
+    return "username", raw_t.lstrip("@").lower() or slug, raw_t, slug
 
 
 def case_dir(case: str | None = None, root: Path | None = None) -> Path:
@@ -144,6 +176,7 @@ CREATE TABLE IF NOT EXISTS relations (
     confidence REAL NOT NULL DEFAULT 0.0,
     critic_decision TEXT NOT NULL DEFAULT '',
     critic_reason TEXT NOT NULL DEFAULT '',
+    hypothesis_status TEXT NOT NULL DEFAULT 'open',
     attrs_json TEXT NOT NULL DEFAULT '{}',
     UNIQUE(src_id, dst_id, rel_type)
 );
@@ -245,6 +278,15 @@ class OsintGraph:
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA busy_timeout=5000")
         self.conn.executescript(_SCHEMA)
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(relations)").fetchall()}
+        if "hypothesis_status" not in cols:
+            self.conn.execute("ALTER TABLE relations ADD COLUMN hypothesis_status TEXT NOT NULL DEFAULT 'open'")
+        self.conn.execute(
+            "UPDATE relations SET hypothesis_status = 'confirmed' WHERE status = 'VERIFIED' AND (hypothesis_status IS NULL OR hypothesis_status = 'open')"
+        )
+        self.conn.execute(
+            "UPDATE relations SET hypothesis_status = 'refuted' WHERE status = 'REFUTED' AND (hypothesis_status IS NULL OR hypothesis_status = 'open')"
+        )
         self.conn.commit()
 
     def __enter__(self) -> "OsintGraph":
@@ -609,7 +651,28 @@ class OsintGraph:
             status = "LEAD"
             conf = max(conf, 0.25 if distinct_total == 1 else 0.1)
 
-        self.conn.execute("UPDATE relations SET status=?, confidence=? WHERE id=?", (status, conf, rel_id))
+        self.conn.execute(
+            "UPDATE relations SET status=?, confidence=?, hypothesis_status=? WHERE id=?",
+            (status, conf, "confirmed" if status == "VERIFIED" else ("refuted" if status == "REFUTED" else "open"), rel_id),
+        )
+        self.conn.commit()
+        return status
+
+    CHARTER_KEYS = ("goal", "object", "hypothesis", "time_range", "data_types")
+
+    def set_charter(self, **fields: str) -> dict[str, str]:
+        for k in self.CHARTER_KEYS:
+            if k in fields and fields[k] is not None:
+                self.set_meta(f"charter_{k}", str(fields[k]).strip())
+        return self.get_charter()
+
+    def get_charter(self) -> dict[str, str]:
+        return {k: v for k in self.CHARTER_KEYS if (v := self.get_meta(f"charter_{k}").strip())}
+
+    def set_hypothesis_status(self, rel_id: int, status: str) -> str:
+        if status not in ("open", "confirmed", "refuted"):
+            raise ValueError(f"invalid hypothesis_status: {status!r}")
+        self.conn.execute("UPDATE relations SET hypothesis_status=? WHERE id=?", (status, rel_id))
         self.conn.commit()
         return status
 
@@ -751,23 +814,67 @@ class OsintGraph:
     def summary(self) -> dict:
         ent_rows = self.conn.execute("SELECT kind, COUNT(*) AS n FROM entities GROUP BY kind ORDER BY kind").fetchall()
         rel_rows = self.conn.execute("SELECT status, COUNT(*) AS n FROM relations GROUP BY status ORDER BY status").fetchall()
+        hyp_rows = self.conn.execute(
+            "SELECT hypothesis_status, COUNT(*) AS n FROM relations GROUP BY hypothesis_status ORDER BY hypothesis_status"
+        ).fetchall()
         noise_n = self.conn.execute("SELECT COUNT(*) AS n FROM entities WHERE noise_reason!=''").fetchone()["n"]
         ev_n = self.conn.execute("SELECT COUNT(DISTINCT sha256) AS n FROM evidence").fetchone()["n"]
+        hyp_map = {"open": 0, "confirmed": 0, "refuted": 0}
+        for r in hyp_rows:
+            hyp_map[str(r["hypothesis_status"])] = int(r["n"])
         return {
             "entities_total": sum(int(r["n"]) for r in ent_rows),
             "entities_by_kind": {str(r["kind"]): int(r["n"]) for r in ent_rows},
             "noise_entities": int(noise_n),
             "relations_total": sum(int(r["n"]) for r in rel_rows),
             "relations_by_status": {str(r["status"]): int(r["n"]) for r in rel_rows},
+            "hypothesis_by_status": hyp_map,
             "evidence_artifacts": int(ev_n),
         }
+
+    def record_snapshot(self) -> dict:
+        """Persist current entity set and return added/removed entities vs the previous snapshot."""
+        current = sorted({f"{e['kind']}:{e['value']}" for e in self.list_entities(limit=10000)})
+        prev_raw = self.get_meta("snapshot")
+        prev: set[str] = set()
+        if prev_raw:
+            try:
+                loaded = json.loads(prev_raw)
+                if isinstance(loaded, list):
+                    prev = {str(x) for x in loaded}
+            except ValueError:
+                prev = set()
+        added = sorted(set(current) - prev) if prev_raw else []
+        removed = sorted(prev - set(current)) if prev_raw else []
+        diff = {"initial": not bool(prev_raw), "added": added, "removed": removed}
+        self.set_meta("snapshot", json.dumps(current, ensure_ascii=False))
+        self.set_meta("last_diff", json.dumps(diff, ensure_ascii=False))
+        return diff
+
+    def get_diff(self) -> dict:
+        raw = self.get_meta("last_diff")
+        if raw:
+            try:
+                loaded = json.loads(raw)
+                if isinstance(loaded, dict):
+                    return {
+                        "initial": bool(loaded.get("initial")),
+                        "added": [str(x) for x in loaded.get("added") or []],
+                        "removed": [str(x) for x in loaded.get("removed") or []],
+                    }
+            except ValueError:
+                pass
+        return {"initial": True, "added": [], "removed": []}
 
     def format_summary(self, limit: int = 20) -> str:
         s = self.summary()
         lines = [
             f"entities={s['entities_total']} (noise={s['noise_entities']}) {s['entities_by_kind']}",
-            f"relations={s['relations_total']} {s['relations_by_status']} · evidence_files={s['evidence_artifacts']}",
+            f"relations={s['relations_total']} {s['relations_by_status']} · hypotheses={s['hypothesis_by_status']} · evidence_files={s['evidence_artifacts']}",
         ]
+        if charter := self.get_charter():
+            c_txt = " | ".join(f"{k}={v}" for k, v in charter.items())
+            lines.append(f"Case Charter: {c_txt}")
         if brief := self.get_meta("operator_brief").strip():
             flat = " ; ".join(ln.strip() for ln in brief.splitlines() if ln.strip())
             lines.append(

@@ -124,40 +124,58 @@ bwrap when available, network disabled, and API keys stripped). Each module has 
 
 OSINT mode
 ----------
-  qwm                                                     chat REPL: run `/osint @handle`
-  qwm --osint-guide                                       print copy-pasteable guide and viewers
-  qwm --osint @Shadd_Di --opsec passive                   autonomous LLM investigation (falls back
-                                                          to deterministic collectors without API key)
+  qwm --mode osint --opsec passive --max-hops 2
+  qwm --osint-guide                                       print terminal-friendly OSINT guide
+  qwm --osint @Demo_User --opsec passive                  run 2/3-wave sweep + synthesis + export
   qwm --osint example.com --opsec semi-passive --scope "*.example.com"
-  qwm --mode osint --opsec passive --scope "*.example.com" --max-hops 2
 
-OSINT mode turns qwm into an interactive, LLM-driven investigator with per-target case isolation
-under `.qwm/osint/<slug>/` (`graph.db` + `evidence/`), following the Intelligence Cycle and
-Berkeley Protocol standards across three enforced OPSEC tiers:
+Interactive workflow:
+  /opsec passive
+  /case goal="Verify footprint" object="alice_example" hypothesis="Single operator" time_range="2022..2026"
+  /osint @Demo_User brief context (handles, city, phone, email)
+  /pivot <discovered_handle_or_url>
 
-  passive        zero direct target contact (handle_variants, username_enum, web_search,
-                 fetch_page on 3rd-party platforms, crtsh, wayback, github, gitlab, pgp,
-                 git_local, gravatar)
+OSINT mode runs a deterministic multi-wave Python pipeline (osint-recon) under per-target
+case isolation (.qwm/osint/<slug>/graph.db + evidence/) followed by a single-call LLM
+synthesis on a compact <= 6 KB Investigation Digest (no multi-turn tool loop):
+
+  Wave 1   extended 677-site username sweep (explicit brief handles prioritized, soft-404
+           and login/captcha gating), batched social/document/Telegram dorks, phone/email
+           checks, zero-key Reddit JSON, and optional key-gated connectors
+  Wave 2   auto-pivot bio/social links, download genuine avatars (logos/placeholders
+           filtered), compute perceptual dHash, probe newly discovered emails/phones
+  Wave 3   recursive @tag handle pivot (top 5 discovered handles) across high-signal
+           platforms and targeted dorks, linked via related_handle edges
+
+Search backends (in priority order):
+  QWM_SEARXNG_URL -> BRAVE_API_KEY / SERPER_API_KEY -> HTTP fallbacks (ddg_html, ddg_lite,
+  bing, mojeek, startpage, yandex) -> headless Playwright (disable with QWM_BROWSER_SEARCH=0).
+
+Optional session cookies and connector keys:
+  ~/.config/qwm/osint_sessions.json   instagram_sessionid, x_auth_token, linkedin_li_at
+  INTELX_API_KEY                      two-step Intelligence X search
+  OPENCORPORATES_API_KEY              OpenCorporates company/officer lookup
+  SECURITYTRAILS_API_KEY / VT_API_KEY passive DNS history
+  SHODAN_API_KEY / HIBP_API_KEY       Shodan enrichment / breach checks
+  TG_API_ID / TG_API_HASH             optional Telethon phone contact resolver
+
+OPSEC tiers:
+  passive        zero direct target contact (3rd-party APIs/platforms only)
   semi-passive   adds standard public lookups (rdap, dns)
   active         adds direct HTTP inspection (http_trackers, direct fetch_page) and bash
                  strictly inside --scope
 
-In passive and semi-passive modes, `bash`, `write_file`, and `replace` are removed from the
-model's tool schemas altogether (only OSINT tools plus read-only `read_file`/`search` remain), and
-`QWM_OPSEC=passive` also blocks non-passive network hosts in `tools.run`.
+In passive and semi-passive modes, bash, write_file, and replace are removed from the
+model's tool schemas altogether. Every artifact is saved immutable under
+.qwm/osint/<slug>/evidence/<sha256>.* (0o600), and deterministic checks detect geo
+(>100 km), identity, timeline, and RDAP ownership conflicts while quarantining homonyms.
 
-Every collector stores raw immutable artifacts in `.qwm/osint/<slug>/evidence/<sha256>.*` (0o600),
-normalizes `@handle` selectors (preserving raw aliases), records entities/relations in SQLite WAL
-(`.qwm/osint/<slug>/graph.db`) within `--max-hops`, filters CDN/shared-infra/public-mail/noreply
-noise (`detect_noise`), and lets the model read extracted profiles, search snippets, and web pages
-(`fetch_page`) to pivot on secondary anchors and link cross-platform accounts (`same_actor`).
-Relation status is computed deterministically by distinct `source_family`:
-`LEAD` (1 source), `HYPOTHESIS` (2 sources), `VERIFIED` (critic `PROMOTE` + 3 primary sources
-for infrastructure, or 2 primary + 1 secondary for accounts/people), or `REFUTED`.
-
-Deliverables are exported per case to `reports/osint_dossier_<slug>.md` (with SHA-256
-Chain-of-Custody checks), `reports/osint_graph_<slug>.json`, and `reports/osint_graph_<slug>.graphml`
-(for Gephi/Maltego/Obsidian).
+Deliverables are exported per case to:
+  reports/osint_dossier_<slug>.md      Markdown dossier, Investigation Log, Chain of Custody
+  reports/osint_dossier_<slug>.html    self-contained HTML report (inline CSS)
+  reports/osint_graph_<slug>.json      full JSON snapshot
+  reports/osint_graph_<slug>.graphml   GraphML 1.0 XML (Gephi / yEd / Cytoscape)
+  reports/osint_case_<slug>.zip        ZIP bundle with WAL-checkpointed graph.db and evidence/
 
 Config files
 ------------
