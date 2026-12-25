@@ -10,10 +10,35 @@ import re
 from typing import Any
 from urllib.parse import urlsplit
 
-from .connectors import query_intelx, query_opencorporates, query_passive_dns, search_reddit_json
+from .connectors import (
+    query_hudsonrock_username,
+    query_intelx,
+    query_opencorporates,
+    query_passive_dns,
+    search_reddit_json,
+)
 from .extractors import HtmlDocument
+from .filters import (
+    CORP_NOISE_EMAIL_DOMAINS as _CORP_NOISE_EMAIL_DOMAINS,
+)
+from .filters import (
+    PLACEHOLDER_AVATAR_TOKENS as _PLACEHOLDER_AVATAR_TOKENS,
+)
+from .filters import (
+    RESERVED_ROUTE_HANDLES as _RESERVED_ROUTE_HANDLES,
+)
+from .filters import (
+    ROLE_EMAIL_LOCAL_PREFIXES as _ROLE_EMAIL_LOCAL_PREFIXES,
+)
+from .filters import (
+    SOCIAL_OR_BIO_HOSTS as _SOCIAL_OR_BIO_HOSTS,
+)
+from .filters import (
+    is_junk_url,
+    is_valid_pivot_url,
+)
 from .models import DorkQuery, ProbeResult, ProbeStatus
-from .search.dorks import build_document_dorks, build_telegram_post_dorks
+from .search.dorks import build_document_dorks, build_telegram_post_dorks, build_web_dorks
 from .search.engine import detect_input_type, search_dorks
 from .transport import AsyncTransport
 from .vectors.email import scan_email
@@ -23,47 +48,13 @@ from .vectors.username import generate_handle_variants, scan_username
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}")
 _PHONE_RE = re.compile(r"\+\d[\d\s().-]{6,18}\d")
 _MENTION_RE = re.compile(r"(?<![\w.])@([A-Za-z0-9_]{3,32})\b")
-_PLACEHOLDER_AVATAR_TOKENS = (
-    "logo", "slogan", "og-default", "og_", "meta-image", "banner",
-    "share-explore", "favicon", "default_profile", "t_logo",
-    "telegram.jpg", "default_avatar", "placeholder", "no_avatar",
-)
 _HIGH_SIGNAL_PLATFORMS: list[str] = [
     "instagram", "threads", "telegram", "tiktok", "x", "vk",
     "github", "pinterest", "spotify", "linktree", "taplink", "beacons",
 ]
-_SOCIAL_OR_BIO_HOSTS = frozenset(
-    {
-        "instagram.com", "threads.net", "threads.com", "t.me", "x.com", "twitter.com",
-        "tiktok.com", "linktr.ee", "taplink.cc", "beacons.ai", "carrd.co",
-        "github.com", "gitlab.com", "vk.com", "youtube.com",
-    }
-)
-_ROLE_EMAIL_LOCAL_PREFIXES = frozenset(
-    {
-        "academyonline", "info", "support", "noreply", "no-reply", "admin",
-        "contact", "help", "press", "sales", "privacy", "legal", "security", "abuse",
-    }
-)
 _EXPLICIT_PLATFORM_HANDLE_RE = re.compile(
     r"\b(?:instagram|threads|telegram|tg|x|twitter|tiktok|github|gitlab|vk|youtube|linkedin)\s*:\s*@?([A-Za-z0-9_.-]{3,39})",
     re.IGNORECASE,
-)
-
-_RESERVED_ROUTE_HANDLES = frozenset(
-    {
-        "share", "intent", "home", "explore", "search", "login", "signup", "register", "watch",
-        "reel", "reels", "stories", "status", "privacy", "terms", "tos", "help", "support", "about",
-        "blog", "market", "marketplace", "workshop", "discussions", "habr_eng", "tagged",
-        "followers", "following", "channel", "media", "replies", "embed",
-        "joinchat", "addstickers", "proxy", "iv", "static", "cdn",
-    }
-)
-_CORP_NOISE_EMAIL_DOMAINS = frozenset(
-    {
-        "duckduckgo.com", "startpage.com", "bing.com", "microsoft.com", "google.com",
-        "reddit.com", "instagram.com", "threads.net", "tiktok.com", "x.com", "twitter.com", "vk.com", "telegram.org",
-    }
 )
 
 
@@ -104,6 +95,24 @@ def dhash_distance(h1: str, h2: str) -> int | None:
         return (int(h1.split(":", 1)[1], 16) ^ int(h2.split(":", 1)[1], 16)).bit_count()
     except ValueError:
         return None
+
+
+def is_flat_dhash(dhash_hex: str) -> bool:
+    """Return True when a 64-bit dHash is near-constant / solid color (e.g. 0x0000..., 0xffff..., 8080808000808080)."""
+    raw = (dhash_hex or "").strip().lower()
+    if raw.startswith("dhash:"):
+        raw = raw.split(":", 1)[1]
+    if not raw:
+        return False
+    try:
+        val = int(raw, 16)
+        b = bytes.fromhex(raw.zfill(16)) if len(raw) <= 16 else b""
+    except ValueError:
+        return False
+    pc = val.bit_count()
+    if pc <= 2 or pc >= 62:
+        return True
+    return len(b) == 8 and (all(x in (0x00, 0x80) for x in b) or all(x in (0x00, 0x01) for x in b))
 
 
 def is_placeholder_avatar(url: str) -> bool:
@@ -172,49 +181,55 @@ def _extract_seeds(target: str, brief: str, *, max_variants: int = 8) -> dict[st
 def _compute_search_status(dorks: list[ProbeResult]) -> str:
     if not dorks:
         return "no_dorks"
+    total = len(dorks)
+    with_hits = 0
+    empty = 0
+    failed = 0
     sources: set[str] = set()
+    api_used: set[str] = set()
+    api_blocked = False
     rate_limited = 0
     for dr in dorks:
+        hits = (dr.extracted or {}).get("hits") or []
+        err_s = str(dr.error or "")
+        if "searxng_blocked" in err_s:
+            api_blocked = True
+        if err_s.startswith("api_ok:"):
+            api_used.add(err_s.split(":", 1)[1].strip())
         if dr.status in (ProbeStatus.RATE_LIMITED, ProbeStatus.WAF_BLOCKED):
             rate_limited += 1
-        for h in (dr.extracted or {}).get("hits") or []:
-            if isinstance(h, dict) and h.get("source"):
-                sources.add(str(h["source"]))
-    for api_src in ("searxng", "brave", "serper"):
-        if api_src in sources:
-            return f"{api_src}_ok"
+            failed += 1
+        elif dr.status == ProbeStatus.ERROR:
+            failed += 1
+        elif hits:
+            with_hits += 1
+            for h in hits:
+                if isinstance(h, dict) and h.get("source"):
+                    sources.add(str(h["source"]))
+        else:
+            empty += 1
+    detail = f"({with_hits}/{total} hits, {empty} empty, {failed} failed)"
+    prefix = "searxng_blocked -> " if api_blocked else ""
+    for api_src in ("serper", "brave", "searxng"):
+        if api_src in sources or api_src in api_used:
+            return f"{prefix}{api_src}_ok {detail}"
     if sources:
-        return "html_fallback_ok"
+        return f"{prefix}html_fallback_ok {detail}"
     if rate_limited:
-        return "html_fallback_rate_limited"
-    return "html_fallback_empty"
+        return f"{prefix}html_fallback_rate_limited {detail}"
+    return f"{prefix}html_fallback_empty {detail}"
 
 
 def _build_dorks(seeds: dict[str, Any]) -> list[DorkQuery]:
-    """Build a small fixed set of batched dorks (search engines throttle, so keep the fan-out bounded)."""
-    out: list[DorkQuery] = []
-    handles = seeds["handles"][:3]
-    if handles:
-        hq = " OR ".join(f'"{h}"' for h in handles)
-        out.append(
-            DorkQuery.from_query(
-                "social",
-                f"({hq}) (site:instagram.com OR site:x.com OR site:tiktok.com OR site:threads.net OR site:t.me OR site:github.com)",
-            )
-        )
-        out.append(
-            DorkQuery.from_query(
-                "bio",
-                f"({hq}) (site:linktr.ee OR site:taplink.cc OR site:beacons.ai OR site:carrd.co)",
-            )
-        )
-        if seeds["locations"]:
-            lq = " OR ".join(f'"{x}"' for x in seeds["locations"][:3])
-            out.append(DorkQuery.from_query("geo", f"({hq}) ({lq})"))
+    """Build exact quoted web-wide, platform, phone, Name+Geo, document, and Telegram dorks."""
+    out = build_web_dorks(
+        handles=seeds.get("handles"),
+        names=seeds.get("names"),
+        phones=seeds.get("phones"),
+        locations=seeds.get("locations"),
+    )
     for em in seeds["emails"][:2]:
         out.append(DorkQuery.from_query("email", f'"{em}"'))
-    for ph in seeds["phones"][:2]:
-        out.append(DorkQuery.from_query("phone", f'"{ph}"'))
     doc_sels = [*(seeds["handles"][:3]), *(seeds["names"][:2]), *(seeds["emails"][:2]), *(seeds["phones"][:2])]
     out.extend(build_document_dorks(doc_sels))
     out.extend(build_telegram_post_dorks(seeds["handles"][:4] or doc_sels))
@@ -252,12 +267,14 @@ async def investigate_case(
     transport: AsyncTransport | None = None,
     max_variants: int = 8,
     max_dork_results: int = 10,
-    tier: str = "extended",
+    tier: str = "core",
+    extended: bool = False,
     render_js: bool = False,
     tg_resolver=None,
     progress=None,
 ) -> dict[str, Any]:
     """Run deterministic 2-wave OSINT/SOCMINT recon with compact batched dorks and public-only auto-pivots."""
+    eff_tier = "extended" if (extended or tier == "extended") else "core"
     def _emit(msg: str) -> None:
         if progress is not None:
             progress(msg)
@@ -285,7 +302,7 @@ async def investigate_case(
         async with asyncio.TaskGroup() as tg:
             u_tasks = [
                 tg.create_task(
-                    scan_username(h, tier=tier if i < 2 else "core", include_variants=False, transport=t, progress=progress)
+                    scan_username(h, tier=eff_tier if i < 2 else "core", include_variants=False, transport=t, progress=progress)
                 )
                 for i, h in enumerate(handles[:4])
             ]
@@ -295,6 +312,7 @@ async def investigate_case(
             _tg_fn = tg_resolver or resolve_telegram_contact
             tg_tasks = [tg.create_task(_tg_fn(p)) for p in seeds["phones"][:2]]
             reddit_task = tg.create_task(search_reddit_json(target.strip().lstrip("@"), t))
+            hr_task = tg.create_task(query_hudsonrock_username(handles[0] if handles else target.strip().lstrip("@"), t))
             intelx_task = tg.create_task(query_intelx(target.strip().lstrip("@"), t))
             oc_task = tg.create_task(query_opencorporates(" ".join(seeds["names"]) or target.strip(), t))
             pdns_task = tg.create_task(query_passive_dns(target.strip(), t)) if "." in target and "@" not in target else None
@@ -306,7 +324,9 @@ async def investigate_case(
         email_runs = [et.result() for et in e_tasks]
         tg_contacts = [r for r in (tt.result() for tt in tg_tasks) if r]
         reddit_hits = reddit_task.result()
+        hr_res = hr_task.result()
         connectors = {
+            "hudsonrock": hr_res,
             "intelx": intelx_task.result(),
             "opencorporates": oc_task.result(),
             "passive_dns": pdns_task.result() if pdns_task is not None else {"platform": "passive_dns", "status": "skipped_no_key", "records": []},
@@ -324,8 +344,44 @@ async def investigate_case(
         wave2_urls: list[str] = []
         seen_urls: set[str] = {pr.url.rstrip("/").lower() for pr in found_profiles if pr.url}
         discovered_emails: set[str] = set(seeds["emails"])
+        discovered_emails.update(str(e).lower() for e in (hr_res.get("emails") or []) if "@" in str(e))
         discovered_phones: set[str] = set(seeds["phones"])
         discovered_handles: set[str] = set()
+
+        # Keep explicit brief platform:handle pairs as tracked LEAD profiles even on login walls.
+        found_keys = {(pr.platform.lower(), pr.selector.lstrip("@").lower()) for pr in found_profiles}
+        _explicit_url_tpl = {
+            "instagram": "https://www.instagram.com/{h}/",
+            "threads": "https://www.threads.net/@{h}",
+            "telegram": "https://t.me/{h}",
+            "tg": "https://t.me/{h}",
+            "x": "https://x.com/{h}",
+            "twitter": "https://x.com/{h}",
+            "tiktok": "https://www.tiktok.com/@{h}",
+            "github": "https://github.com/{h}",
+            "gitlab": "https://gitlab.com/{h}",
+            "vk": "https://vk.com/{h}",
+        }
+        for m_plat, m_handle in re.findall(
+            r"\b(instagram|threads|telegram|tg|x|twitter|tiktok|github|gitlab|vk)\s*:\s*@?([A-Za-z0-9_.-]{3,39})",
+            brief,
+            flags=re.IGNORECASE,
+        ):
+            pl = m_plat.lower()
+            hl = m_handle.lower()
+            norm_pl = "telegram" if pl == "tg" else ("x" if pl == "twitter" else pl)
+            if hl not in _RESERVED_ROUTE_HANDLES and (norm_pl, hl) not in found_keys and norm_pl in _explicit_url_tpl:
+                found_keys.add((norm_pl, hl))
+                found_profiles.append(
+                    ProbeResult(
+                        platform=norm_pl,
+                        vector="username",
+                        selector=hl,
+                        status=ProbeStatus.FOUND,
+                        url=_explicit_url_tpl[norm_pl].format(h=hl),
+                        extracted={"source": "operator_brief", "display_name": f"@{hl} ({norm_pl}, brief lead)"},
+                    )
+                )
 
         for pr in found_profiles:
             ex = pr.extracted or {}
@@ -341,7 +397,15 @@ async def investigate_case(
                 urls_here = val if isinstance(val, list) else ([val] if isinstance(val, str) else [])
                 for u in urls_here:
                     su = str(u).strip()
-                    if su.startswith(("http://", "https://")) and su.rstrip("/").lower() not in seen_urls:
+                    if (
+                        (not is_junk_url(su) if lk_key in ("blog", "website_url") else is_valid_pivot_url(su))
+                        and su.rstrip("/").lower() not in seen_urls
+                    ):
+                        src_host = (urlsplit(pr.url).hostname or "").lower().removeprefix("www.")
+                        src_stem = src_host.split(".", 1)[0]
+                        dst_path = (urlsplit(su).path or "").strip("/").split("/", 1)[0].lstrip("@").lower()
+                        if src_stem and len(src_stem) >= 4 and dst_path == src_stem:
+                            continue
                         seen_urls.add(su.rstrip("/").lower())
                         wave2_urls.append(su)
 
@@ -396,7 +460,7 @@ async def investigate_case(
                 avatar_urls.append(("telegram", tg_un or str(tgc.get("user_id") or "tg"), tg_av))
 
         if max_hops >= 2:
-            w2_total = len(wave2_urls[:8]) + len(avatar_urls[:12])
+            w2_total = len(wave2_urls[:10]) + len(avatar_urls[:12])
             w2_done = 0
 
             async def _fetch_page_w2(u: str) -> None:
@@ -425,17 +489,43 @@ async def investigate_case(
                         )
                 w2_done += 1
                 _emit(f"wave 2: {w2_done}/{w2_total} · {urlsplit(u).hostname or u}")
-                if render_js:
+                _spa_hosts = ("dot.cards", "linktr.ee", "taplink.cc", "beacons.ai", "instagram.com", "threads.net", "threads.com", "tiktok.com")
+                u_host = (urlsplit(u).hostname or "").lower().removeprefix("www.")
+                last_fp = fetched_pages[-1] if (fetched_pages and fetched_pages[-1].get("url") == u) else None
+                needs_spa_render = (
+                    opsec != "strict_offline"
+                    and any(u_host == sh or u_host.endswith(f".{sh}") for sh in _spa_hosts)
+                    and (not last_fp or (not last_fp.get("links") and len(str(last_fp.get("text") or "")) < 120))
+                )
+                if render_js or needs_spa_render:
                     with contextlib.suppress(Exception):
                         from playwright.async_api import async_playwright
 
                         async with async_playwright() as pw:
                             browser = await pw.chromium.launch(headless=True)
                             try:
-                                page = await browser.new_page()
-                                await page.goto(u, wait_until="networkidle", timeout=15000)
-                                shot = await page.screenshot(full_page=True)
-                                screenshots.append({"url": u, "png_bytes": shot})
+                                ctx = await browser.new_context()
+                                page = await ctx.new_page()
+                                await page.goto(u, wait_until="domcontentloaded", timeout=15000)
+                                html_r = await page.content()
+                                if html_r:
+                                    doc_r = HtmlDocument.parse(html_r, max_chars=3000)
+                                    blob_r = f"{doc_r.title}\n{doc_r.visible_text[:3000]}"
+                                    discovered_emails.update(_clean_emails(blob_r))
+                                    discovered_phones.update(_clean_phones(blob_r))
+                                    for m in _MENTION_RE.findall(blob_r):
+                                        mh = m.lower()
+                                        if mh not in _RESERVED_ROUTE_HANDLES and mh not in handles:
+                                            discovered_handles.add(mh)
+                                    if last_fp:
+                                        last_fp["title"] = doc_r.title or last_fp["title"]
+                                        last_fp["text"] = doc_r.visible_text[:2000]
+                                        last_fp["links"] = doc_r.links[:15]
+                                    else:
+                                        fetched_pages.append({"url": u, "title": doc_r.title, "text": doc_r.visible_text[:2000], "links": doc_r.links[:15]})
+                                if render_js:
+                                    shot = await page.screenshot(full_page=True)
+                                    screenshots.append({"url": u, "png_bytes": shot})
                             finally:
                                 await browser.close()
 
@@ -445,7 +535,14 @@ async def investigate_case(
                     w2_done += 1
                     return
                 with contextlib.suppress(Exception):
-                    resp = await t.request("GET", av_url)
+                    parsed_av = urlsplit(av_url)
+                    referer = f"{parsed_av.scheme}://{parsed_av.netloc}/" if parsed_av.scheme and parsed_av.netloc else ""
+                    hdrs = {
+                        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                    }
+                    if referer:
+                        hdrs["Referer"] = referer
+                    resp = await t.request("GET", av_url, headers=hdrs)
                     if resp.status_code == 200 and resp.content and (dh := compute_dhash(resp.content)):
                         avatars.append({"platform": plat, "selector": sel, "url": av_url, "dhash": dh})
                 w2_done += 1
@@ -454,12 +551,12 @@ async def investigate_case(
             new_emails = sorted(discovered_emails - set(seeds["emails"]))[:2]
             new_phones = sorted(discovered_phones - set(seeds["phones"]))[:2]
             _emit(
-                f"wave 2: fetching {len(wave2_urls[:8])} bio/social URLs, {len(avatar_urls[:12])} avatars, "
+                f"wave 2: fetching {len(wave2_urls[:10])} bio/social URLs, {len(avatar_urls[:12])} avatars, "
                 f"{len(new_emails)} new emails, {len(new_phones)} new phones..."
             )
 
             async with asyncio.TaskGroup() as w2_tg:
-                for u in wave2_urls[:8]:
+                for u in wave2_urls[:10]:
                     w2_tg.create_task(_fetch_page_w2(u))
                 for plat, sel, av_url in avatar_urls[:12]:
                     w2_tg.create_task(_fetch_av(plat, sel, av_url))

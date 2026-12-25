@@ -23,7 +23,7 @@ async def test_cli_json_and_text_modes() -> None:
                 {"content-type": "text/html"},
                 '<html><meta property="og:title" content="Alice"><div class="tgme_page_title">Alice</div></html>',
             )
-        if "html.duckduckgo.com" in url:
+        if "lite.duckduckgo.com" in url:
             return HttpResponse(
                 200,
                 url,

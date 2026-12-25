@@ -103,6 +103,52 @@ async def query_passive_dns(domain: str, transport: AsyncTransport) -> dict[str,
     return {"platform": "passive_dns", "status": "ok" if records else "empty", "records": records}
 
 
+async def query_hudsonrock_username(handle: str, transport: AsyncTransport) -> dict[str, Any]:
+    """Zero-key HudsonRock Cavalier OSINT lookup for username exposure signals."""
+    h = handle.strip().lstrip("@")
+    if not h:
+        return {"platform": "hudsonrock", "status": "empty", "records": [], "emails": [], "domains": []}
+    try:
+        url = f"https://cavalier.hudsonrock.com/api/json/v2/osint-tools/search-by-username?username={quote(h)}"
+        resp = await transport.request("GET", url, headers={"Accept": "application/json"})
+        if resp.status_code >= 400:
+            return {"platform": "hudsonrock", "status": "error", "records": [], "emails": [], "domains": [], "error": f"HTTP {resp.status_code}"}
+        data = json.loads(resp.text or "{}")
+        stealers = list(data.get("stealers") or []) if isinstance(data, dict) else []
+        emails: list[str] = []
+        domains: list[str] = []
+        records: list[dict[str, Any]] = []
+        for row in stealers[:15]:
+            if not isinstance(row, dict):
+                continue
+            for key in ("email", "username"):
+                val = str(row.get(key) or "").strip().lower()
+                if "@" in val and val not in emails:
+                    emails.append(val)
+            for dom in row.get("top_logins") or []:
+                d = str(dom).strip().lower()
+                if d and d not in domains:
+                    domains.append(d)
+            records.append(
+                {
+                    "date_compromised": str(row.get("date_compromised") or ""),
+                    "computer_name": str(row.get("computer_name") or ""),
+                    "operating_system": str(row.get("operating_system") or ""),
+                    "total_corporate_services": row.get("total_corporate_services", 0),
+                    "total_user_services": row.get("total_user_services", 0),
+                }
+            )
+        return {
+            "platform": "hudsonrock",
+            "status": "ok" if records else "empty",
+            "records": records,
+            "emails": emails[:20],
+            "domains": domains[:20],
+        }
+    except Exception as exc:  # noqa: BLE001 - isolate optional connector failure
+        return {"platform": "hudsonrock", "status": "error", "records": [], "emails": [], "domains": [], "error": str(exc)}
+
+
 async def search_reddit_json(query: str, transport: AsyncTransport, *, limit: int = 10) -> list[dict[str, str]]:
     """Zero-key direct public Reddit JSON search."""
     q = query.strip()

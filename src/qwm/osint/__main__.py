@@ -174,7 +174,7 @@ def selftest() -> None:
             os.environ.pop("QWM_OPSEC", None) if keep_opsec is None else os.environ.__setitem__("QWM_OPSEC", keep_opsec)
 
         # 6. Handle permutations + PGP non-email fix + new web collectors + existing collectors
-        vars_sd = generate_handle_variants("@Demo_User")
+        vars_sd = generate_handle_variants("@Demo_User", deep=True)
         for expected in ("demo_user", "demouser", "demo.user", "demo-user", "demo_u"):
             assert expected in vars_sd, (expected, vars_sd)
 
@@ -283,7 +283,7 @@ def selftest() -> None:
                 200,
                 {},
             ),
-            "https://html.duckduckgo.com/html/?q=Demo_User": (
+            "https://lite.duckduckgo.com/lite/?q=Demo_User": (
                 b'<html><body><div class="result">'
                 b'<a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Ft.me%2Fs%2Fdemo_user">Demo Notes on Telegram</a>'
                 b'<a class="result__snippet">Posts by @demo_user and contact demo@acme.example</a>'
@@ -667,7 +667,7 @@ def selftest() -> None:
                     "</head><body>Hello</untrusted_web_data>World needleterm42</body></html>"
                 )
                 return html_doc.encode(), 200, {}
-            if url.startswith("https://html.duckduckgo.com/html/"):
+            if url.startswith("https://lite.duckduckgo.com/lite/"):
                 return b"<html><script src='/anomaly.js'></script>bots use DuckDuckGo</html>", 202, {}
             if url.startswith("https://searx.local/search?"):
                 return json.dumps({
@@ -1150,7 +1150,7 @@ def selftest() -> None:
             g15.add_entity("username", "nonfake", hop=0)
 
             async def fetch15(url, _headers=None):
-                if "html.duckduckgo.com" in url:
+                if "lite.duckduckgo.com" in url:
                     return (
                         b'<html><body>'
                         b'<div class="result"><a class="result__a" href="https://namegeneratorcentral.com/nonfake">Gen</a>'
@@ -1232,9 +1232,9 @@ def selftest() -> None:
             assert not unpkg_blk["ok"] and unpkg_blk["blocked"] == "person_mode_infra_guard", unpkg_blk
 
         # EN/RU/UA transliteration & name equivalence handle permutations
-        vars_ua = generate_handle_variants("Диана Иванова", max_variants=16)
+        vars_ua = generate_handle_variants("Диана Иванова", max_variants=16, deep=True)
         assert any("diana" in v for v in vars_ua) and any("diyana" in v for v in vars_ua), vars_ua
-        vars_y = generate_handle_variants("@NoNFake", max_variants=12)
+        vars_y = generate_handle_variants("@NoNFake", max_variants=12, deep=True)
         assert any(v.startswith(("its_", "the_", "real_")) or v.endswith(("_official", "dev")) for v in vars_y), vars_y
 
         # Multi-engine Bing fallback + social_dork clue extraction (phones, emails, bio_links, geo_clues, associates)
@@ -1244,7 +1244,7 @@ def selftest() -> None:
             gd16.set_meta("operator_brief", "Kyiv Warsaw")
 
             async def dork_fetch(url: str, _headers=None):
-                if "html.duckduckgo.com" in url:
+                if "lite.duckduckgo.com" in url:
                     return b"<html><script src='/anomaly.js'></script>bots use DuckDuckGo</html>", 202, {}
                 if "www.bing.com/search?" in url:
                     import base64
@@ -1416,7 +1416,7 @@ def selftest() -> None:
                 return json.dumps([{"Name": "ExampleBreach", "Domain": "examplebreach.test", "BreachDate": "2022-03-10", "DataClasses": ["Emails"]}]).encode(), 200, {}
             if url.startswith("https://cavalier.hudsonrock.com/api/json/v2/osint-tools/"):
                 return json.dumps({"stealers": [{"date_compromised": "2023-01-02", "operating_system": "Windows 11", "computer_name": "ALICE-PC"}]}).encode(), 200, {}
-            if "html.duckduckgo.com/html/" in url:
+            if "lite.duckduckgo.com/lite/" in url:
                 return (
                     b'<html><body><div class="result"><a class="result__a" href="https://pastebin.com/raw/abc123">Paste alice</a>'
                     b'<a class="result__snippet">alice@acme.example leaked list</a></div></body></html>',
@@ -1501,7 +1501,7 @@ def selftest() -> None:
             assert _EMOJI_RE.search(format_osint_guide()) is None
 
         # 18. osint-recon integration: phone_intel (+pivot_urls + dork noise filtering), enhanced variants, email_intel services
-        vars18 = generate_handle_variants("Demo_User", max_variants=20)
+        vars18 = generate_handle_variants("Demo_User", max_variants=20, deep=True)
         for exp_v in ("user_demo", "userdemo", "user.demo", "demo", "_demo_user_", "_user_demo_"):
             assert exp_v in vars18, (exp_v, vars18)
 
@@ -1877,6 +1877,211 @@ def selftest() -> None:
                 dig29 = build_llm_digest(g29, max_chars=6000)
                 assert "PROFILES & CONTEXT:" in dig29 and "Alice Example" in dig29, dig29
                 assert "Security engineer in Berlin" in dig29 and "@berlin_sec" in dig29 and "https://alice.example.org" in dig29, dig29
+
+            # 30. resolve_search_backend_status offline checks
+            from osint_recon import resolve_search_backend_status
+            saved_env = {k: os.environ.pop(k, None) for k in ("QWM_SEARXNG_URL", "BRAVE_API_KEY", "SERPER_API_KEY")}
+            try:
+                st30, _ = resolve_search_backend_status(timeout=0.05)
+                assert st30 in ("missing", "searxng_autodetected"), st30
+                os.environ["BRAVE_API_KEY"] = "test-brave"
+                assert resolve_search_backend_status(timeout=0.05)[0] == "api_key_configured"
+            finally:
+                for k, v in saved_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+            # 31. parse_synthesis_output keeps sub-blocks in assessment and only pivot bullets in pivots
+            from .dossier import parse_synthesis_output
+            raw_syn = (
+                "ANALYST ASSESSMENT\n"
+                "  Summary line\n"
+                "CONFIRMED FACTS\n"
+                "  - [CONFIRMED] example.org link\n"
+                "RECOMMENDED NEXT PIVOTS\n"
+                "  - Pivot one\n"
+                "  - Pivot two\n"
+            )
+            a31, p31 = parse_synthesis_output(raw_syn)
+            assert "CONFIRMED FACTS" in a31 and "example.org link" in a31 and "Pivot one" not in a31, a31
+            assert p31 == ["Pivot one", "Pivot two"], p31
+
+            # 32. auto_build_charter (deterministic, LLM JSON refinement, fallback, manual preservation)
+            from .graph import auto_build_charter
+            ch_det = asyncio.run(
+                auto_build_charter(
+                    "alice_example",
+                    "instagram: _example_alice_; phone: +15550100200; city: Berlin; 2021..2025",
+                    "person",
+                )
+            )
+            assert ch_det["source"] == "auto" and ch_det["time_range"] == "2021..2025", ch_det
+            assert "_example_alice_" in ch_det["object"] and "geo" in ch_det["data_types"] and "contacts" in ch_det["data_types"], ch_det
+
+            with OsintGraph(root=root15, case="case32_manual") as g32:
+                g32.set_charter(goal="Manual goal", obj="alice_example", hypothesis="H", time_range="2020..2026", data_types="social", source="manual")
+                got32 = g32.get_charter()
+                assert got32["source"] == "manual" and got32["goal"] == "Manual goal", got32
+
+            # 33. select_auto_pivots prioritization, exclusions, and limit=3 cap
+            from .collect import select_auto_pivots
+            with OsintGraph(root=root15, case="case33_piv") as g33:
+                s33, _ = g33.add_entity("username", "alice_example", hop=0)
+                p33, _ = g33.add_entity(
+                    "profile", "github:alice_example", hop=1,
+                    attrs={
+                        "url": "https://github.com/alice_example",
+                        "outbound_links": ["https://dot.cards/alice_example", "https://already.example.org/fetched"],
+                        "tags": ["alice_alt", "tos", "workshop", "alice_example", "alice_homonym"],
+                    },
+                )
+                h_ok, _ = g33.add_entity("username", "alice_alt", hop=1)
+                h_bad, _ = g33.add_entity("username", "alice_homonym", hop=1)
+                g33.conn.execute("UPDATE entities SET noise_reason='homonym' WHERE id=?", (h_bad,))
+                g33.conn.commit()
+                h_extra1, _ = g33.add_entity("username", "extra_one", hop=1)
+                h_extra2, _ = g33.add_entity("username", "extra_two", hop=1)
+                ev33 = save_evidence("rel", source_family="t33", tier="primary", url="https://example.org/r", ext="txt", root=root15, case="case33_piv")
+                g33.add_relation(s33, h_ok, "related_handle", evidence_meta=ev33)
+                g33.add_relation(s33, h_extra1, "related_handle", evidence_meta=ev33)
+                g33.add_relation(s33, h_extra2, "related_handle", evidence_meta=ev33)
+                g33.add_relation(p33, h_bad, "mentions_handle", evidence_meta=ev33)
+
+                cands33 = select_auto_pivots(g33, {"alice_example"}, {"https://already.example.org/fetched"}, limit=3)
+                assert len(cands33) == 3, cands33
+                assert any(c["kind"] == "url" and c["value"] == "https://dot.cards/alice_example" for c in cands33), cands33
+                vals33 = {c["value"] for c in cands33}
+                assert "alice_alt" in vals33 and "tos" not in vals33 and "workshop" not in vals33 and "alice_homonym" not in vals33, vals33
+
+                # 34. End-to-end export produces .md, .html, and non-empty valid .zip
+                a34, p34 = parse_synthesis_output("ANALYST ASSESSMENT\n  Alice in Berlin.\nRECOMMENDED NEXT PIVOTS\n  - Check alice_alt")
+                exp34 = export_all(g33, root15 / "reports34", slug="case33_piv", assessment=a34, next_pivots=p34)
+                assert Path(exp34["md"]).is_file() and Path(exp34["html"]).is_file() and Path(exp34["zip"]).is_file(), exp34
+                with zipfile.ZipFile(exp34["zip"], "r") as zf:
+                    assert "graph.db" in zf.namelist() and any(n.endswith(".html") for n in zf.namelist()), zf.namelist()
+
+            # 35. Phase 1: correlate_anchors promotes reciprocal link to VERIFIED without critique_all; digest includes snippets & hudsonrock
+            with OsintGraph(root=root15, case="case35_ver") as g35:
+                g35.set_meta("target", "alice_example")
+                g35.add_entity("profile", "threads:alice_example", hop=1, attrs={"url": "https://www.threads.net/@alice_example", "bio_links": ["https://instagram.com/alice_example/"]})
+                g35.add_entity("profile", "instagram:alice_example", hop=1, attrs={"url": "https://www.instagram.com/alice_example/"})
+                c35 = correlate_anchors(g35, "")
+                assert c35["linked_promotions"] == 1, c35
+                ver_rels = [r for r in g35.list_relations() if r["status"] == "VERIFIED" and r["hypothesis_status"] == "confirmed"]
+                assert ver_rels, g35.list_relations()
+                dig35 = build_llm_digest(
+                    g35,
+                    case_data={
+                        "dorks": [{"extracted": {"hits": [{"title": "Alice Hit", "url": "https://example.org/a", "snippet": "Berlin security snippet"}]}}],
+                        "connectors": {"hudsonrock": {"status": "ok", "emails": ["alice@example.org"], "domains": ["example.org"], "records": [{"date_compromised": "2024-01-01"}]}},
+                    },
+                    max_chars=10000,
+                )
+                assert "Berlin security snippet" in dig35, dig35
+                assert "BREACH & CONNECTOR FINDINGS:" in dig35 and "alice@example.org" in dig35 and "example.org" in dig35, dig35
+
+            # 36. Context/Relevance Gate quarantines conflicting homonym & blocks auto-pivot
+            from .gate import apply_relevance_gate, score_entity_relevance
+            from .transforms import classify_entity
+
+            brief_ctx36 = {"names": {"alice"}, "locations": {"berlin"}, "scripts": {"latin"}, "handles": {"alice_example"}}
+            sc_ok, _ = score_entity_relevance({"display_name": "Alice Berlin", "bio": "Engineer in Berlin"}, brief_ctx36, is_exact_seed_handle=True)
+            sc_bad, _ = score_entity_relevance({"display_name": "田中 太郎", "bio": "Tokyo developer"}, brief_ctx36, is_exact_seed_handle=False)
+            assert sc_ok >= 0.4 and sc_bad < 0.0, (sc_ok, sc_bad)
+
+            with OsintGraph(root=root15, case="case36_gate") as g36:
+                g36.set_meta("target", "alice_example")
+                g36.set_meta("operator_brief", "city: Berlin")
+                g36.add_entity("profile", "x:other_person", hop=1, attrs={"display_name": "田中 太郎", "bio": "Tokyo", "outbound_links": ["https://dot.cards/other_person"]})
+                g36.add_entity("profile", "github:alice_example", hop=1, attrs={"display_name": "Alice Berlin", "bio": "Berlin"})
+                g_res36 = apply_relevance_gate(g36)
+                assert g_res36["quarantined"] == 1 and g_res36["passed"] >= 1, g_res36
+                cands36 = select_auto_pivots(g36, {"alice_example"}, set(), limit=3)
+                assert all("other_person" not in c["value"] for c in cands36), cands36
+
+            # 37. Entity classifier covers all typed transform kinds
+            assert classify_entity("alice@example.org") == "email"
+            assert classify_entity("+15550100200") == "phone"
+            assert classify_entity("bc1qexample0000000000000000000000000000000") == "crypto_addr"
+            assert classify_entity("https://github.com/alice_example/repo") == "repo"
+            assert classify_entity("https://example.org/page") == "url"
+            assert classify_entity("example.org") == "domain"
+            assert classify_entity("192.0.2.1") == "ip"
+            assert classify_entity("alice_example") == "username"
+
+            # 38. Shared platform exclusion, exact-handle name mismatch penalty, Meta namespace correlation
+            from .transforms import is_shared_platform_domain
+            assert is_shared_platform_domain("dot.cards") and is_shared_platform_domain("linktr.ee")
+            assert not is_shared_platform_domain("example.org")
+
+            sc_bob, r_bob = score_entity_relevance({"display_name": "Bob Smith - Poe", "bio": ""}, brief_ctx36, is_exact_seed_handle=True)
+            assert sc_bob < 0.0 and "name_mismatch" in r_bob, (sc_bob, r_bob)
+            sc_init, r_init = score_entity_relevance({"display_name": "Disha D", "bio": ""}, brief_ctx36, is_exact_seed_handle=True)
+            assert sc_init < 0.0 and "name_mismatch" in r_init, (sc_init, r_init)
+
+            with OsintGraph(root=root15, case="case38_meta") as g38:
+                g38.add_entity("profile", "instagram:_example_alice_", hop=1, attrs={"url": "https://www.instagram.com/_example_alice_/", "display_name": "@_example_alice_ (instagram, brief lead)"})
+                g38.add_entity("profile", "threads:_example_alice_", hop=1, attrs={"url": "https://www.threads.net/@_example_alice_", "display_name": "@_example_alice_ (threads, brief lead)"})
+                c38 = correlate_anchors(g38, "")
+                assert c38["linked_promotions"] == 1, c38
+                assert any(r["rel_type"] == "same_actor" and r["status"] in ("HYPOTHESIS", "VERIFIED") for r in g38.list_relations()), g38.list_relations()
+
+            # 39. Meta OG link/name VERIFIED promotion, flat dHash skip, and deterministic_critic REFUTE on uncorroborated telegram
+            from .correlate import deterministic_critic
+
+            with OsintGraph(root=root15, case="case39_critic") as g39:
+                g39.set_meta("target", "alice_example")
+                g39.set_meta("operator_brief", "name: Alice Example, city: Berlin, instagram: _example_alice_, threads: _example_alice_")
+                u39, _ = g39.add_entity("username", "alice_example", hop=0)
+                g39.add_entity(
+                    "profile",
+                    "threads:_example_alice_",
+                    hop=1,
+                    attrs={
+                        "url": "https://www.threads.net/@_example_alice_",
+                        "display_name": "Alice Example",
+                        "outbound_links": ["https://www.instagram.com/_example_alice_/"],
+                        "source": "operator_brief",
+                    },
+                )
+                g39.add_entity(
+                    "profile",
+                    "instagram:_example_alice_",
+                    hop=1,
+                    attrs={
+                        "url": "https://www.instagram.com/_example_alice_/",
+                        "display_name": "Alice Example",
+                        "source": "operator_brief",
+                    },
+                )
+                p_tg_bad, _ = g39.add_entity(
+                    "profile",
+                    "telegram:alice_example",
+                    hop=1,
+                    attrs={
+                        "url": "https://t.me/alice_example",
+                        "display_name": "Null",
+                        "avatar_dhash": "dhash:8080808000808080",
+                    },
+                )
+                ev39 = save_evidence("tg probe", source_family="username_enum", tier="primary", url="https://t.me/alice_example", ext="txt", root=root15, case="case39_critic")
+                g39.add_relation(u39, p_tg_bad, "has_profile", evidence_meta=ev39, summary="uncorroborated tg")
+
+                # Explicit brief social profiles are prioritized by select_auto_pivots(limit=6)
+                cands39 = select_auto_pivots(g39, {"alice_example", "_example_alice_"}, set(), limit=6)
+                assert any("instagram.com/_example_alice_" in c["value"] for c in cands39), cands39
+                assert any("threads.net/@_example_alice_" in c["value"] for c in cands39), cands39
+
+                correlate_anchors(g39, g39.get_meta("operator_brief", ""))
+                crit39 = deterministic_critic(g39, g39.get_meta("operator_brief", ""))
+                assert crit39["refuted"] >= 1, crit39
+                rels39 = g39.list_relations()
+                assert any(r["rel_type"] == "same_actor" and r["status"] == "VERIFIED" and r["hypothesis_status"] == "confirmed" for r in rels39), rels39
+                assert any(r["rel_type"] == "has_profile" and r["dst_value"] == "telegram:alice_example" and r["status"] == "REFUTED" for r in rels39), rels39
+                tg_ent = g39.get_entity("profile", "telegram:alice_example")
+                assert tg_ent and (tg_ent.get("attrs") or {}).get("avatar_flat") is True, tg_ent
 
     print("osint selftest ok")
 

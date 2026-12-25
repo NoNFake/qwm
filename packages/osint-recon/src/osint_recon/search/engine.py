@@ -175,42 +175,13 @@ class _BingParser(_ResultParser):
             self._cap = ""
 
 
-class _MojeekParser(_ResultParser):
-    source = "mojeek"
-    link_tokens = ("title", "ob")
-    snippet_tokens = ("s",)
-    snippet_tags = ("p",)
-
-
-class _StartpageParser(_ResultParser):
-    source = "startpage"
-    link_tokens = ("result-link", "w-gl__result-title")
-    snippet_tokens = ("w-gl__description",)
-    snippet_tags = ("p",)
-
-
-class _YandexParser(_ResultParser):
-    source = "yandex"
-    link_tokens = ("OrganicTitle-Link", "Link_theme_normal", "serp-item__title-link")
-    snippet_tokens = ("OrganicTextContentSpan", "OrganicTextDescription", "TextContainer")
-    snippet_tags = ("span", "div", "p")
-
-
 _BACKENDS: dict[str, tuple[str, type[HTMLParser]]] = {
-    "ddg_html": ("https://html.duckduckgo.com/html/?q={q}", _DdgHtmlParser),
     "ddg_lite": ("https://lite.duckduckgo.com/lite/?q={q}", _DdgHtmlParser),
     "bing": ("https://www.bing.com/search?q={q}", _BingParser),
-    "mojeek": ("https://www.mojeek.com/search?q={q}", _MojeekParser),
-    "startpage": ("https://www.startpage.com/sp/search?query={q}", _StartpageParser),
-    "yandex": ("https://yandex.com/search/?text={q}", _YandexParser),
 }
 _PAGE_URL_SUFFIX = {
-    "ddg_html": lambda page: f"s={page * 30}",
     "ddg_lite": lambda page: f"s={page * 30}",
     "bing": lambda page: f"first={1 + page * 10}",
-    "mojeek": lambda page: f"s={page * 10}",
-    "startpage": lambda page: f"start={page * 10}",
-    "yandex": lambda page: f"p={page}",
 }
 
 
@@ -239,7 +210,9 @@ def _extract_query_constraints(query: str) -> tuple[list[str], list[str], list[s
         if d.strip("*.")
     ]
     stripped = _SEARCH_OP_RE.sub(" ", query)
+    inurl_terms = [m.strip().lower() for m in re.findall(r"\binurl:([A-Za-z0-9_.-]+)", query, re.IGNORECASE) if m.strip()]
     quoted_terms = [q.strip().lower() for q in re.findall(r'"([^"]+)"', stripped) if q.strip()]
+    quoted_terms.extend(t for t in inurl_terms if t not in quoted_terms)
     unquoted = re.sub(r'"[^"]+"', " ", stripped)
 
     digit_seqs: list[str] = []
@@ -251,9 +224,10 @@ def _extract_query_constraints(query: str) -> tuple[list[str], list[str], list[s
             digit_seqs.append(digs)
             if len(digs) >= 9:
                 digit_seqs.append(digs[-7:])
-        for tok in re.findall(r"[A-Za-z0-9_.@+-]{3,}", term.lower()):
-            if tok not in _QUERY_STOPWORDS and not tok.isdigit():
-                tokens.append(tok)
+        if "_" not in term and "." not in term:
+            for tok in re.findall(r"[A-Za-z0-9_.@+-]{3,}", term.lower()):
+                if tok not in _QUERY_STOPWORDS and not tok.isdigit():
+                    tokens.append(tok)
 
     for raw_tok in re.findall(r"[A-Za-z0-9_.@+-]{3,}", unquoted.lower()):
         if raw_tok in _QUERY_STOPWORDS:
@@ -274,14 +248,28 @@ def _extract_query_constraints(query: str) -> tuple[list[str], list[str], list[s
     )
 
 
+_NOISE_URL_SUBSTRINGS = (
+    "instagram.com/popular/",
+    "picuki.",
+    "imginn.",
+    "dumpor.",
+    "inflact.",
+    "names.org",
+    "babynames.com",
+    "behindthename.com",
+    "zhihu.com",
+)
+
+
 def filter_relevant_hits(query: str, hits: list[SearchHit]) -> list[SearchHit]:
-    """Filter out unmatched SERP fallback hits (e.g., generic bing.com pages) against query tokens and site: filters."""
+    """Filter out SEO/aggregator noise and unmatched SERP fallback hits against query tokens and site: filters."""
     site_domains, quoted_terms, digit_seqs, tokens = _extract_query_constraints(query)
-    if not site_domains and not quoted_terms and not digit_seqs and not tokens:
-        return list(hits)
 
     kept: list[SearchHit] = []
     for hit in hits:
+        url_low = (hit.url or "").lower()
+        if any(bad in url_low for bad in _NOISE_URL_SUBSTRINGS):
+            continue
         if site_domains:
             host = (urlsplit(hit.url).hostname or "").lower().removeprefix("www.")
             if not host or not any(host == d or host.endswith(f".{d}") for d in site_domains):
@@ -292,14 +280,12 @@ def filter_relevant_hits(query: str, hits: list[SearchHit]) -> list[SearchHit]:
             continue
 
         hay = f"{hit.url} {hit.title} {hit.snippet}".lower()
-        hay_compact = re.sub(r"[\s().-]+", "", hay)
         hay_digits = re.sub(r"\D+", "", hay)
 
-        matched = (
-            any(d in hay_compact or d in hay_digits for d in digit_seqs)
-            or any(q in hay or q.replace(" ", "") in hay_compact for q in quoted_terms)
-            or any(tok in hay or tok in hay_compact for tok in tokens)
-        )
+        if quoted_terms or digit_seqs:
+            matched = any(d in hay_digits for d in digit_seqs) or any(q in hay for q in quoted_terms)
+        else:
+            matched = any(tok in hay for tok in tokens)
         if matched:
             kept.append(hit)
     return kept
@@ -333,12 +319,12 @@ class SearchEngine:
         self,
         transport: AsyncTransport,
         *,
-        backends: tuple[str, ...] = ("ddg_html", "ddg_lite", "bing", "mojeek", "startpage", "yandex"),
+        backends: tuple[str, ...] = ("ddg_lite", "bing"),
         min_interval: float = 0.5,
         breaker: CircuitBreaker | None = None,
     ) -> None:
         self.transport = transport
-        self.backends = tuple(b for b in backends if b in _BACKENDS) or ("ddg_html", "ddg_lite", "bing", "mojeek", "startpage", "yandex")
+        self.backends = tuple(b for b in backends if b in _BACKENDS) or ("ddg_lite", "bing")
         self._rotator = cycle(self.backends)
         self.min_interval = max(0.0, float(min_interval))
         self.breaker = breaker or CircuitBreaker(threshold=5, cooldown=5.0)
@@ -369,8 +355,15 @@ class SearchEngine:
         pages: int = 1,
     ) -> tuple[list[SearchHit], ProbeStatus, str | None]:
         """Run one query across API backends first, then rotated HTML backends (with optional pagination)."""
-        if not backend and (api_hits := await self._api_cascade(query, max_results, platform=platform)):
-            return api_hits, ProbeStatus.FOUND, None
+        if not backend:
+            api_hits, api_ok, api_name = await self._api_cascade(query, max_results, platform=platform)
+            if api_ok:
+                blk_note = f"{self._last_api_blocked}->{api_name}" if getattr(self, "_last_api_blocked", None) and self._last_api_blocked != f"{api_name}_blocked" else f"api_ok:{api_name}"
+                return (
+                    (api_hits, ProbeStatus.FOUND, blk_note if getattr(self, "_last_api_blocked", None) else None)
+                    if api_hits
+                    else ([], ProbeStatus.NOT_FOUND, blk_note)
+                )
 
         ordered = [backend] if (backend and backend in _BACKENDS) else [next(self._rotator) for _ in self.backends]
         last_status = ProbeStatus.NOT_FOUND
@@ -432,10 +425,17 @@ class SearchEngine:
             last_status = saw_block
         return [], last_status, last_err
 
-    async def _api_cascade(self, query: str, max_results: int, *, platform: str = "") -> list[SearchHit]:
+    async def _api_cascade(
+        self, query: str, max_results: int, *, platform: str = "",
+    ) -> tuple[list[SearchHit], bool, str | None]:
+        """Try configured API backends; return (hits, api_ok, backend_name)."""
+        self._last_api_blocked: str | None = None
         if searx := os.environ.get("QWM_SEARXNG_URL", "").strip():
             with contextlib.suppress(Exception):
-                resp = await self.transport.request("GET", f"{searx.rstrip('/')}/search?q={quote(query)}&format=json")
+                resp = await self.transport.request(
+                    "GET",
+                    f"{searx.rstrip('/')}/search?q={quote(query)}&format=json",
+                )
                 if resp.status_code < 400:
                     data = json.loads(resp.text or "{}")
                     hits = [
@@ -449,8 +449,9 @@ class SearchEngine:
                         for r in (data.get("results") or [])
                         if isinstance(r, dict) and str(r.get("url") or "").startswith(("http://", "https://"))
                     ]
-                    if hits:
-                        return hits[:max_results]
+                    if hits or not (data.get("unresponsive_engines") or []):
+                        return hits[:max_results], True, "searxng"
+                    self._last_api_blocked = "searxng_blocked"
         if brave := os.environ.get("BRAVE_API_KEY", "").strip():
             with contextlib.suppress(Exception):
                 resp = await self.transport.request(
@@ -471,8 +472,7 @@ class SearchEngine:
                         for r in ((data.get("web") or {}).get("results") or [])
                         if isinstance(r, dict) and str(r.get("url") or "").startswith(("http://", "https://"))
                     ]
-                    if hits:
-                        return hits[:max_results]
+                    return hits[:max_results], True, "brave"
         if serper := os.environ.get("SERPER_API_KEY", "").strip():
             with contextlib.suppress(Exception):
                 resp = await self.transport.request(
@@ -494,9 +494,8 @@ class SearchEngine:
                         for r in (data.get("organic") or [])
                         if isinstance(r, dict) and str(r.get("link") or "").startswith(("http://", "https://"))
                     ]
-                    if hits:
-                        return hits[:max_results]
-        return []
+                    return hits[:max_results], True, "serper"
+        return [], False, None
 
 
 _browser_search_fn = None
@@ -523,8 +522,8 @@ async def _browser_search_fallback(
                 page = await browser.new_page()
                 for dq in batch:
                     for tmpl, parser_cls in (
-                        ("https://www.startpage.com/sp/search?query={q}", _StartpageParser),
-                        ("https://html.duckduckgo.com/html/?q={q}", _DdgHtmlParser),
+                        ("https://lite.duckduckgo.com/lite/?q={q}", _DdgHtmlParser),
+                        ("https://www.bing.com/search?q={q}", _BingParser),
                     ):
                         with contextlib.suppress(Exception):
                             await page.goto(tmpl.format(q=quote(dq.query)), wait_until="domcontentloaded", timeout=15000)
@@ -546,7 +545,7 @@ async def search_dorks(
     transport: AsyncTransport | None = None,
     max_results: int = 10,
     config: TransportConfig | None = None,
-    backends: tuple[str, ...] = ("ddg_html", "ddg_lite", "bing", "mojeek", "startpage", "yandex"),
+    backends: tuple[str, ...] = ("ddg_lite", "bing"),
     pages: int = 1,
 ) -> list[ProbeResult]:
     """Execute DorkQuery or raw query strings asynchronously and return unified ProbeResult items."""
@@ -658,6 +657,32 @@ def extract_domains_from_hits(hits: list[SearchHit]) -> list[str]:
             if not any(sk in dom for sk in _SKIP_DOMAINS):
                 found.add(dom)
     return sorted(found)
+
+
+def resolve_search_backend_status(timeout: float = 1.0) -> tuple[str, str | None]:
+    """Check configured or local SearXNG search backend health."""
+    from urllib.request import urlopen
+
+    def _ping_searx(base: str) -> bool:
+        try:
+            with urlopen(f"{base.rstrip('/')}/search?q=ping&format=json", timeout=timeout) as resp:
+                if getattr(resp, "status", 200) < 400:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    return isinstance(data, dict)
+        except Exception:  # noqa: BLE001 - best-effort local health probe
+            return False
+        return False
+
+    env_sx = os.environ.get("QWM_SEARXNG_URL", "").strip()
+    if env_sx:
+        return ("searxng_ok", env_sx) if _ping_searx(env_sx) else ("searxng_unreachable", env_sx)
+    if os.environ.get("BRAVE_API_KEY", "").strip() or os.environ.get("SERPER_API_KEY", "").strip():
+        return ("api_key_configured", None)
+    local_sx = "http://127.0.0.1:8888"
+    if _ping_searx(local_sx):
+        os.environ["QWM_SEARXNG_URL"] = local_sx
+        return ("searxng_autodetected", local_sx)
+    return ("missing", None)
 
 
 def extract_usernames_from_email(email: str) -> list[str]:

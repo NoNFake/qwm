@@ -200,6 +200,125 @@ def build_telegram_post_dorks(selectors: list[str]) -> list[DorkQuery]:
     return [DorkQuery.from_query("TelegramPosts", f"site:t.me/s/ {or_expr}")]
 
 
+def expand_phone_dork_variants(phone: str) -> list[str]:
+    """Generate human-written phone formats (E.164, digits, local, spaced, hyphenated) for web dorks."""
+    import re as _re
+
+    raw = (phone or "").strip()
+    digits = _re.sub(r"\D+", "", raw)
+    if len(digits) < 7:
+        return [raw] if raw else []
+    variants: list[str] = [f"+{digits}", digits]
+    nat = digits[-10:] if len(digits) >= 10 else digits
+    if len(nat) == 10:
+        variants.extend([
+            nat,
+            f"0{nat[-9:]}" if len(digits) >= 11 and digits[-10] != "0" else nat,
+            f"{nat[:3]} {nat[3:6]} {nat[6:]}",
+            f"{nat[:3]}-{nat[3:6]}-{nat[6:]}",
+            f"{nat[:3]} {nat[3:6]} {nat[6:8]} {nat[8:]}",
+            f"{nat[:3]}-{nat[3:6]}-{nat[6:8]}-{nat[8:]}",
+        ])
+    elif len(nat) >= 7:
+        variants.extend([f"{nat[:3]} {nat[3:]}", f"{nat[:3]}-{nat[3:]}"])
+    return list(dict.fromkeys(v for v in variants if v))
+
+
+def build_web_dorks(
+    handles: list[str] | None = None,
+    names: list[str] | None = None,
+    phones: list[str] | None = None,
+    locations: list[str] | None = None,
+) -> list[DorkQuery]:
+    """Build exact quoted, inurl:/intext:, platform, phone-variant, and Name+Geo dorks."""
+    dorks: list[DorkQuery] = []
+    seen_q: set[str] = set()
+
+    def _add(source: str, query: str) -> None:
+        key = query.strip().lower()
+        if key and key not in seen_q:
+            seen_q.add(key)
+            dorks.append(DorkQuery.from_query(source, query.strip()))
+
+    uniq_handles = [h.strip().lstrip("@") for h in dict.fromkeys(handles or []) if h.strip().lstrip("@")]
+    uniq_names = [n.strip() for n in dict.fromkeys(names or []) if n.strip()]
+    uniq_phones = [p.strip() for p in dict.fromkeys(phones or []) if p.strip()]
+    uniq_locs = [loc.strip() for loc in dict.fromkeys(locations or []) if loc.strip()]
+
+    # 1. Broad web-wide exact quoted handle dorks + inurl:/intext: for _/. handles.
+    for h in uniq_handles[:6]:
+        _add("General Web", f'"{h}"')
+        if "_" in h or "." in h:
+            _add("HandleInUrl", f"inurl:{h}")
+            _add("HandleInText", f'intext:"{h}"')
+
+    # 2. Platform-targeted exact & inurl: dorks across top handle variants.
+    if uniq_handles:
+        h0_raw = uniq_handles[0]
+        for h_plat in uniq_handles[:2]:
+            if "_" in h_plat or "." in h_plat:
+                _add("InstagramInUrl", f"site:instagram.com inurl:{h_plat}")
+                _add("ThreadsInUrl", f"site:threads.net inurl:{h_plat}")
+                _add("TelegramInUrl", f"site:t.me inurl:{h_plat}")
+                _add("TikTokInUrl", f"site:tiktok.com inurl:{h_plat}")
+        _add("HandleContacts", f'"{h0_raw}" (gmail OR email OR telegram OR instagram)')
+
+        top_h = uniq_handles[:4]
+        h_expr = "(" + " OR ".join(f'"{h}"' for h in top_h) + ")" if len(top_h) > 1 else f'"{top_h[0]}"'
+        platform_groups = [
+            ("Instagram", "site:instagram.com"),
+            ("Threads", "(site:threads.net OR site:threads.com)"),
+            ("Telegram", "(site:t.me OR site:t.me/s)"),
+            ("TikTok", "site:tiktok.com"),
+            ("Twitter/X", "(site:x.com OR site:twitter.com)"),
+            ("VK", "site:vk.com"),
+            ("Pinterest", "site:pinterest.com"),
+            ("YouTube", "site:youtube.com"),
+            ("SoundCloud", "site:soundcloud.com"),
+            ("Steam", "site:steamcommunity.com"),
+            ("Reddit", "site:reddit.com"),
+            ("BioAggregators", "(site:linktr.ee OR site:taplink.cc OR site:beacons.ai OR site:carrd.co)"),
+        ]
+        for label, site_expr in platform_groups:
+            _add(label, f"{h_expr} {site_expr}")
+
+        # 2b. Dedicated Email & Contact Discovery Dorks (even when no email is in brief).
+        primary_h = f'"{h0_raw}"'
+        _add(
+            "EmailHunt",
+            f'{primary_h} ("@gmail.com" OR "@ukr.net" OR "@i.ua" OR "@proton.me" OR "@icloud.com" OR "@yahoo.com" OR "@outlook.com" OR "email" OR "mail" OR "почта")',
+        )
+        _add(
+            "DevPastes",
+            f"{primary_h} (site:github.com OR site:gitlab.com OR site:gravatar.com OR site:keybase.io OR site:pastebin.com OR site:telegra.ph)",
+        )
+
+    # 3. Phone exact-format dorks (concise OR pairs across human-written variants).
+    if uniq_phones:
+        expanded: list[str] = []
+        for p in uniq_phones[:2]:
+            expanded.extend(expand_phone_dork_variants(p))
+        expanded = list(dict.fromkeys(expanded))[:6]
+        for i in range(0, len(expanded), 2):
+            pair = expanded[i : i + 2]
+            pair_q = " OR ".join(f'"{v}"' for v in pair)
+            _add("Phone Web", pair_q)
+        p_expr = "(" + " OR ".join(f'"{p}"' for p in expanded[:4]) + ")"
+        _add("Phone Messengers", f"{p_expr} (telegram OR viber OR whatsapp OR marketplace)")
+
+    # 4. Name + Geo exact dorks & handle + location dorks.
+    if uniq_names and uniq_locs:
+        n_expr = "(" + " OR ".join(f'"{n}"' for n in uniq_names[:4]) + ")"
+        l_expr = "(" + " OR ".join(f'"{loc}"' for loc in uniq_locs[:4]) + ")"
+        _add("Name+Geo", f"{n_expr} AND {l_expr}")
+    if uniq_handles and uniq_locs:
+        h0 = f'"{uniq_handles[0]}"'
+        l_expr = "(" + " OR ".join(f'"{loc}"' for loc in uniq_locs[:4]) + ")"
+        _add("Handle+Geo", f"{h0} {l_expr}")
+
+    return dorks
+
+
 def build_full_dorks(
     names: list[str] | None = None,
     emails: list[str] | None = None,

@@ -163,9 +163,14 @@ async def scan_phone(
             "country": info.country,
             "carrier": info.carrier,
             "line_type": info.line_type,
+            "timezone": info.timezones[0] if info.timezones else "",
             "timezones": info.timezones,
             "variants": info.variants,
             "pivot_urls": info.pivot_urls,
+            "passive_previews": {
+                k: {"url": u, "status": "lead_unverified"}
+                for k, u in info.pivot_urls.items()
+            },
         },
         error=None if info.valid else f"invalid or unparseable phone number: {phone!r}",
     )

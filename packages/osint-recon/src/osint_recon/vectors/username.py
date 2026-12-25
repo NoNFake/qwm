@@ -51,8 +51,14 @@ def _collapse_doubled_consonants(tok: str) -> str:
     return re.sub(r"([bcdfghjklmnpqrstvwxyz])\1+", r"\1", tok)
 
 
-def generate_handle_variants(handle: str, *, max_variants: int = 20, depth: int = 1) -> list[str]:
-    """Generate username permutations (separators, CamelCase splits, transliterations, reversals, collapsed consonants, affixes)."""
+def generate_handle_variants(
+    handle: str,
+    *,
+    max_variants: int = 20,
+    depth: int = 1,
+    deep: bool = False,
+) -> list[str]:
+    """Generate username permutations; conservative by default (deep=False) to prevent homonym noise."""
     stripped = handle.strip().lstrip("@")
     if not stripped:
         return []
@@ -81,42 +87,41 @@ def generate_handle_variants(handle: str, *, max_variants: int = 20, depth: int 
     cands: list[str] = []
     if not has_cyr:
         cands.append(stripped.lower())
-    cands.append(joined)
     if len(tokens) >= 2:
         for sep in ("_", ".", "-"):
             cands.append(sep.join(tokens))
-        cands.append(f"{tokens[0]}_{tokens[-1][0]}")
-        cands.append(f"{tokens[0]}{tokens[-1][0]}")
-        for idx, forms in enumerate(alts):
-            for f in forms[1:]:
-                swapped = list(tokens[: len(alts)])
-                if idx < len(swapped):
-                    swapped[idx] = f
-                    cands.append("_".join(swapped))
-                    cands.append("".join(swapped))
-        if len(tokens) == 2:
-            cands.append(f"{tokens[1]}_{tokens[0]}")
-            cands.append(f"{tokens[1]}{tokens[0]}")
-            cands.append(f"{tokens[1]}.{tokens[0]}")
-        collapsed = [_collapse_doubled_consonants(t) for t in tokens]
-        if collapsed != tokens:
-            for orig_t, col_t in zip(tokens, collapsed):
-                if col_t != orig_t and len(col_t) >= 3:
-                    cands.append(col_t)
-            cands.append("_".join(collapsed))
-            cands.append("".join(collapsed))
-            if len(collapsed) == 2:
-                cands.append(f"{collapsed[1]}_{collapsed[0]}")
-                cands.append(f"{collapsed[1]}{collapsed[0]}")
-                cands.append(f"{collapsed[1]}.{collapsed[0]}")
         cands.append(f"_{'_'.join(tokens)}_")
-        if len(tokens) == 2:
-            cands.append(f"_{tokens[1]}_{tokens[0]}_")
-        if collapsed != tokens and len(collapsed) == 2:
-            cands.append(f"_{collapsed[1]}_{collapsed[0]}_")
-            cands.append(f"_{collapsed[0]}_{collapsed[1]}_")
-        if len(tokens[0]) >= 4:
-            cands.append(tokens[0])
+        if deep:
+            cands.append(joined)
+            cands.append(f"{tokens[0]}_{tokens[-1][0]}")
+            cands.append(f"{tokens[0]}{tokens[-1][0]}")
+            for idx, forms in enumerate(alts):
+                for f in forms[1:]:
+                    swapped = list(tokens[: len(alts)])
+                    if idx < len(swapped):
+                        swapped[idx] = f
+                        cands.append("_".join(swapped))
+                        cands.append("".join(swapped))
+            if len(tokens) == 2:
+                cands.append(f"{tokens[1]}_{tokens[0]}")
+                cands.append(f"{tokens[1]}{tokens[0]}")
+                cands.append(f"{tokens[1]}.{tokens[0]}")
+                cands.append(f"_{tokens[1]}_{tokens[0]}_")
+            collapsed = [_collapse_doubled_consonants(t) for t in tokens]
+            if collapsed != tokens:
+                for orig_t, col_t in zip(tokens, collapsed):
+                    if col_t != orig_t and len(col_t) >= 3:
+                        cands.append(col_t)
+                cands.append("_".join(collapsed))
+                cands.append("".join(collapsed))
+                if len(collapsed) == 2:
+                    cands.append(f"{collapsed[1]}_{collapsed[0]}")
+                    cands.append(f"{collapsed[1]}{collapsed[0]}")
+                    cands.append(f"{collapsed[1]}.{collapsed[0]}")
+                    cands.append(f"_{collapsed[1]}_{collapsed[0]}_")
+                    cands.append(f"_{collapsed[0]}_{collapsed[1]}_")
+            if len(tokens[0]) >= 4:
+                cands.append(tokens[0])
     else:
         cands.extend(alts[0][1:])
         col_single = _collapse_doubled_consonants(tokens[0])
@@ -124,12 +129,12 @@ def generate_handle_variants(handle: str, *, max_variants: int = 20, depth: int 
             cands.append(col_single)
         cands.append(f"_{joined}_")
 
-    if depth >= 1:
+    if deep and depth >= 1:
         for pre in ("its_", "the_", "real_"):
             cands.append(f"{pre}{joined}")
         for suf in ("_official", "dev", "01"):
             cands.append(f"{joined}{suf}")
-    if depth >= 2:
+    if deep and depth >= 2:
         for pre in ("the", "real", "official_"):
             cands.append(f"{pre}{joined}")
         for suf in ("_dev", "1", "xx"):

@@ -1,7 +1,20 @@
 """osint-recon: standalone async Python 3.13+ OSINT reconnaissance library and CLI."""
 
-from .connectors import query_intelx, query_opencorporates, query_passive_dns, search_reddit_json
-from .extractors import HtmlDocument, extract_image_exif, is_soft_404, is_waf_challenge, resolve_json_path
+from .connectors import (
+    query_hudsonrock_username,
+    query_intelx,
+    query_opencorporates,
+    query_passive_dns,
+    search_reddit_json,
+)
+from .extractors import (
+    HtmlDocument,
+    extract_image_exif,
+    extract_social_meta,
+    is_soft_404,
+    is_waf_challenge,
+    resolve_json_path,
+)
 from .handlers import get_handler, list_handlers, register_handler
 from .manifests import execute_manifest_probe, load_manifests, validate_builtin_manifests, validate_manifest_entries
 from .models import DorkQuery, HttpResponse, PhoneInfo, ProbeResult, ProbeStatus, SearchHit, SiteManifest
@@ -21,12 +34,14 @@ from .search import (
     build_phone_dorks,
     build_phone_variant_dorks,
     build_telegram_post_dorks,
+    build_web_dorks,
     dedupe_hits,
     detect_input_type,
     extract_domains_from_hits,
     extract_emails_from_hits,
     extract_usernames_from_email,
     filter_relevant_hits,
+    resolve_search_backend_status,
     search_dorks,
 )
 from .sweep import (
@@ -35,7 +50,14 @@ from .sweep import (
     investigate_case,
     investigate_person,
     is_dummy_phone,
+    is_flat_dhash,
     is_placeholder_avatar,
+)
+from .tech_recon import (
+    extract_doc_metadata,
+    extract_github_commit_emails,
+    extract_web_surface,
+    trace_btc_address,
 )
 from .transport import AsyncTransport, TransportConfig, classify_transport_block
 from .vectors import (
@@ -75,22 +97,28 @@ __all__ = [
     "build_phone_dorks",
     "build_phone_variant_dorks",
     "build_telegram_post_dorks",
+    "build_web_dorks",
     "classify_transport_block",
     "compute_dhash",
     "dedupe_hits",
     "detect_input_type",
     "dhash_distance",
     "execute_manifest_probe",
+    "extract_doc_metadata",
     "extract_domains_from_hits",
     "extract_emails_from_hits",
+    "extract_github_commit_emails",
     "extract_image_exif",
+    "extract_social_meta",
     "extract_usernames_from_email",
+    "extract_web_surface",
     "filter_relevant_hits",
     "generate_handle_variants",
     "get_handler",
     "investigate_case",
     "investigate_person",
     "is_dummy_phone",
+    "is_flat_dhash",
     "is_placeholder_avatar",
     "is_soft_404",
     "is_waf_challenge",
@@ -100,16 +128,19 @@ __all__ = [
     "probe_email",
     "probe_phone",
     "probe_username",
+    "query_hudsonrock_username",
     "query_intelx",
     "query_opencorporates",
     "query_passive_dns",
     "register_handler",
     "resolve_json_path",
+    "resolve_search_backend_status",
     "scan_email",
     "scan_phone",
     "scan_username",
     "search_dorks",
     "search_reddit_json",
+    "trace_btc_address",
     "validate_builtin_manifests",
     "validate_manifest_entries",
 ]

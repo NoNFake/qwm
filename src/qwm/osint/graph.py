@@ -9,6 +9,7 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 DEFAULT_MAX_HOPS = 2
@@ -616,7 +617,7 @@ class OsintGraph:
     def recompute_status(self, rel_id: int) -> str:
         rel = self.conn.execute(
             """
-            SELECT r.critic_decision, r.confidence, s.kind AS src_kind, d.kind AS dst_kind
+            SELECT r.rel_type, r.critic_decision, r.confidence, s.kind AS src_kind, d.kind AS dst_kind
             FROM relations r
             JOIN entities s ON s.id = r.src_id
             JOIN entities d ON d.id = r.dst_id
@@ -630,17 +631,22 @@ class OsintGraph:
             "SELECT source_family, tier FROM evidence WHERE relation_id=?",
             (rel_id,),
         ).fetchall()
-        distinct_total = len({str(r["source_family"]) for r in rows})
+        fams = {str(r["source_family"]) for r in rows}
+        distinct_total = len(fams)
         distinct_primary = len({str(r["source_family"]) for r in rows if r["tier"] == "primary"})
         is_person_rel = str(rel["src_kind"]) in _PERSON_KINDS or str(rel["dst_kind"]) in _PERSON_KINDS
+        is_correlated_anchor = (
+            str(rel["rel_type"]) in ("same_actor", "same_avatar", "alias_of")
+            and any(sf.startswith("correlate_") for sf in fams)
+        )
         critic = str(rel["critic_decision"] or "")
         conf = float(rel["confidence"] or 0.0)
 
         if critic == "REFUTE":
             status = "REFUTED"
             conf = min(conf, 0.1) if conf > 0 else 0.1
-        elif critic == "PROMOTE" and (
-            distinct_primary >= 3 or (is_person_rel and distinct_primary >= 2 and distinct_total >= 3)
+        elif (is_correlated_anchor and distinct_primary >= 2) or (
+            critic == "PROMOTE" and (distinct_primary >= 3 or (is_person_rel and distinct_primary >= 2 and distinct_total >= 3))
         ):
             status = "VERIFIED"
             conf = max(conf, 0.9)
@@ -658,12 +664,29 @@ class OsintGraph:
         self.conn.commit()
         return status
 
-    CHARTER_KEYS = ("goal", "object", "hypothesis", "time_range", "data_types")
+    CHARTER_KEYS = ("goal", "object", "hypothesis", "time_range", "data_types", "source")
 
-    def set_charter(self, **fields: str) -> dict[str, str]:
-        for k in self.CHARTER_KEYS:
-            if k in fields and fields[k] is not None:
-                self.set_meta(f"charter_{k}", str(fields[k]).strip())
+    def set_charter(
+        self,
+        goal: str | None = None,
+        obj: str | None = None,
+        hypothesis: str | None = None,
+        time_range: str | None = None,
+        data_types: str | None = None,
+        source: str = "manual",
+        **extra: str,
+    ) -> dict[str, str]:
+        vals: dict[str, str | None] = {
+            "goal": goal,
+            "object": obj if obj is not None else extra.get("object"),
+            "hypothesis": hypothesis,
+            "time_range": time_range,
+            "data_types": data_types,
+            "source": source,
+        }
+        for k, v in vals.items():
+            if v is not None:
+                self.set_meta(f"charter_{k}", str(v).strip())
         return self.get_charter()
 
     def get_charter(self) -> dict[str, str]:
@@ -886,3 +909,95 @@ class OsintGraph:
                 f"{r['dst_kind']}:{r['dst_value']} (sources={r['distinct_families']}/primary={r['distinct_primary']})"
             )
         return "\n".join(lines)
+
+
+_CHARTER_PLAT_HANDLE_RE = re.compile(
+    r"\b(?:instagram|threads|telegram|tg|x|twitter|tiktok|github|gitlab|vk|youtube|linkedin)\s*:\s*@?([A-Za-z0-9_.-]{3,39})",
+    re.IGNORECASE,
+)
+_CHARTER_MENTION_RE = re.compile(r"(?<![\w.])@([A-Za-z0-9_.-]{3,39})")
+_CHARTER_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}")
+_CHARTER_PHONE_RE = re.compile(r"(?<!\d)\+?\d[\d\s().-]{7,18}\d(?!\d)")
+_CHARTER_YEAR_RANGE_RE = re.compile(r"\b((?:19|20)\d{2})\s*(?:\.\.|-|–|to|по)\s*((?:19|20)\d{2})\b", re.IGNORECASE)
+_CHARTER_LOC_HINT_RE = re.compile(
+    r"\b(?:city|location|loc|lives|from|based|город|локация|родом|живет)\s*[:=]\s*([A-Za-zА-Яа-яІіЇїЄєҐґ0-9 ,./-]+)",
+    re.IGNORECASE,
+)
+
+
+async def auto_build_charter(
+    target: str,
+    brief: str,
+    target_mode: str,
+    llm_client: Any | None = None,
+    model: str | None = None,
+) -> dict[str, str]:
+    """Build a structured Case Charter deterministically, with optional single-shot LLM JSON refinement."""
+    clean_target = target.strip().rstrip(",")
+    raw_brief = (brief or "").strip()
+    combined = f"{clean_target} {raw_brief}".strip()
+
+    handles: list[str] = []
+    for m in _CHARTER_PLAT_HANDLE_RE.findall(raw_brief):
+        h = m.strip().lstrip("@")
+        if h and h.lower() not in {x.lower() for x in handles} and h.lower() != clean_target.lstrip("@").lower():
+            handles.append(h)
+    for m in _CHARTER_MENTION_RE.findall(raw_brief):
+        h = m.strip().lstrip("@")
+        if h and h.lower() not in {x.lower() for x in handles} and h.lower() != clean_target.lstrip("@").lower():
+            handles.append(h)
+
+    emails = _CHARTER_EMAIL_RE.findall(combined)
+    phones = [p.strip() for p in _CHARTER_PHONE_RE.findall(combined)]
+    locs = [m.strip().split(";")[0].strip() for m in _CHARTER_LOC_HINT_RE.findall(raw_brief) if m.strip()]
+
+    yr_m = _CHARTER_YEAR_RANGE_RE.search(raw_brief)
+    time_range = f"{yr_m.group(1)}..{yr_m.group(2)}" if yr_m else "2020..2026"
+
+    dtype_list: list[str] = []
+    is_infra = target_mode == "infra" or ("." in clean_target and "@" not in clean_target and " " not in clean_target)
+    if is_infra:
+        dtype_list.append("infra")
+    if handles or target_mode == "person" or not is_infra:
+        dtype_list.append("social")
+    if phones or emails:
+        dtype_list.append("contacts")
+    if locs:
+        dtype_list.append("geo")
+    if not is_infra:
+        for extra in ("docs", "media"):
+            if extra not in dtype_list:
+                dtype_list.append(extra)
+    data_types = ",".join(dtype_list)
+
+    obj_parts = [clean_target, *handles[:2]]
+    obj = " / ".join(p for p in obj_parts if p)
+
+    if is_infra:
+        goal = "Map infrastructure ownership, DNS/TLS history, and exposed services"
+        hypothesis = f"Assess infrastructure control, historical records, and exposure for {obj}"
+    else:
+        goal = "Verify social footprint, contacts, and linked accounts"
+        claims: list[str] = []
+        if handles:
+            claims.append(f"linked handles ({', '.join(handles[:2])})")
+        if phones:
+            claims.append(f"phone ({phones[0]})")
+        if emails:
+            claims.append(f"email ({emails[0]})")
+        if locs:
+            claims.append(f"location ({locs[0]})")
+        hypothesis = (
+            f"Target {clean_target} correlates with " + ", ".join(claims)
+            if claims
+            else f"Single operator or primary identity controls accounts matching {clean_target}"
+        )
+
+    return {
+        "goal": goal,
+        "object": obj,
+        "hypothesis": hypothesis,
+        "time_range": time_range,
+        "data_types": data_types,
+        "source": "auto",
+    }

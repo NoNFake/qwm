@@ -3,7 +3,7 @@ import json
 import re
 import uuid
 
-from osint_recon import dhash_distance, is_placeholder_avatar
+from osint_recon import dhash_distance, is_flat_dhash, is_placeholder_avatar
 
 from ..chat import _usage_cost, stream
 from .graph import OsintGraph
@@ -176,12 +176,17 @@ def correlate_anchors(graph: OsintGraph, brief: str = "") -> dict[str, int]:
     avatar_matches = 0
     linked_promotions = 0
     quarantined = 0
+    avatar_sa_queue: list[tuple[int, int, int, dict, dict]] = []
 
     prof_hashes: list[tuple[dict, str, str]] = []
     for p in profiles:
         pa = p.get("attrs") or {}
         dh = str(pa.get("avatar_dhash") or "")
         av_u = str(pa.get("avatar_url") or "")
+        if dh and is_flat_dhash(dh):
+            if not pa.get("avatar_flat"):
+                graph.add_entity("profile", p["value"], hop=int(p.get("hop") or 1), attrs={"avatar_flat": True})
+            continue
         if dh and not is_placeholder_avatar(av_u):
             prof_hashes.append((p, dh, av_u))
 
@@ -193,6 +198,12 @@ def correlate_anchors(graph: OsintGraph, brief: str = "") -> dict[str, int]:
                 ma = m.get("attrs") or {}
                 dh = str(ma.get("dhash") or "")
                 mu = str(ma.get("url") or m.get("value") or "")
+                if dh and is_flat_dhash(dh):
+                    if not ma.get("avatar_flat"):
+                        graph.add_entity("media", m["value"], hop=int(m.get("hop") or 1), attrs={"avatar_flat": True})
+                    if not (p.get("attrs") or {}).get("avatar_flat"):
+                        graph.add_entity("profile", p["value"], hop=int(p.get("hop") or 1), attrs={"avatar_flat": True})
+                    continue
                 if dh and not is_placeholder_avatar(mu) and all(int(x[0]["id"]) != int(p["id"]) for x in prof_hashes):
                     prof_hashes.append((p, dh, mu))
 
@@ -200,6 +211,8 @@ def correlate_anchors(graph: OsintGraph, brief: str = "") -> dict[str, int]:
         for p2, dh2, u2 in prof_hashes[idx + 1 :]:
             id1, id2 = int(p1["id"]), int(p2["id"])
             if id1 == id2 or (id1, id2, "same_avatar") in existing_pairs or (id2, id1, "same_avatar") in existing_pairs:
+                continue
+            if p1.get("noise_reason") or p2.get("noise_reason"):
                 continue
             dist = dhash_distance(dh1, dh2)
             if dist is not None and dist <= 4:
@@ -209,19 +222,27 @@ def correlate_anchors(graph: OsintGraph, brief: str = "") -> dict[str, int]:
                 graph.add_evidence(ev2, relation_id=rid, summary="Second avatar source")
                 graph.recompute_status(rid)
                 existing_pairs.add((id1, id2, "same_avatar"))
+                avatar_sa_queue.append((id1, id2, dist, ev1, ev2))
                 verified_ids.update((id1, id2))
                 avatar_matches += 1
 
+    def _norm_prof_url(raw: str) -> str:
+        s = raw.strip().lower().split("?", 1)[0].split("#", 1)[0].rstrip("/")
+        s = s.replace("://www.", "://").replace("://threads.com/", "://threads.net/")
+        if s.endswith("/embed"):
+            s = s[: -len("/embed")]
+        return s
+
     url_to_prof: dict[str, dict] = {}
     for p in profiles:
-        u = str((p.get("attrs") or {}).get("url") or "").strip().rstrip("/").lower()
+        u = _norm_prof_url(str((p.get("attrs") or {}).get("url") or ""))
         if u:
             url_to_prof[u] = p
 
     for p in profiles:
         pa = p.get("attrs") or {}
         h1 = _profile_handle(p)
-        links = [str(x).strip().rstrip("/").lower() for x in (pa.get("bio_links") or []) + (pa.get("outbound_links") or []) if str(x).strip()]
+        links = [_norm_prof_url(str(x)) for x in (pa.get("bio_links") or []) + (pa.get("outbound_links") or []) if str(x).strip()]
         for lk in links:
             other = url_to_prof.get(lk)
             if not other or int(other["id"]) == int(p["id"]):
@@ -234,13 +255,58 @@ def correlate_anchors(graph: OsintGraph, brief: str = "") -> dict[str, int]:
             n2 = str((other.get("attrs") or {}).get("display_name") or "").strip().lower()
             if h1 == h2 or (n1 and n2 and (n1 in n2 or n2 in n1)) or "linktr.ee" in str(p["value"]) or "taplink" in str(p["value"]):
                 ev_a = save_evidence(f"{p['value']} -> {lk}", source_family="correlate_link_a", tier="primary", url=str(pa.get("url") or f"entity://{p['value']}"), ext="txt", root=graph.root, case=graph.case)
-                ev_b = save_evidence(f"{other['value']} <- {p['value']}", source_family="correlate_link_b", tier="secondary", url=lk, ext="txt", root=graph.root, case=graph.case)
+                ev_b = save_evidence(f"{other['value']} <- {p['value']}", source_family="correlate_link_b", tier="primary", url=lk, ext="txt", root=graph.root, case=graph.case)
                 rid = graph.add_relation(id1, id2, "same_actor", evidence_meta=ev_a, summary=f"Self-linked profile {p['value']} -> {other['value']}")
                 graph.add_evidence(ev_b, relation_id=rid, summary="Target profile link alignment")
                 graph.recompute_status(rid)
                 existing_pairs.add((id1, id2, "same_actor"))
                 verified_ids.update((id1, id2))
                 linked_promotions += 1
+
+    # Shared Meta namespace: link non-quarantined Instagram <-> Threads with identical handle
+    ig_by_h: dict[str, dict] = {}
+    th_by_h: dict[str, dict] = {}
+    for p in profiles:
+        if p.get("noise_reason"):
+            continue
+        pv = str(p.get("value") or "").lower()
+        if pv.startswith("instagram:"):
+            ig_by_h[pv.split(":", 1)[1].lstrip("@")] = p
+        elif pv.startswith("threads:"):
+            th_by_h[pv.split(":", 1)[1].lstrip("@")] = p
+    for hdl, ig_p in ig_by_h.items():
+        th_p = th_by_h.get(hdl)
+        if not th_p:
+            continue
+        id1, id2 = int(ig_p["id"]), int(th_p["id"])
+        if (id1, id2, "same_actor") in existing_pairs or (id2, id1, "same_actor") in existing_pairs:
+            continue
+        ig_a = ig_p.get("attrs") or {}
+        th_a = th_p.get("attrs") or {}
+        n1 = str(ig_a.get("display_name") or "").strip().lower()
+        n2 = str(th_a.get("display_name") or "").strip().lower()
+        same_name = bool(n1 and n2 and n1 == n2 and "brief lead" not in n1)
+        ig_u = _norm_prof_url(str(ig_a.get("url") or f"https://instagram.com/{hdl}/"))
+        th_u = _norm_prof_url(str(th_a.get("url") or f"https://threads.net/@{hdl}"))
+        ig_links = {_norm_prof_url(str(x)) for x in (ig_a.get("outbound_links") or []) + (ig_a.get("bio_links") or [])}
+        th_links = {_norm_prof_url(str(x)) for x in (th_a.get("outbound_links") or []) + (th_a.get("bio_links") or [])}
+        cross_link = bool((ig_u and ig_u in th_links) or (th_u and th_u in ig_links))
+        tier_b = "primary" if (same_name or cross_link) else "secondary"
+        ev_a = save_evidence(f"meta_ns instagram:{hdl}", source_family="correlate_meta_ig", tier="primary", url=str(ig_a.get("url") or f"https://instagram.com/{hdl}/"), ext="txt", root=graph.root, case=graph.case)
+        ev_b = save_evidence(f"meta_ns threads:{hdl}", source_family="correlate_meta_th", tier=tier_b, url=str(th_a.get("url") or f"https://threads.net/@{hdl}"), ext="txt", root=graph.root, case=graph.case)
+        rid = graph.add_relation(id1, id2, "same_actor", evidence_meta=ev_a, summary=f"Shared Meta namespace @{hdl} (Instagram <-> Threads)")
+        graph.add_evidence(ev_b, relation_id=rid, summary="Threads paired handle")
+        graph.recompute_status(rid)
+        existing_pairs.add((id1, id2, "same_actor"))
+        verified_ids.update((id1, id2))
+        linked_promotions += 1
+
+    for id1, id2, dist, ev1, ev2 in avatar_sa_queue:
+        if (id1, id2, "same_actor") not in existing_pairs and (id2, id1, "same_actor") not in existing_pairs:
+            sa_id = graph.add_relation(id1, id2, "same_actor", attrs={"dhash_distance": dist}, evidence_meta=ev1, summary=f"Non-flat avatar dHash match (dist={dist})")
+            graph.add_evidence(ev2, relation_id=sa_id, summary="Second non-flat avatar source")
+            graph.recompute_status(sa_id)
+            existing_pairs.add((id1, id2, "same_actor"))
 
     brief_low = (brief or graph.get_meta("operator_brief", "")).lower()
     has_euro_or_cyr = bool(_CYRILLIC_RE.search(brief_low)) or any(tok in brief_low for tok in _LATIN_EURO_COUNTRIES)
@@ -267,6 +333,130 @@ def correlate_anchors(graph: OsintGraph, brief: str = "") -> dict[str, int]:
         "linked_promotions": linked_promotions,
         "quarantined": quarantined,
     }
+
+
+_CHAT_PLATFORMS = frozenset({"telegram", "whatsapp", "viber", "signal"})
+_GENERIC_DISPLAY_NAMES = frozenset(
+    {"", "null", "none", "telegram", "whatsapp", "viber", "signal", "instagram", "threads", "bluesky"}
+)
+
+
+def deterministic_critic(graph: OsintGraph, brief: str = "") -> dict[str, int]:
+    """Deterministically promote corroborated anchor relations and refute empty single-source chat leads."""
+    from .gate import build_brief_context
+
+    ents = graph.list_entities(limit=2000)
+    rels = graph.list_relations(limit=4000)
+    by_id = {int(e["id"]): e for e in ents}
+    bctx = build_brief_context(graph, brief=brief)
+    brief_tokens = {
+        t.lower()
+        for t in (*bctx.get("names", ()), *bctx.get("locations", ()))
+        if len(t) >= 3
+    }
+
+    promoted = 0
+    refuted = 0
+
+    def _norm_url(raw: str) -> str:
+        s = raw.strip().lower().split("?", 1)[0].split("#", 1)[0].rstrip("/")
+        s = s.replace("://www.", "://").replace("://threads.com/", "://threads.net/")
+        if s.endswith("/embed"):
+            s = s[: -len("/embed")]
+        if s.endswith("/channel"):
+            s = s[: -len("/channel")]
+        return s
+
+    def _links_of(ent: dict) -> list[str]:
+        a = ent.get("attrs") or {}
+        out: list[str] = []
+        for k in ("outbound_links", "bio_links", "links"):
+            v = a.get(k)
+            if isinstance(v, list):
+                out.extend(str(x) for x in v if str(x).strip())
+            elif isinstance(v, str) and v.strip():
+                out.append(v)
+        return out
+
+    def _is_generic_name(name: str) -> bool:
+        n = name.strip().lower()
+        return n in _GENERIC_DISPLAY_NAMES or "brief lead" in n
+
+    # Collect profiles linked by an explicit outbound link to another profile for circularity check
+    linked_profile_ids: set[int] = set()
+    for r in rels:
+        if r.get("rel_type") in ("same_actor", "same_avatar", "alias_of") and r.get("status") != "REFUTED":
+            linked_profile_ids.add(int(r["src_id"]))
+            linked_profile_ids.add(int(r["dst_id"]))
+
+    for r in rels:
+        rid = int(r["id"])
+        status = str(r.get("status") or "")
+        rtype = str(r.get("rel_type") or "")
+        if status in ("VERIFIED", "REFUTED"):
+            continue
+        src = by_id.get(int(r["src_id"]))
+        dst = by_id.get(int(r["dst_id"]))
+        if not src or not dst:
+            continue
+
+        # 1. PROMOTE -> VERIFIED
+        if rtype in ("same_actor", "same_avatar", "alias_of") and not src.get("noise_reason") and not dst.get("noise_reason"):
+            bundle = graph.get_relation_bundle(rid) or {}
+            pf_raw = bundle.get("distinct_primary_families") or ()
+            prim_fams = len(pf_raw) if isinstance(pf_raw, (list, tuple, set)) else int(pf_raw)
+            if prim_fams >= 2:
+                sa, da = src.get("attrs") or {}, dst.get("attrs") or {}
+                s_name = str(sa.get("display_name") or "").strip().lower()
+                d_name = str(da.get("display_name") or "").strip().lower()
+                same_name = bool(
+                    s_name and d_name and not _is_generic_name(s_name) and not _is_generic_name(d_name)
+                    and (s_name == d_name or s_name in d_name or d_name in s_name)
+                )
+                s_url = _norm_url(str(sa.get("url") or ""))
+                d_url = _norm_url(str(da.get("url") or ""))
+                s_links = {_norm_url(x) for x in _links_of(src)}
+                d_links = {_norm_url(x) for x in _links_of(dst)}
+                cross_link = bool((d_url and d_url in s_links) or (s_url and s_url in d_links))
+                dh1 = str(sa.get("avatar_dhash") or "")
+                dh2 = str(da.get("avatar_dhash") or "")
+                non_flat_match = bool(
+                    dh1 and dh2 and not is_flat_dhash(dh1) and not is_flat_dhash(dh2)
+                    and (dist := dhash_distance(dh1, dh2)) is not None and dist <= 4
+                )
+                if cross_link or same_name or non_flat_match:
+                    graph.record_critic(
+                        rid,
+                        "PROMOTE",
+                        f"Deterministic critic verified (primary={prim_fams}, link={cross_link}, name={same_name}, avatar={non_flat_match})",
+                    )
+                    promoted += 1
+                    continue
+
+        # 2. REFUTE -> REFUTED for uncorroborated single-source chat profile leads
+        if rtype == "has_profile" and dst.get("kind") == "profile":
+            plat = str(dst.get("value") or "").split(":", 1)[0].lower()
+            if plat in _CHAT_PLATFORMS and int(dst["id"]) not in linked_profile_ids:
+                da = dst.get("attrs") or {}
+                dn = str(da.get("display_name") or "").strip()
+                bio = str(da.get("bio") or "").strip()
+                links = _links_of(dst)
+                dh = str(da.get("avatar_dhash") or "")
+                av_flat = bool(da.get("avatar_flat")) or (not dh) or is_flat_dhash(dh)
+                blob_low = f"{dn} {bio}".lower()
+                matches_brief = any(tok in blob_low for tok in brief_tokens)
+                bundle = graph.get_relation_bundle(rid) or {}
+                pf_raw = bundle.get("distinct_primary_families") or ()
+                prim_fams = len(pf_raw) if isinstance(pf_raw, (list, tuple, set)) else int(pf_raw)
+                if prim_fams <= 1 and _is_generic_name(dn) and not links and av_flat and not matches_brief:
+                    graph.record_critic(
+                        rid,
+                        "REFUTE",
+                        f"Uncorroborated single-source {plat} lead (empty/generic name, no outbound links, flat/missing avatar)",
+                    )
+                    refuted += 1
+
+    return {"promoted": promoted, "refuted": refuted}
 
 
 def _parse_lat_lon(ent: dict) -> tuple[float, float] | None:

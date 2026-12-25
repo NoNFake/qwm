@@ -206,7 +206,7 @@
     "vector": "username",
     "tier": "core",
     "category": "social",
-    "url": "https://www.threads.net/@{username}",
+    "url": "https://www.threads.net/@{username}/embed",
     "profile_url": "https://www.threads.net/@{username}",
     "response_type": "html",
     "require_selector_in_html": true,
