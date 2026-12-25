@@ -306,7 +306,7 @@ def scan(root: Path, *, reachable_only: bool = False) -> list[dict]:
 
     django_views: set[str] = set()
     main_calls: set[str] = set()
-    for rel, (_, tree) in files.items():
+    for _rel, (_, tree) in files.items():
         aliases = _aliases(tree)
         django_views |= _django_entry_names(tree, aliases)
         for stmt in tree.body:

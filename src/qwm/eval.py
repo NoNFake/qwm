@@ -182,11 +182,17 @@ async def run_ab_eval(
         for cfg_name, pmode, use_critic, cfg_cmodel, tries in configs:
             print(f"\n=== AB [{cfg_name}] model={model}" + (f" critic={cfg_cmodel}" if use_critic else "") + f" max_tries={tries} ===")
 
-            async def eval_pair(pair: dict) -> dict:
+            async def eval_pair(
+                pair: dict,
+                _pmode=pmode,
+                _use_critic=use_critic,
+                _cfg_cmodel=cfg_cmodel,
+                _tries=tries,
+            ) -> dict:
                 async with sem:
                     vul_r, fix_r = await asyncio.gather(
-                        _eval_side(session, pair["vul"], model, effort, pmode, use_critic, cfg_cmodel, tries),
-                        _eval_side(session, pair["fix"], model, effort, pmode, use_critic, cfg_cmodel, tries),
+                        _eval_side(session, pair["vul"], model, effort, _pmode, _use_critic, _cfg_cmodel, _tries),
+                        _eval_side(session, pair["fix"], model, effort, _pmode, _use_critic, _cfg_cmodel, _tries),
                     )
                     return {"name": pair["name"], "cwe": pair.get("cwe", ""), "vul": vul_r, "fix": fix_r}
 

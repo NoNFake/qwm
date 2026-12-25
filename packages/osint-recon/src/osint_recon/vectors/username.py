@@ -109,7 +109,7 @@ def generate_handle_variants(
                 cands.append(f"_{tokens[1]}_{tokens[0]}_")
             collapsed = [_collapse_doubled_consonants(t) for t in tokens]
             if collapsed != tokens:
-                for orig_t, col_t in zip(tokens, collapsed):
+                for orig_t, col_t in zip(tokens, collapsed, strict=False):
                     if col_t != orig_t and len(col_t) >= 3:
                         cands.append(col_t)
                 cands.append("_".join(collapsed))
