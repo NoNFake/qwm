@@ -24,7 +24,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: uv sync
+      - run: uv sync --frozen
       - name: selftests
         run: |
           uv run qwm --selftest
@@ -33,8 +33,22 @@ jobs:
           uv run python -m qwm.triage --selftest
           uv run python -m qwm.poc --selftest
           uv run python -m qwm.report --selftest
+      - name: osint-recon pytest
+        run: uv run --with pytest --with pytest-asyncio pytest -q packages/osint-recon/tests
       - name: lint
-        run: uvx ruff@0.17.7 check src
+        run: uvx ruff@0.17.7 check src packages/osint-recon/src
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+      - name: dependency CVE scan
+        run: |
+          uv export --frozen --no-hashes -o /tmp/requirements.txt
+          uvx pip-audit -r /tmp/requirements.txt
 
   build:
     runs-on: ubuntu-latest
@@ -44,11 +58,15 @@ jobs:
         with:
           python-version: "3.13"
       - run: uv build
-      - name: the prompt is inside the wheel
-        run: python -m zipfile -l dist/*.whl | grep -q "qwm/prompt/system"
+      - name: prompt and osint_recon are inside the wheel
+        run: |
+          python -m zipfile -l dist/*.whl | grep -q "qwm/prompt/system"
+          python -m zipfile -l dist/*.whl | grep -q "osint_recon/__init__.py"
       - name: install the wheel and run it
         run: |
           uv venv /tmp/venv --python 3.13
           uv pip install --python /tmp/venv/bin/python dist/*.whl
+          /tmp/venv/bin/python -c "import qwm, osint_recon"
           /tmp/venv/bin/qwm --version
           /tmp/venv/bin/qwm --selftest
+          /tmp/venv/bin/python -m qwm.osint --selftest
