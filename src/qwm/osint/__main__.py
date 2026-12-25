@@ -1550,7 +1550,9 @@ def selftest() -> None:
             doss18 = export_all(g18, root15 / "reports18", root=root15, slug="case18")
             md18 = Path(doss18["md"]).read_text(encoding="utf-8")
             assert "https://t.me/+12025550147" in md18 and "https://wa.me/12025550147" in md18, md18
-            prompt_osint = (Path(__file__).resolve().parents[3] / "prompt" / "modes" / "osint").read_text(encoding="utf-8")
+            _p_bundled = Path(__file__).resolve().parents[1] / "prompt" / "modes" / "osint"
+            _p_repo = Path(__file__).resolve().parents[3] / "prompt" / "modes" / "osint"
+            prompt_osint = (_p_bundled if _p_bundled.is_file() else _p_repo).read_text(encoding="utf-8")
             assert _EMOJI_RE.search(prompt_osint) is None and _EMOJI_RE.search(md18) is None
 
             # username_enum status breakdown (not_found/waf_blocked) + social_dork target operator sanitization
