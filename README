@@ -165,7 +165,7 @@ Search backends (in priority order):
 
   Local SearXNG quickstart:
     sudo systemctl start docker
-    mkdir -p ~/.config/searxng && printf 'use_default_settings: true\nserver:\n  secret_key: "qwm-local-searxng-key"\n  limiter: false\nsearch:\n  formats: [html, json]\n' > ~/.config/searxng/settings.yml
+    mkdir -p ~/.config/searxng && printf 'use_default_settings: true\nserver:\n  secret_key: "%s"\n  limiter: false\nsearch:\n  formats: [html, json]\n' "$(openssl rand -hex 32)" > ~/.config/searxng/settings.yml
     docker run -d --name searxng -p 127.0.0.1:8888:8080 -v ~/.config/searxng/settings.yml:/etc/searxng/settings.yml:ro searxng/searxng:latest
     export QWM_SEARXNG_URL="http://127.0.0.1:8888"
 
@@ -222,6 +222,11 @@ Config (.env or environment)
   QWM_TEST_TIMEOUT    patch-verification test command timeout (default: 300)
   QWM_MAX_CANDIDATES  max candidates per scanner stage (default: 0 = no limit)
   QWM_CONCURRENCY     max tasks in flight: scanner candidates and delegate tasks (default: 4)
+  QWM_CRITIC_MODEL    override model for scanner triage and OSINT adversarial critic
+  QWM_OPSEC           active OSINT OPSEC tier (passive|semi-passive|active)
+  QWM_OSINT_SESSIONS  override path to osint_sessions.json cookie vault
+  QWM_RENDER_JS       set to 1/true/yes to enable Playwright JS rendering in osint-recon
+  QWM_RESPONSES       set to 1 to use OpenAI Responses API instead of Chat Completions
   QWM_SANDBOX         PoC sandbox: auto (default), bwrap, unshare, require, off
   QWM_STREAM_TIMEOUT  total stream timeout in seconds (default: 600, 0 = off)
   QWM_STREAM_READ_TIMEOUT  max silence between chunks (default: 180, 0 = off)
@@ -246,11 +251,17 @@ Chat commands
   /effort [level]     pick or set effort; bare /effort opens the list
   /scope [text]       show or set scope; /scope - clears it
   /osint <target>     switch to OSINT mode, isolate case, and run autonomous investigation
+  /pivot <val>        run a targeted follow-up probe on a handle or URL in the active case
+  /brief [text|clear] show, append to, or clear operator_brief in the current OSINT case
+  /case [k=v ...]     show or set OSINT Case Charter fields (goal, object, hypothesis, time_range, data_types)
   /opsec [mode]       show or switch OSINT OPSEC tier (passive | semi-passive | active)
   /dossier [dir]      export current OSINT case dossier, JSON, and GraphML (default: reports)
   /osint-guide        print OSINT usage guide, examples, and result viewers
+  /searxng            check local SearXNG health or print docker setup snippet
+  /reconnect          retry the last prompt after a network/DNS failure
   /findings [note|clear]  show, append to, or clear .qwm/findings.md
   /orch               pick the main model, then the sub-agent; /orch off disables
+  /tasks [n]          show status of last parallel sub-agents or inspect task n
   /session [n|id]     pick or load a session; its history is reprinted
   /auto               toggle tool auto-approve (or press 'a' at [y/N/a])
   /usage              context window fill, session tokens, cache hit and cost
@@ -389,9 +400,9 @@ Development
 
 Every module ships its own selftest; none of them call the network. The poc selftest also runs
 the whole slice -> triage -> poc -> report pipeline with a fake model. CI
-(.github/workflows/ci.yml) runs the six selftests on Linux (3.13, 3.14) and macOS (3.13),
-lints with ruff, then builds the wheel, checks that prompt/ is inside it and runs qwm from the
-installed wheel. Release notes are in CHANGELOG.
+(.github/workflows/ci.yml) runs the six selftests and osint-recon pytest on Linux (3.13, 3.14) and macOS (3.13),
+lints src and packages/osint-recon/src with ruff, audits dependencies with pip-audit, then builds the wheel,
+checks that prompt/ and osint_recon are inside it and runs qwm selftests from the installed wheel. Release notes are in CHANGELOG.
 
 Changelog
 ---------

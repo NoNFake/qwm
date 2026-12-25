@@ -880,7 +880,7 @@ COMMANDS = {
     "/provider": "set a custom base URL and API key",
     "/effort": "pick or set reasoning effort",
     "/scope": "show or set authorized scope (<text>)",
-    "/osint": "run 2-wave OSINT sweep + single-call synthesis on <target> [context]",
+    "/osint": "run 2/3-wave OSINT sweep + single-call synthesis on <target> [context]",
     "/pivot": "run a targeted follow-up probe on <handle_or_url> in the active OSINT case",
     "/brief": "show, append, or clear case operator brief (unverified hints)",
     "/case": "show or set OSINT Case Charter fields (goal, object, hypothesis, time_range, data_types)",
@@ -911,7 +911,7 @@ USAGE = {
     "/provider": "/provider [url] [key]  set a custom provider; bare /provider asks for url and key",
     "/effort": "/effort [level]     pick or set low | medium | high | xhigh | max | off",
     "/scope": "/scope <text>        set authorized scope; /scope - clears it",
-    "/osint": "/osint <target> [context]  run 2-wave OSINT sweep + single-call synthesis on <target>",
+    "/osint": "/osint <target> [context]  run 2/3-wave OSINT sweep + single-call synthesis on <target>",
     "/pivot": "/pivot <handle_or_url>     probe a single handle or URL on the active OSINT case",
     "/brief": "/brief [text|clear]  show, append to, or clear operator_brief in current OSINT case",
     "/case": "/case [k=v ...]       show or set OSINT Case Charter (goal, object, hypothesis, time_range, data_types)",
@@ -2380,7 +2380,7 @@ async def loop(
 _SEARXNG_SETUP_NOTICE = """\
 search backend: none configured (HTML dorks may hit captchas; set BRAVE_API_KEY/SERPER_API_KEY or start local SearXNG):
   sudo systemctl start docker
-  mkdir -p ~/.config/searxng && printf 'use_default_settings: true\\nserver:\\n  secret_key: "qwm-local-searxng-key"\\n  limiter: false\\nsearch:\\n  formats: [html, json]\\n' > ~/.config/searxng/settings.yml
+  mkdir -p ~/.config/searxng && printf 'use_default_settings: true\\nserver:\\n  secret_key: "%s"\\n  limiter: false\\nsearch:\\n  formats: [html, json]\\n' "$(openssl rand -hex 32)" > ~/.config/searxng/settings.yml
   docker run -d --name searxng -p 127.0.0.1:8888:8080 -v ~/.config/searxng/settings.yml:/etc/searxng/settings.yml:ro searxng/searxng:latest
   export QWM_SEARXNG_URL="http://127.0.0.1:8888"
 """
