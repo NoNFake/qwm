@@ -130,7 +130,7 @@ class Reply:
 
 
 
-    def line(self, session_cost: float = 0.0, ctx_limit: int = 0) -> str:
+    def line(self, session_cost: float = 0.0, ctx_limit: int = 0, compact: bool = False) -> str:
         u = self.usage or {}
         inp = u.get("prompt_tokens", 0)
         out = u.get("completion_tokens", 0)
@@ -139,14 +139,14 @@ class Reply:
         think = u.get("completion_tokens_details", {}).get("reasoning_tokens", 0)
         lim = ctx_limit or int(os.getenv("QWM_CONTEXT_LIMIT", "0"))
         cost, _, _ = _usage_cost(self.usage, self.model)
-        tag = f"{self.model} ({self.effort})" if self.effort else self.model
+        tag = "" if compact else (f"{self.model} ({self.effort})" if self.effort else self.model)
 
         parts = [p for p in (tag, f"{self.elapsed:.1f}s") if p]
         parts.append(f"{_tok(out)} out" + (f" ({_tok(think)}r)" if think else ""))
         if speed > 0:
             parts.append(f"{speed:.0f} t/s")
         if inp > 0:
-            parts.append(f"ctx {_tok(inp)}/{_tok(lim)} ({_pct(inp, lim)}%)" if lim > 0 else f"ctx {_tok(inp)}")
+            parts.append(f"ctx {_pct(inp, lim)}%" if (compact and lim > 0) else (f"ctx {_tok(inp)}/{_tok(lim)} ({_pct(inp, lim)}%)" if lim > 0 else f"ctx {_tok(inp)}"))
         if cost > 0:
             sum_s = f" (sum ${session_cost:.4f})" if session_cost > cost + 1e-6 else ""
             parts.append(f"${cost:.4f}{sum_s}")
@@ -181,6 +181,9 @@ class _Wrap:
 
     def _out(self, s: str) -> None:
         if s:
+            if self.dim and self.col == 0:
+                self.write("\033[2m  │ \033[0m")
+                self.col += 4
             self.write(f"\033[2m{s}\033[0m" if self.dim else s)
 
     def _flush_lead(self) -> None:
@@ -198,6 +201,7 @@ class _Wrap:
             self.write("\n")
             self.col = 0
             self.space = ""
+            self.sol = True
         elif self.col and self.space:
             self._out(self.space)
             self.col += len(self.space)
@@ -410,7 +414,7 @@ def feed(chunk: dict, text: list, think: list, calls: dict, emit=_print) -> None
             emit(piece, True)
         if piece := _strip_emojis(delta.get("content") or ""):
             if not text and think:
-                emit("\n")
+                emit("\n\n")
             text.append(piece)
             emit(piece)
         for tc in delta.get("tool_calls") or []:
