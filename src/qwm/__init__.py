@@ -877,36 +877,78 @@ async def _summarize(session, messages: list[dict], sid: str, model: str, stats:
 
 SESSIONS_DIR = Path.cwd() / ".qwm" / "sessions"
 _SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+OSINT_SUBCOMMANDS = {
+    "run": "run 2/3-wave OSINT sweep + synthesis on <target>",
+    "pivot": "probe a handle or URL in the active case",
+    "case": "show or set Case Charter fields (goal, object, hypothesis, time_range, data_types)",
+    "brief": "show, append, or clear operator brief (unverified hints)",
+    "opsec": "show or set OPSEC tier (passive|semi-passive|active)",
+    "dossier": "export md / html / json / graphml dossier",
+    "searxng": "check local SearXNG health or print setup commands",
+    "guide": "print OSINT usage guide, workflow, and result viewers",
+}
+_OSINT_SUB_ALIAS = {
+    "run": "/osint",
+    "pivot": "/pivot",
+    "case": "/case",
+    "brief": "/brief",
+    "opsec": "/opsec",
+    "dossier": "/dossier",
+    "searxng": "/searxng",
+    "guide": "/osint-guide",
+}
 COMMANDS = {
     "/model": "pick a model or switch to <n|name>",
-    "/provider": "set a custom base URL and API key",
     "/effort": "pick or set reasoning effort",
-    "/scope": "show or set authorized scope (<text>)",
-    "/osint": "run 2/3-wave OSINT sweep + single-call synthesis on <target> [context]",
-    "/pivot": "run a targeted follow-up probe on <handle_or_url> in the active OSINT case",
-    "/brief": "show, append, or clear case operator brief (unverified hints)",
-    "/case": "show or set OSINT Case Charter fields (goal, object, hypothesis, time_range, data_types)",
-    "/opsec": "show or set OSINT OPSEC mode (passive|semi-passive|active)",
-    "/dossier": "export OSINT Markdown/JSON/GraphML dossier",
-    "/osint-guide": "print OSINT usage guide, workflow, and result viewers",
-    "/searxng": "check local SearXNG health or print setup commands",
-    "/reconnect": "retry the last prompt after a network/DNS failure",
-    "/findings": "show, add, or clear engagement findings",
+    "/provider": "set a custom base URL and API key",
     "/orch": "pick the orchestrator and sub-agent models",
     "/tasks": "inspect output from the last parallel sub-agent batch",
-    "/session": "pick or load a saved session",
     "/auto": "toggle auto-approve for tools",
+    "/osint": "OSINT: run | pivot | case | brief | opsec | dossier | searxng | guide",
+    "/scope": "show or set authorized scope (<text>)",
+    "/findings": "show, add, or clear engagement findings",
+    "/session": "pick or load a saved session",
     "/usage": "context window fill, session tokens, cache hit, cost",
     "/compact": "summarize conversation in place to free context",
     "/handoff": "summarize into a fresh session for the next task",
-    "/fuck": "toggle special fuck prompt mode",
+    "/clear": "start fresh session (alias: /new)",
+    "/reconnect": "retry the last prompt after a network/DNS failure",
     "/update": "upgrade qwm to latest version",
-    "/new": "start a new chat",
-    "/clear": "start fresh session",
-    "/help": "show this list",
-    "/exit": "quit",
-    "/q": "quit",
+    "/fuck": "toggle special fuck prompt mode",
+    "/help": "show grouped command list or /help <group|cmd>",
+    "/exit": "quit (alias: /q)",
 }
+COMMAND_GROUPS: tuple[tuple[str, tuple], ...] = (
+    ("model & agent", ("/model", "/effort", "/provider", "/orch", "/tasks", "/auto")),
+    ("osint", (
+        ("run", ("/osint run", "/osint pivot")),
+        ("case", ("/osint case", "/osint brief", "/osint opsec")),
+        ("output", ("/osint dossier", "/osint searxng", "/osint guide")),
+    )),
+    ("security", ("/scope", "/findings")),
+    ("session", ("/session", "/usage", "/compact", "/handoff", "/clear")),
+    ("system", ("/reconnect", "/update", "/fuck", "/help", "/exit")),
+)
+
+
+def _format_command_groups(only: str = "") -> str:
+    q = only.strip().lower().lstrip("/")
+    lines: list[str] = []
+    for title, items in COMMAND_GROUPS:
+        if q and not (title.startswith(q) or title.split()[0] == q):
+            continue
+        lines.append(title)
+        for item in items:
+            if isinstance(item, tuple):
+                sub_title, sub_cmds = item
+                lines.append(f"  {sub_title}")
+                for sc in sub_cmds:
+                    sub_key = sc.split()[1]
+                    lines.append(f"    {sc:<16} {OSINT_SUBCOMMANDS[sub_key]}")
+            else:
+                lines.append(f"  {item:<14} {COMMANDS[item]}")
+        lines.append("")
+    return "\n".join(lines).rstrip()
 
 USAGE = {
     "/model": "/model [n|name]      switch model; bare /model opens the picker",
@@ -1053,7 +1095,8 @@ def _complete_matches(text: str, models: list[dict], sessions: list[dict]) -> li
         return []
     parts = text.split(" ")
     if len(parts) == 1:
-        return [c for c in COMMANDS if c.startswith(text)]
+        pool = list(COMMANDS) if text == "/" else list(dict.fromkeys([*COMMANDS, *USAGE]))
+        return [c for c in pool if c.startswith(text)]
     if len(parts) > 2:
         return []
     head, arg = parts
@@ -1065,7 +1108,8 @@ def _complete_matches(text: str, models: list[dict], sessions: list[dict]) -> li
         opts = [str(i) for i in range(1, len(sessions) + 1)]
         opts += [str(s.get("sid", ""))[:8] for s in sessions if s.get("sid")]
     elif head == "/help":
-        opts = list(COMMANDS) + [c[1:] for c in COMMANDS]
+        groups = [g[0].split()[0] for g in COMMAND_GROUPS]
+        opts = list(COMMANDS) + [c[1:] for c in COMMANDS] + groups + list(USAGE)
     elif head == "/orch":
         opts = ["off"]
     elif head == "/tasks":
@@ -1077,7 +1121,7 @@ def _complete_matches(text: str, models: list[dict], sessions: list[dict]) -> li
     elif head == "/dossier":
         opts = ["reports"]
     elif head == "/osint":
-        opts = []
+        opts = list(OSINT_SUBCOMMANDS)
     elif head == "/brief":
         opts = ["clear"]
     elif head == "/findings":
@@ -1806,13 +1850,18 @@ async def loop(
         """Run a slash command: "" when it was handled, "exit" to quit, None when the text is a message."""
         nonlocal model, messages, sid, scope, mode_name, sessions_cache, models_cache
         if text in ("/", "/help"):
-            for cmd, desc in COMMANDS.items():
-                print(f"  {cmd:<10} {desc}")
+            print(_format_command_groups())
             return ""
         if text.startswith("/help "):
-            cmd = text[6:].strip()
-            cmd = cmd if cmd.startswith("/") else "/" + cmd
-            print(f"  {USAGE.get(cmd, f'unknown command: {cmd}')}")
+            raw_arg = text[6:].strip()
+            cmd = raw_arg if raw_arg.startswith("/") else "/" + raw_arg
+            if cmd in USAGE:
+                print(f"  {USAGE[cmd]}")
+                return ""
+            if (grouped := _format_command_groups(raw_arg)):
+                print(grouped)
+                return ""
+            print(f"  unknown command: {cmd}")
             return ""
         if text in ("/exit", "/q"):
             return "exit"
@@ -1998,11 +2047,23 @@ async def loop(
             )
             return ""
         if text.startswith("/osint "):
-            parsed_target, _ = _parse_osint_args(text[7:])
+            raw_osint = text[7:].strip()
+            first, _, rest = raw_osint.partition(" ")
+            sub = first.lower()
+            if sub in _OSINT_SUB_ALIAS:
+                if sub == "run":
+                    parsed_target, _ = _parse_osint_args(rest)
+                    if not parsed_target:
+                        print("osint: usage /osint run <target> [context]")
+                        return ""
+                    await _run_osint_single_pass(rest.strip())
+                    return ""
+                return await command(f"{_OSINT_SUB_ALIAS[sub]} {rest}".strip())
+            parsed_target, _ = _parse_osint_args(raw_osint)
             if not parsed_target:
-                print("osint: usage /osint <target> [context]")
+                print("osint: usage /osint <target> [context] or /osint <run|pivot|case|brief|opsec|dossier|searxng|guide>")
                 return ""
-            await _run_osint_single_pass(text[7:].strip())
+            await _run_osint_single_pass(raw_osint)
             return ""
         if text == "/pivot" or text.startswith("/pivot "):
             arg = text[6:].strip()
