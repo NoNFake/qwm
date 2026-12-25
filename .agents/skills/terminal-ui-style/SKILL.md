@@ -1,0 +1,18 @@
+---
+name: terminal-ui-style
+description: Keeps qwm terminal output minimal, zero-emoji, with dim reasoning gutter bars, compact prompt, and non-duplicated turn footers.
+---
+
+# Terminal UI Style (Variant A)
+
+Apply when modifying banner, prompt, reasoning stream, or per-turn footer output in `src/qwm/`.
+
+## Rules
+1. **Banner**: show `qwm {VER} · {model}{eff_tag} · {mode}` on line 1, only the endpoint host (`urlsplit(BASE).netloc`) on line 2, and concise key hints on line 3.
+2. **Prompt**: keep it minimal (`> `, or `orch > ` / `fuck > ` when active) so model and effort are not duplicated three times per screen.
+3. **Reasoning**: prefix dim reasoning lines with `  │ ` and leave one blank line before the answer.
+4. **Footer**: use `reply.line(..., compact=True)` indented by 2 spaces (`  1.1s · 37 out (28r) · 198 t/s · ctx <1% · $0.0003`) without repeating the model name.
+
+## Verification
+- `uv run qwm --selftest` exits `0`.
+- `uvx ruff@0.17.7 check src packages/osint-recon/src` exits `0`.

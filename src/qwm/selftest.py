@@ -62,6 +62,14 @@ def selftest() -> None:
     rline = Reply("", [], {"prompt_tokens": 100, "completion_tokens": 100, "completion_tokens_details": {"reasoning_tokens": 90}},
                   1.0, 0.2, "m").line()
     assert "(90r)" in rline, rline
+    cline = Reply("", [], {"prompt_tokens": 100, "completion_tokens": 10}, 2.0, 0.5, "m", "high").line(0.01, 1000, compact=True)
+    assert "m (high)" not in cline and "ctx 10%" in cline, cline
+    _wbuf: list[str] = []
+    _ww = _Wrap(40, _wbuf.append)
+    _ww.feed("think line\n", dim=True)
+    _ww.feed("answer", dim=False)
+    _ww.flush()
+    assert "  │ " in "".join(_wbuf), _wbuf
     # context/token helpers: compact numbers, the fill bar, session totals and the /usage panel
     assert [_tok(n) for n in (0, 999, 1241, 43_210, 327_018, 1_000_000, 42_991_794)] == [
         "0", "999", "1.2k", "43.2k", "327k", "1.0M", "42.99M"

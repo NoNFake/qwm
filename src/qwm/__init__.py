@@ -760,7 +760,7 @@ async def turn(
             fresh()
             say(_chat._wrap_text(clean))
         fresh()
-        say(f"{gap}\033[2m{reply.line(stats['cost'], stats.get('ctx', 0))}\033[0m")
+        say(f"{gap}\033[2m  {reply.line(stats['cost'], stats.get('ctx', 0), compact=True)}\033[0m")
         if reply.incomplete == "dsml_loop":
             say("\033[2m[stopped: aborted DSML repetition loop; retry or lower /effort]\033[0m")
             if clean:
@@ -2273,10 +2273,11 @@ async def loop(
             print(f"\033[2m{note}\033[0m")
         if not _qwm_ignored():
             print("\033[2mqwm: .qwm/ (sessions, audit log) is not ignored by git here; do not commit it\033[0m")
+        _ep_host = urlsplit(_chat.BASE).netloc or _chat.BASE
         banner = (
-            f"qwm v{VER} · {model}{eff_tag} · {mode}{osint_tag}{orch_tag}{scope_tag}{upd}",
-            f"\033[2mqwm: prompts, file contents and command output go to {_chat.BASE}\033[0m",
-            "\033[2mtype / for commands · /help <cmd> · Tab completes options · Shift+Tab toggles the orchestrator\033[0m",
+            f"qwm {VER} · {model}{eff_tag} · {mode}{osint_tag}{orch_tag}{scope_tag}{upd}",
+            f"\033[2mendpoint: {_ep_host} (data leaves this machine)\033[0m",
+            "\033[2m/ commands · Tab complete · Shift+Tab orchestrator\033[0m",
         )
         if sys.stdout.isatty():
             for art, row in zip(_mascot(mode_name), banner, strict=False):
@@ -2300,8 +2301,8 @@ async def loop(
                 if exit_after_initial:
                     return
                 try:
-                    tags = (" orchestrator" if stats["sub"] else "") + (f" {mode_name}" if mode_name else "")
-                    msg = f"\n{model} [{stats['effort'] or 'default'}]{tags}> "
+                    tags = " ".join(t for t in ("orch" if stats["sub"] else "", mode_name) if t)
+                    msg = f"\n{tags} > " if tags else "\n> "
                     prompt_msg = [("class:fuck-prompt", msg)] if mode_name == "fuck" else msg
                     raw = await ps.prompt_async(prompt_msg, default=prefill) if ps else input(msg)
                     prefill = ""
