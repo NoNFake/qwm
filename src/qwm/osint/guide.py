@@ -75,7 +75,7 @@ and single-call LLM synthesis.
 
   Local SearXNG setup (run /searxng anytime to check or reprint):
     sudo systemctl start docker
-    mkdir -p ~/.config/searxng && printf 'use_default_settings: true\nserver:\n  secret_key: "qwm-local-searxng-key"\n  limiter: false\nsearch:\n  formats: [html, json]\n' > ~/.config/searxng/settings.yml
+    mkdir -p ~/.config/searxng && printf 'use_default_settings: true\nserver:\n  secret_key: "%s"\n  limiter: false\nsearch:\n  formats: [html, json]\n' "$(openssl rand -hex 32)" > ~/.config/searxng/settings.yml
     docker run -d --name searxng -p 127.0.0.1:8888:8080 -v ~/.config/searxng/settings.yml:/etc/searxng/settings.yml:ro searxng/searxng:latest
     export QWM_SEARXNG_URL="http://127.0.0.1:8888"
 
