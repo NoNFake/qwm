@@ -401,7 +401,9 @@ async def _warm_ctx(session, current, stats: dict, prompt=None) -> None:
     try:
         md = await _chat._cached_json(session, "https://models.dev/api.json", "cache_models.json")
         lim = _ctx_from_md(md, current()) if isinstance(md, dict) else 0
-    except Exception:
+    except Exception as exc:
+        from .log import get_logger
+        get_logger("qwm.ctx").debug("models.dev warm fetch failed: %s", exc)
         return
     if lim and not stats.get("ctx"):
         stats["ctx"] = lim
