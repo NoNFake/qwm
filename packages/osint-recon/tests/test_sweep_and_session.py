@@ -51,7 +51,7 @@ async def test_session_cookie_injection_and_investigate_case(tmp_path, monkeypat
         tg_resolver=fake_tg_resolve,
     )
     assert any("sessionid=ig_secret_123" in ck for ck in seen_cookies.values()), seen_cookies
-    assert res["search_backend_status"] == "searxng_ok"
+    assert res["search_backend_status"].startswith("searxng_ok ("), res["search_backend_status"]
     assert any(p.platform == "github" for p in res["profiles"])
     assert "+12025550147" in res["seeds"]["phones"]
     assert "alice.w2@example.org" in res["discovered_emails"]
@@ -66,8 +66,11 @@ def test_seed_detection_bounded_dorks_and_passive_host_guard() -> None:
     seeds = _extract_seeds("12025550147", "")
     assert seeds["phones"] == ["+12025550147"] and seeds["handles"] == []
     assert _extract_seeds("example.com", "")["handles"] == []
-    dorks = _build_dorks(_extract_seeds("alice_sec", "Alice Kharkiv alice@example.com"))
-    assert 1 <= len(dorks) <= 7
+    dorks = _build_dorks(_extract_seeds("alice_example", "Alice Berlin alice@example.org"))
+    assert len(dorks) >= 15
+    assert any(d.query == '"alice_example"' for d in dorks)
+    assert any("site:instagram.com" in d.query for d in dorks)
+    assert any("site:linktr.ee" in d.query for d in dorks)
     assert _host_blocked("https://example.com/bio", "passive", "*.example.com", "alice") is True
     assert _host_blocked("https://example.com/bio", "active", "*.example.com", "alice") is False
     assert _host_blocked("https://bio.example.org/x", "passive", "*.example.com", "alice") is False

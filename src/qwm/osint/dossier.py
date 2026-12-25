@@ -1175,13 +1175,36 @@ def export_graphml(graph: OsintGraph, out_path: Path) -> Path:
     return out_path
 
 
+def parse_synthesis_output(raw_text: str) -> tuple[str, list[str]]:
+    """Split LLM synthesis text into (assessment, pivots), keeping sub-blocks inside assessment."""
+    lines = (raw_text or "").splitlines()
+    assessment_lines: list[str] = []
+    pivots: list[str] = []
+    in_pivots = False
+    for ln in lines:
+        stripped = ln.strip()
+        upper = stripped.upper().rstrip(":")
+        if upper == "RECOMMENDED NEXT PIVOTS":
+            in_pivots = True
+            continue
+        if in_pivots:
+            if stripped.startswith(("- ", "* ")) and len(stripped) > 3:
+                pivots.append(stripped[2:].strip())
+            elif stripped and not stripped.startswith(("-", "*")) and stripped.isupper():
+                in_pivots = False
+                assessment_lines.append(ln)
+        else:
+            assessment_lines.append(ln)
+    return "\n".join(assessment_lines).strip(), pivots
+
+
 def build_llm_digest(
     graph: OsintGraph,
     *,
     case_data: dict | None = None,
-    max_chars: int = 6000,
+    max_chars: int = 10000,
 ) -> str:
-    """Build a compact <= 6 KB structured Investigation Digest for single-call LLM synthesis."""
+    """Build a structured Investigation Digest (<= 10 KB) for single-call LLM synthesis."""
     meta = graph.all_meta()
     entities = graph.list_entities(limit=2000)
     rels = graph.list_relations(limit=4000)
@@ -1250,7 +1273,7 @@ def build_llm_digest(
                 parts.append(f"tags={','.join(tgs)}")
             lines.append(" | ".join(parts))
 
-    search_hits: list[tuple[str, str]] = []
+    search_hits: list[tuple[str, str, str]] = []
     seen_hit_urls: set[str] = set()
     for dr in (case_data or {}).get("dorks") or []:
         ex = dr.get("extracted") if isinstance(dr, dict) else getattr(dr, "extracted", {}) or {}
@@ -1260,11 +1283,74 @@ def build_llm_digest(
             u = str(h.get("url") or "").strip()
             if u and u not in seen_hit_urls:
                 seen_hit_urls.add(u)
-                search_hits.append((str(h.get("title") or "-")[:90], u))
+                snip = " ".join(str(h.get("snippet") or "").split())[:160]
+                search_hits.append((str(h.get("title") or "-")[:90], u, snip))
     if search_hits:
         lines.append("")
         lines.append("TOP SEARCH HITS:")
-        lines += [f"- {t} | {u}" for t, u in search_hits[:8]]
+        for t, u, snip in search_hits[:20]:
+            lines.append(f"- {t} | {u}" + (f" | {snip}" if snip else ""))
+
+    fetched_pages = [p for p in ((case_data or {}).get("fetched_pages") or []) if isinstance(p, dict)]
+    if fetched_pages:
+        lines.append("")
+        lines.append("WAVE-2 FETCHED PAGES:")
+        for fp in fetched_pages[:10]:
+            f_url = str(fp.get("url") or "-")
+            f_dn = str(fp.get("display_name") or fp.get("title") or "-")[:60]
+            f_bio = " ".join(str(fp.get("bio") or fp.get("text") or "").split())[:160]
+            f_parts = [f"- {f_dn} | {f_url}"]
+            if f_bio:
+                f_parts.append(f"bio={f_bio}")
+            if fp.get("emails"):
+                f_parts.append(f"emails={','.join(str(x) for x in fp['emails'][:4])}")
+            lines.append(" | ".join(f_parts))
+
+    conns = (case_data or {}).get("connectors") or {}
+    conn_lines: list[str] = []
+    hr = conns.get("hudsonrock") or {}
+    if hr.get("status") == "ok" or hr.get("emails") or hr.get("domains") or hr.get("records"):
+        conn_lines.append(
+            f"- hudsonrock: emails={','.join(str(x) for x in (hr.get('emails') or [])[:6]) or '-'} "
+            f"| domains={','.join(str(x) for x in (hr.get('domains') or [])[:6]) or '-'} "
+            f"| records={len(hr.get('records') or [])}"
+        )
+    for cname in ("intelx", "opencorporates", "passive_dns"):
+        cval = conns.get(cname) or {}
+        if cval.get("status") == "ok" and cval.get("records"):
+            conn_lines.append(f"- {cname}: {len(cval['records'])} records")
+    if r_hits := ((case_data or {}).get("reddit_hits") or []):
+        conn_lines.append(f"- reddit: {len(r_hits)} public hits")
+    if conn_lines:
+        lines.append("")
+        lines.append("BREACH & CONNECTOR FINDINGS:")
+        lines += conn_lines
+
+    tech_lines: list[str] = []
+    for e in entities:
+        if e.get("noise_reason"):
+            continue
+        ek = e["kind"]
+        ea = e.get("attrs") or {}
+        if ek == "domain" and (ea.get("trackers") or ea.get("api_paths") or ea.get("subdomains") or ea.get("buckets")):
+            tech_lines.append(
+                f"- domain:{e['value']} | trackers={ea.get('trackers') or '-'} | "
+                f"apis={','.join((ea.get('api_paths') or [])[:4]) or '-'} | "
+                f"subs={','.join((ea.get('subdomains') or [])[:4]) or '-'}"
+            )
+        elif ek == "repo":
+            tech_lines.append(f"- repo:{e['value']} | {ea.get('sast_note') or 'public repo'}")
+        elif ek == "document" and ea.get("metadata"):
+            tech_lines.append(f"- document:{e['value']} | meta={ea['metadata']}")
+        elif ek == "crypto_addr":
+            tech_lines.append(
+                f"- crypto:{e['value']} | dust_filtered={ea.get('filtered_dust_count', 0)}"
+                + (f" | sats={ea['sats']}" if "sats" in ea else "")
+            )
+    if tech_lines:
+        lines.append("")
+        lines.append("## Technical, Infrastructure & Crypto Surface")
+        lines += tech_lines[:15]
 
     clusters = build_actor_clusters(graph, entities=entities, rels=rels)
     non_stub = [c for c in clusters if not c.get("is_stub")]

@@ -13,7 +13,13 @@ Rules:
 
 Output format (plain text only, no Markdown, no emojis):
 ANALYST ASSESSMENT
-  Concise 3-6 line synthesis of confirmed identity, cross-platform anchors, contacts, geography, and quarantined homonyms.
+  Structured plain-text intelligence breakdown clearly labeling every claim [CONFIRMED] or [LEAD].
+  Include sections (only when data is present in the digest):
+  CONFIRMED FACTS: [CONFIRMED] cross-platform anchors, dHash matches, verified links, SHA-256 prefixes.
+  DISCOVERED PROFILES & BIOS: [LEAD]/[CONFIRMED] non-shell accounts with display name, bio snippet, and outbound links.
+  WEB DORK HITS: key organic search hits with title, raw URL, and snippet.
+  DISCOVERED @TAGS & RECURSIVE PIVOTS: extracted @handles and Wave-2/3 profiles/dorks.
+  CONTACTS, GEO & QUARANTINED HOMONYMS: phones, emails, locations, conflicts, and ruled-out homonyms.
 
 RECOMMENDED NEXT PIVOTS
   - <concrete next pivot 1>

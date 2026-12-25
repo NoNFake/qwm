@@ -46,7 +46,7 @@ async def test_scan_phone_with_custom_cc_nsn_probe_pivot_urls_and_dorks() -> Non
                 {"content-type": "application/json"},
                 json.dumps({"registered": True, "masked_email": "a***@ukr.net"}),
             )
-        if "html.duckduckgo.com/html/" in url:
+        if "lite.duckduckgo.com" in url:
             return HttpResponse(
                 200,
                 url,

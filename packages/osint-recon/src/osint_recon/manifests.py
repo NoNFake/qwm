@@ -93,6 +93,32 @@ def load_manifests(
     return out
 
 
+_NON_PROFILE_URL_SUBSTRINGS = (
+    "username-available",
+    "validate/username",
+    "usernames/validate",
+    "nickavailability",
+    "advancedsearch.php",
+    "/search/query",
+)
+_WILDCARD_TITLE_TEMPLATES = (
+    "minecraft player profile",
+    "siege stats",
+    "dot.profile",
+    "on bereal",
+)
+
+
+def _is_empty_or_available_json(platform: str, data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    if data.get("isAvailable") is True or data.get("isValid") is True:
+        return True
+    if data.get("numFound") == 0 or data.get("total") == 0:
+        return True
+    return platform.lower() == "roblox" and data.get("code") == 0
+
+
 def evaluate_manifest_response(
     manifest: SiteManifest,
     selector: str,
@@ -100,6 +126,16 @@ def evaluate_manifest_response(
     resp: HttpResponse,
 ) -> ProbeResult:
     """Evaluate an HttpResponse against a SiteManifest into a typed ProbeResult."""
+    url_low = (target_url or "").lower()
+    if any(bad in url_low for bad in _NON_PROFILE_URL_SUBSTRINGS):
+        return ProbeResult(
+            platform=manifest.platform,
+            vector=manifest.vector,
+            selector=selector,
+            status=ProbeStatus.NOT_FOUND,
+            url=target_url,
+            http_status=resp.status_code,
+        )
     if block_status := classify_transport_block(resp):
         return ProbeResult(
             platform=manifest.platform,
@@ -152,6 +188,15 @@ def evaluate_manifest_response(
                     http_status=resp.status_code,
                 )
         else:
+            if _is_empty_or_available_json(manifest.platform, json_data):
+                return ProbeResult(
+                    platform=manifest.platform,
+                    vector=manifest.vector,
+                    selector=selector,
+                    status=ProbeStatus.NOT_FOUND,
+                    url=target_url,
+                    http_status=resp.status_code,
+                )
             if manifest.json_not_found_checks and evaluate_json_checks(json_data, manifest.json_not_found_checks):
                 return ProbeResult(
                     platform=manifest.platform,
@@ -250,6 +295,50 @@ def evaluate_manifest_response(
                 )
 
     extracted = run_extractors(manifest.extractors, resp=resp, doc=doc, json_data=json_data)
+    if manifest.tier == "extended":
+        has_user_field = bool(
+            extracted.get("bio")
+            or extracted.get("next_bio")
+            or extracted.get("avatar_url")
+            or extracted.get("links")
+            or extracted.get("outbound_links")
+        )
+        if not has_user_field:
+            return ProbeResult(
+                platform=manifest.platform,
+                vector=manifest.vector,
+                selector=selector,
+                status=ProbeStatus.NOT_FOUND,
+                url=target_url,
+                http_status=resp.status_code,
+            )
+    if doc is not None:
+        from .filters import is_template_bio
+
+        title_low = doc.title.strip().lower()
+        og_title_low = doc.meta.get("og:title", "").strip().lower()
+        bio_val = str(extracted.get("bio") or extracted.get("next_bio") or "").strip()
+        is_wc = any(tpl in title_low or tpl in og_title_low for tpl in _WILDCARD_TITLE_TEMPLATES)
+        is_tpl_bio = is_template_bio(bio_val) or is_template_bio(doc.meta.get("og:description", ""))
+        if is_wc or is_tpl_bio:
+            real_bio = bool(bio_val and not is_template_bio(bio_val))
+            has_user_data = bool(
+                real_bio
+                or extracted.get("avatar_url")
+                or extracted.get("links")
+                or extracted.get("outbound_links")
+                or extracted.get("emails")
+                or extracted.get("phones")
+            )
+            if not has_user_data:
+                return ProbeResult(
+                    platform=manifest.platform,
+                    vector=manifest.vector,
+                    selector=selector,
+                    status=ProbeStatus.NOT_FOUND,
+                    url=target_url,
+                    http_status=resp.status_code,
+                )
     return ProbeResult(
         platform=manifest.platform,
         vector=manifest.vector,

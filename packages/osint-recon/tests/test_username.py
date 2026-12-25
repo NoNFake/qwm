@@ -13,7 +13,7 @@ from osint_recon import (
 
 
 def test_generate_handle_variants_and_extended_manifests() -> None:
-    v_en = generate_handle_variants("Demo_User", max_variants=20, depth=2)
+    v_en = generate_handle_variants("Demo_User", max_variants=20, depth=2, deep=True)
     for expected in (
         "demo_user",
         "demouser",
@@ -28,7 +28,7 @@ def test_generate_handle_variants_and_extended_manifests() -> None:
     ):
         assert expected in v_en, (expected, v_en)
 
-    v_ua = generate_handle_variants("Диана Иванова", max_variants=12, depth=1)
+    v_ua = generate_handle_variants("Диана Иванова", max_variants=12, depth=1, deep=True)
     assert any("diana" in x for x in v_ua) and any("diyana" in x for x in v_ua)
 
     core = load_manifests("username", tier="core")
@@ -207,9 +207,22 @@ async def test_extended_tier_requires_username_and_rejects_generic_pages() -> No
             return HttpResponse(200, url, {"content-type": "text/html"}, "<html><title>Making sure you're not a bot!</title><body>Verifying your browser</body></html>")
         if "generic" in url:
             return HttpResponse(200, url, {"content-type": "text/html"}, "<html><title>All recipes | KitchenAid US</title><body>Welcome</body></html>")
-        return HttpResponse(200, url, {"content-type": "text/html"}, "<html><title>Site</title><body><h1>alice_example</h1></body></html>")
+        return HttpResponse(
+            200,
+            url,
+            {"content-type": "text/html"},
+            '<html><title>Site</title><meta property="og:description" content="Alice bio in Berlin"><body><h1>alice_example</h1></body></html>',
+        )
 
     t = AsyncTransport(request_fn=mock_req)
     assert (await execute_manifest_probe(ext_man, "bot_check", {"username": "bot_check"}, t)).status == ProbeStatus.NOT_FOUND
     assert (await execute_manifest_probe(ext_man, "generic", {"username": "generic"}, t)).status == ProbeStatus.NOT_FOUND
     assert (await execute_manifest_probe(ext_man, "alice_example", {"username": "alice_example"}, t)).status == ProbeStatus.FOUND
+
+    core_wc = SiteManifest(platform="mc_core", vector="username", tier="core", category="gaming", url="https://example.org/mc/{username}", response_type="html")
+
+    async def mock_wc(method, url, headers, json_body, form_body, timeout):
+        _ = (method, headers, json_body, form_body, timeout)
+        return HttpResponse(200, url, {"content-type": "text/html"}, "<html><title>alice_example - Minecraft Player Profile</title><body></body></html>")
+
+    assert (await execute_manifest_probe(core_wc, "alice_example", {"username": "alice_example"}, AsyncTransport(request_fn=mock_wc))).status == ProbeStatus.NOT_FOUND

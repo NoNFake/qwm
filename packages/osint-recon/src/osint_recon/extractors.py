@@ -47,6 +47,13 @@ _SOFT_404_TITLE_MARKERS = (
     "profile not found",
     "doesn't exist",
     "does not exist",
+    "page no longer exists",
+    "sign in",
+    "log in",
+    "spotify – web player",
+    "spotify - web player",
+    "kwai-nuxt-pwa-pc",
+    "fanpop - sign in or register",
 )
 _SOFT_404_BODY_MARKERS = (
     "page not found",
@@ -87,6 +94,7 @@ class HtmlDocument(HTMLParser):
         self._heading_buf: list[str] = []
         self._link_seen: set[str] = set()
         self._skip_depth = 0
+        self._nav_footer_depth = 0
         self._in_title = False
         self._script_kind = ""
         self._script_buf: list[str] = []
@@ -121,6 +129,9 @@ class HtmlDocument(HTMLParser):
         if t in ("style", "noscript", "svg"):
             self._skip_depth += 1
             return
+        if t in ("nav", "footer"):
+            self._nav_footer_depth += 1
+            return
         if t == "title":
             self._in_title = True
         elif t in ("h1", "h2"):
@@ -134,7 +145,7 @@ class HtmlDocument(HTMLParser):
             val = attr_map.get("content", "").strip()
             if key and val and key not in self.meta:
                 self.meta[key] = val[:500]
-        elif t == "a":
+        elif t == "a" and self._nav_footer_depth == 0:
             href = attr_map.get("href", "").strip()
             if href.startswith(("http://", "https://")) and href not in self._link_seen:
                 self._link_seen.add(href)
@@ -154,6 +165,9 @@ class HtmlDocument(HTMLParser):
                         self.next_data = parsed
                     elif kind == "json_ld" and isinstance(parsed, (dict, list)):
                         self.json_ld.append(parsed)
+            return
+        if t in ("nav", "footer") and self._nav_footer_depth > 0:
+            self._nav_footer_depth -= 1
             return
         if t in ("script", "style", "noscript", "svg") and self._skip_depth > 0:
             self._skip_depth -= 1
@@ -212,11 +226,14 @@ def is_waf_challenge(status_code: int, headers: dict[str, str], body: str) -> bo
 def is_soft_404(doc: HtmlDocument, raw_text: str, extra_patterns: list[str] | None = None) -> bool:
     """Return True if an HTTP 200 HTML response matches a missing profile / soft-404 signature."""
     t_low = doc.title.strip().lower()
+    og_low = doc.meta.get("og:title", "").strip().lower()
     vis_low = doc.visible_text[:3000].lower()
     raw_low = raw_text[:12000].lower()
-    if t_low == "bluesky":
+    if t_low in {"bluesky", "twitch", "spotify – web player", "spotify - web player", "kwai-nuxt-pwa-pc"}:
         return True
-    if any(m in t_low for m in _SOFT_404_TITLE_MARKERS):
+    if og_low in {"bluesky", "twitch", "spotify – web player", "spotify - web player", "kwai-nuxt-pwa-pc"}:
+        return True
+    if any(m in t_low or m in og_low for m in _SOFT_404_TITLE_MARKERS):
         return True
     if any(m in vis_low for m in _SOFT_404_BODY_MARKERS):
         return True
@@ -361,6 +378,136 @@ def _is_generic_footer_link(url: str) -> bool:
     return host in _FOOTER_PATH_HOSTS and bool(_FOOTER_PATH_RE.match(parts.path or "/"))
 
 
+from .filters import PLACEHOLDER_AVATAR_TOKENS, is_junk_url
+
+_BAD_AVATAR_TOKENS = PLACEHOLDER_AVATAR_TOKENS
+_EMB_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}")
+_EMB_URL_RE = re.compile(r"https?://[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s\"'<>\\)]*)?")
+_EMB_PHONE_RE = re.compile(r"(?<!\d)\+\d[\d\s().-]{7,18}\d(?!\d)")
+
+
+def _extract_from_embedded_json(payload: Any) -> dict[str, list[str]]:
+    """Extract emails, phones, and non-junk outbound links from __NEXT_DATA__ / JSON-LD payloads."""
+    blob = json.dumps(payload, ensure_ascii=False)
+    emails = sorted({m.lower() for m in _EMB_EMAIL_RE.findall(blob)})[:10]
+    phones = sorted({m.strip() for m in _EMB_PHONE_RE.findall(blob)})[:6]
+    links = [
+        u for u in dict.fromkeys(_EMB_URL_RE.findall(blob))
+        if not is_junk_url(u)
+        and not _is_generic_footer_link(u)
+        and not any(tok in u.lower() for tok in _BAD_AVATAR_TOKENS)
+    ][:15]
+    return {"emails": emails, "phones": phones, "links": links}
+
+
+_SOCIAL_TITLE_PATTERNS = (
+    re.compile(r"^\s*(.+?)\s*\(@([A-Za-z0-9_.-]{2,39})\)\s*(?:•|\||-|/|on\s+Threads|Instagram|TikTok|X|Twitter)", re.IGNORECASE),
+    re.compile(r"^\s*(.+?)\s*\|\s*(?:Instagram|Threads|TikTok|X|Twitter)\s*$", re.IGNORECASE),
+)
+_GENERIC_SOCIAL_TITLES = frozenset(
+    {
+        "instagram", "threads", "threads • log in", "threads - log in", "x", "twitter",
+        "tiktok", "log in", "sign in", "telegram", "null",
+    }
+)
+_METRIC_RE = {
+    "followers": re.compile(r"([\d.,]+[KMBkmb]?)\s+followers?\b", re.IGNORECASE),
+    "following": re.compile(r"([\d.,]+[KMBkmb]?)\s+following\b", re.IGNORECASE),
+    "posts": re.compile(r"([\d.,]+[KMBkmb]?)\s+(?:posts?|threads?|videos?)\b", re.IGNORECASE),
+}
+_CROSS_SOCIAL_URL_RE = re.compile(
+    r"https?://(?:www\.)?(?:instagram\.com|threads\.net|threads\.com|t\.me|tiktok\.com|x\.com|twitter\.com|github\.com|linktr\.ee|taplink\.cc|beacons\.ai|carrd\.co|dot\.cards)/@?[A-Za-z0-9_.+-]{2,64}/?",
+    re.IGNORECASE,
+)
+_CROSS_SKIP_SEGMENTS = frozenset(
+    {
+        "accounts", "login", "signup", "explore", "search", "about", "privacy", "terms",
+        "tos", "help", "support", "static", "legal", "p", "reel", "reels", "stories",
+        "popular", "share", "intent", "home", "download", "apps", "press", "blog",
+        "developers", "business", "ads", "safety", "guidelines", "rsrc.php", "graphql",
+    }
+)
+
+
+def _clean_social_display_name(raw_title: str) -> str:
+    t = " ".join((raw_title or "").split()).strip()
+    if not t:
+        return ""
+    low = t.lower()
+    if low in _GENERIC_SOCIAL_TITLES or low.startswith(("telegram: contact ", "log in to ", "sign in to ")):
+        return ""
+    for pat in _SOCIAL_TITLE_PATTERNS:
+        m = pat.match(t)
+        if m:
+            cand = m.group(1).strip(" •|-–—")
+            if cand and cand.lower() not in _GENERIC_SOCIAL_TITLES:
+                return cand[:120]
+    return ""
+
+
+def extract_social_meta(doc: HtmlDocument, raw_html: str = "", url: str = "") -> dict[str, Any]:
+    """Extract display_name, bio, metrics, avatar_url, and cross-platform outbound_links from social OG/HTML meta."""
+    out: dict[str, Any] = {}
+    og_title = doc.meta.get("og:title") or doc.meta.get("twitter:title") or ""
+    raw_title = og_title or doc.title
+    dn = _clean_social_display_name(raw_title)
+    if dn:
+        out["display_name"] = dn
+
+    desc = (doc.meta.get("og:description") or doc.meta.get("description") or doc.meta.get("twitter:description") or "").strip()
+    if desc:
+        metrics: dict[str, str] = {}
+        for mk, mre in _METRIC_RE.items():
+            mm = mre.search(desc)
+            if mm:
+                metrics[mk] = mm.group(1)
+        if metrics:
+            out["metrics"] = metrics
+        out["bio"] = desc[:400]
+
+    og_img = (doc.meta.get("og:image") or doc.meta.get("twitter:image") or "").strip()
+    if og_img.startswith(("http://", "https://")) and not any(tok in og_img.lower() for tok in _BAD_AVATAR_TOKENS):
+        out["avatar_url"] = og_img
+
+    src_norm = url.strip().lower().split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    src_norm = src_norm.replace("://www.", "://").replace("://threads.com/", "://threads.net/")
+    src_norm = src_norm.removesuffix("/embed")
+
+    scan_parts = [
+        raw_html.replace(r"\/", "/") if raw_html else "",
+        doc.meta.get("og:description", ""),
+        doc.meta.get("description", ""),
+        doc.meta.get("og:see_also", ""),
+        *doc.links,
+    ]
+    found_links: list[str] = []
+    seen_norm: set[str] = set()
+    for part in scan_parts:
+        if not part:
+            continue
+        for cand in _CROSS_SOCIAL_URL_RE.findall(part):
+            u = cand.strip()
+            if is_junk_url(u) or _is_generic_footer_link(u):
+                continue
+            sp = urlsplit(u)
+            first_seg = (sp.path or "/").strip("/").split("/", 1)[0].lstrip("@").lower()
+            if not first_seg or first_seg in _CROSS_SKIP_SEGMENTS or len(first_seg) < 2:
+                continue
+            cnorm = u.lower().split("?", 1)[0].split("#", 1)[0].rstrip("/")
+            cnorm = cnorm.replace("://www.", "://").replace("://threads.com/", "://threads.net/")
+            if cnorm == src_norm or cnorm in seen_norm:
+                continue
+            seen_norm.add(cnorm)
+            found_links.append(u)
+            if len(found_links) >= 15:
+                break
+        if len(found_links) >= 15:
+            break
+    if found_links:
+        out["outbound_links"] = found_links
+    return out
+
+
 def run_extractors(
     extractors: dict[str, str],
     *,
@@ -413,16 +560,43 @@ def run_extractors(
             out.pop("links", None)
 
     if doc is not None:
+        smeta = extract_social_meta(doc, resp.text or "", url=resp.url or "")
         if "display_name" not in out:
-            dn = doc.meta.get("og:title") or doc.title
+            dn = smeta.get("display_name") or doc.meta.get("og:title") or doc.title
             if dn:
                 out["display_name"] = dn[:160]
+        elif smeta.get("display_name"):
+            cleaned_dn = _clean_social_display_name(str(out["display_name"]))
+            if cleaned_dn:
+                out["display_name"] = cleaned_dn
         if "bio" not in out:
-            bio = doc.meta.get("og:description") or doc.meta.get("description")
+            bio = smeta.get("bio") or doc.meta.get("og:description") or doc.meta.get("description")
             if bio:
                 out["bio"] = bio[:400]
-        if "avatar_url" not in out and doc.meta.get("og:image"):
-            out["avatar_url"] = doc.meta["og:image"]
+        if smeta.get("metrics") and "metrics" not in out:
+            out["metrics"] = smeta["metrics"]
+        if "avatar_url" not in out and smeta.get("avatar_url"):
+            out["avatar_url"] = smeta["avatar_url"]
+        elif "avatar_url" in out and any(tok in str(out["avatar_url"]).lower() for tok in _BAD_AVATAR_TOKENS):
+            out.pop("avatar_url", None)
+        if smeta.get("outbound_links"):
+            merged_ob = list(dict.fromkeys([*(out.get("outbound_links") or []), *smeta["outbound_links"]]))[:15]
+            out["outbound_links"] = merged_ob
+            if "links" not in out:
+                out["links"] = merged_ob
+            else:
+                out["links"] = list(dict.fromkeys([*out["links"], *merged_ob]))[:15]
+        if doc.next_data is not None or doc.json_ld:
+            emb_src = [doc.next_data] if doc.next_data is not None else []
+            emb_src.extend(doc.json_ld)
+            emb = _extract_from_embedded_json(emb_src)
+            if emb["emails"] and "emails" not in out:
+                out["emails"] = emb["emails"]
+            if emb["phones"] and "phones" not in out:
+                out["phones"] = emb["phones"]
+            if emb["links"]:
+                merged = list(dict.fromkeys([*(out.get("links") or []), *emb["links"]]))[:15]
+                out["links"] = merged
         if doc.links and "links" not in out:
             filtered_links = [u for u in doc.links if not _is_generic_footer_link(u)][:15]
             if filtered_links:

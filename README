@@ -129,15 +129,26 @@ OSINT mode
   qwm --osint @Demo_User --opsec passive                  run 2/3-wave sweep + synthesis + export
   qwm --osint example.com --opsec semi-passive --scope "*.example.com"
 
-Interactive workflow:
+Interactive workflow (single-command autonomous):
   /opsec passive
+  /osint alice_example instagram: _example_alice_; city: Berlin; phone: +15550100200; 2022..2026
+
+Optional manual overrides:
   /case goal="Verify footprint" object="alice_example" hypothesis="Single operator" time_range="2022..2026"
-  /osint @Demo_User brief context (handles, city, phone, email)
-  /pivot <discovered_handle_or_url>
+  /pivot <value> [--type email|phone|domain|url|username|repo|crypto_addr|ip]
+
+Phase 2 adds a deterministic Context/Relevance Gate (quarantines homonyms before pivoting)
+and an Entity-Typed Transform Registry unifying OSINT with passive AppSec surface checks:
+  web_surface       tracker IDs, robots.txt/sitemap.xml, same-origin JS bundle emails/APIs/subdomains
+  github_commits    non-noreply commit author emails from public PushEvents
+  doc_metadata      stdlib .docx/.xlsx/.pptx (core.xml) and .pdf (/Author, /Creator) metadata
+  btc_trace         passive mempool.space counterparty graph with < 1000 sats dust filtering
 
 OSINT mode runs a deterministic multi-wave Python pipeline (osint-recon) under per-target
-case isolation (.qwm/osint/<slug>/graph.db + evidence/) followed by a single-call LLM
-synthesis on a compact <= 6 KB Investigation Digest (no multi-turn tool loop):
+case isolation (.qwm/osint/<slug>/graph.db + evidence/): automatic Case Charter (source=auto,
+preserving manual /case overrides), Wave 1/2 sweep, bounded 3-target auto-pivot, deterministic
+correlation/conflict detection, single-call LLM synthesis on a <= 10 KB Investigation Digest
+(no multi-turn tool loop), and export of .md, .html, .json, .graphml, and .zip deliverables:
 
   Wave 1   extended 677-site username sweep (explicit brief handles prioritized, soft-404
            and login/captcha gating), batched social/document/Telegram dorks, phone/email
@@ -150,6 +161,13 @@ synthesis on a compact <= 6 KB Investigation Digest (no multi-turn tool loop):
 Search backends (in priority order):
   QWM_SEARXNG_URL -> BRAVE_API_KEY / SERPER_API_KEY -> HTTP fallbacks (ddg_html, ddg_lite,
   bing, mojeek, startpage, yandex) -> headless Playwright (disable with QWM_BROWSER_SEARCH=0).
+  In OSINT mode, qwm auto-probes http://127.0.0.1:8888 on startup; run /searxng to re-check.
+
+  Local SearXNG quickstart:
+    sudo systemctl start docker
+    mkdir -p ~/.config/searxng && printf 'use_default_settings: true\nserver:\n  secret_key: "qwm-local-searxng-key"\n  limiter: false\nsearch:\n  formats: [html, json]\n' > ~/.config/searxng/settings.yml
+    docker run -d --name searxng -p 127.0.0.1:8888:8080 -v ~/.config/searxng/settings.yml:/etc/searxng/settings.yml:ro searxng/searxng:latest
+    export QWM_SEARXNG_URL="http://127.0.0.1:8888"
 
 Optional session cookies and connector keys:
   ~/.config/qwm/osint_sessions.json   instagram_sessionid, x_auth_token, linkedin_li_at

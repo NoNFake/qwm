@@ -9,14 +9,27 @@ and single-call LLM synthesis.
 
 1. QUICKSTART WORKFLOW
 ----------------------
-  1) /opsec passive
-  2) /case goal="Verify footprint" object="alice_example" hypothesis="Single operator" time_range="2022..2026" data_types="social,docs,media"
-  3) /osint @Demo_User instagram: demo_alt; threads: demo_alt; city: Berlin
-  4) /pivot <discovered_handle_or_url>
+  Single-command autonomous flow:
+    1) /opsec passive
+    2) /osint alice_example instagram: _example_alice_; city: Berlin; phone: +15550100200; 2022..2026
+
+  qwm automatically builds the Case Charter (source=auto), runs Wave 1/2 sweep,
+  executes a bounded auto-pivot (up to 3 new bio-card URLs or @handles), runs
+  correlate_anchors + detect_conflicts, synthesizes in one LLM call (<= 10 KB),
+  and exports .md, .html, .json, .graphml, and .zip reports.
+
+  Optional manual overrides:
+    /case goal="Verify footprint" object="alice_example" hypothesis="Single operator" time_range="2022..2026" data_types="social,docs,media"
+    /pivot <value> [--type email|phone|domain|url|username|repo|crypto_addr|ip]
+
+  Smart /pivot auto-classifies handles, emails, phones, domains, URLs, repos,
+  crypto addresses (BTC/ETH), and IPs, then dispatches typed passive transforms
+  (RDAP/DNS/CT/Wayback/web_surface JS bundle scan, GitHub commit author emails,
+  document metadata, and BTC counterparty tracing with dust filtering).
 
   CLI shortcut:
     qwm --mode osint --opsec passive --max-hops 2
-    qwm --osint @Demo_User --opsec passive
+    qwm --osint alice_example --opsec passive
 
 2. REPL COMMANDS
 ----------------
@@ -42,7 +55,7 @@ and single-call LLM synthesis.
   Correlate  Matches same_avatar (dHash dist <= 4), promotes self-linked profiles,
              quarantines regional/script homonyms, and detects geo (>100 km),
              identity, timeline, and RDAP ownership conflicts.
-  Synthesis  Single LLM completion on a compact <= 6 KB Investigation Digest
+  Synthesis  Single LLM completion on a compact <= 10 KB Investigation Digest
              strictly separating Confirmed Facts from Open Questions.
 
   Status labels:
@@ -55,10 +68,16 @@ and single-call LLM synthesis.
 4. SEARCH BACKENDS, SESSIONS & API KEYS
 ---------------------------------------
   Search backend priority:
-    1) QWM_SEARXNG_URL              self-hosted SearXNG JSON endpoint
+    1) QWM_SEARXNG_URL              self-hosted SearXNG JSON endpoint (auto-detects http://127.0.0.1:8888)
     2) BRAVE_API_KEY / SERPER_API_KEY  official search APIs
     3) HTTP fallbacks               ddg_html -> ddg_lite -> bing -> mojeek -> startpage -> yandex
     4) Headless Playwright          enabled unless QWM_BROWSER_SEARCH=0 (up to 6 blocked dorks)
+
+  Local SearXNG setup (run /searxng anytime to check or reprint):
+    sudo systemctl start docker
+    mkdir -p ~/.config/searxng && printf 'use_default_settings: true\nserver:\n  secret_key: "qwm-local-searxng-key"\n  limiter: false\nsearch:\n  formats: [html, json]\n' > ~/.config/searxng/settings.yml
+    docker run -d --name searxng -p 127.0.0.1:8888:8080 -v ~/.config/searxng/settings.yml:/etc/searxng/settings.yml:ro searxng/searxng:latest
+    export QWM_SEARXNG_URL="http://127.0.0.1:8888"
 
   Session cookies (optional):
     ~/.config/qwm/osint_sessions.json

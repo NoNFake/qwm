@@ -142,20 +142,20 @@ async def test_search_engine_ddg_403_and_breaker_fallthrough() -> None:
     assert st2 == ProbeStatus.FOUND and len(hits2) == 1
     assert all("html.duckduckgo.com" not in u for u in calls), calls
 
-    # Startpage fallback when DDG/Bing/Mojeek all return 403/404
-    async def mock_sp(method, url, headers, json_body, form_body, timeout):
+    # Bing fallback when ddg_lite returns 403
+    async def mock_bing(method, url, headers, json_body, form_body, timeout):
         _ = (method, headers, json_body, form_body, timeout)
-        if "startpage.com" in url:
-            sp_html = (
-                '<a class="w-gl__result-title" href="https://github.com/alice_dev">alice_dev Startpage</a>'
-                '<p class="w-gl__description">Python dev alice_dev</p>'
+        if "bing.com/search" in url:
+            b_html = (
+                '<ol><li class="b_algo"><h2><a href="https://github.com/alice_dev">alice_dev Bing</a></h2>'
+                '<div class="b_caption"><p>Python dev alice_dev</p></div></li></ol>'
             )
-            return HttpResponse(200, url, {"content-type": "text/html"}, sp_html)
+            return HttpResponse(200, url, {"content-type": "text/html"}, b_html)
         return HttpResponse(403, url, {}, "blocked")
 
-    sp_engine = SearchEngine(AsyncTransport(request_fn=mock_sp), min_interval=0.0)
-    sp_hits, sp_st, _ = await sp_engine.execute_search('"alice_dev" site:github.com')
-    assert sp_st == ProbeStatus.FOUND and len(sp_hits) == 1 and sp_hits[0].source == "startpage"
+    b_engine = SearchEngine(AsyncTransport(request_fn=mock_bing), min_interval=0.0)
+    b_hits, b_st, _ = await b_engine.execute_search('"alice_dev" site:github.com')
+    assert b_st == ProbeStatus.FOUND and len(b_hits) == 1 and b_hits[0].source == "bing"
 
 
 async def test_search_engine_api_cascade_searxng_and_serper(monkeypatch) -> None:
@@ -221,7 +221,7 @@ async def test_browser_search_fallback_when_http_blocked(monkeypatch) -> None:
     assert res[0].status == ProbeStatus.FOUND and res[0].extracted["hits"][0]["source"] == "browser"
 
 
-async def test_yandex_parser_relevance_rank_and_pagination() -> None:
+async def test_relevance_rank_and_pagination() -> None:
     from osint_recon.search.engine import SearchEngine, rank_hits
 
     # Relevance ranking puts title matches above snippet-only echoes.
@@ -233,21 +233,6 @@ async def test_yandex_parser_relevance_rank_and_pagination() -> None:
         ],
     )
     assert ranked[0].url == "https://example.org/y"
-
-    async def mock_req(method, url, headers, json_body, form_body, timeout):
-        _ = (method, headers, json_body, form_body, timeout)
-        if "yandex.com/search" in url:
-            html = (
-                '<li class="serp-item"><a class="OrganicTitle-Link" href="https://github.com/alice_dev">'
-                "alice_dev Yandex</a>"
-                '<span class="OrganicTextContentSpan">developer alice_dev</span></li>'
-            )
-            return HttpResponse(200, url, {"content-type": "text/html"}, html)
-        return HttpResponse(404, url, {}, "")
-
-    y_engine = SearchEngine(AsyncTransport(request_fn=mock_req), backends=("yandex",), min_interval=0.0)
-    y_hits, y_st, _ = await y_engine.execute_search('"alice_dev"')
-    assert y_st == ProbeStatus.FOUND and len(y_hits) == 1 and y_hits[0].source == "yandex"
 
     page_urls: list[str] = []
 
@@ -267,3 +252,89 @@ async def test_yandex_parser_relevance_rank_and_pagination() -> None:
         "https://example.org/page-two",
     }
     assert any("first=11" in u for u in page_urls), page_urls
+
+
+def test_exact_handle_filter_and_email_hunt_dorks() -> None:
+    from osint_recon.search.dorks import build_web_dorks
+    from osint_recon.search.engine import filter_relevant_hits
+
+    dorks = build_web_dorks(handles=["_example_alice_"], names=["Alice"], locations=["Berlin"])
+    assert any('"@gmail.com"' in d.query for d in dorks)
+    assert any("site:keybase.io" in d.query for d in dorks)
+
+    hits = [
+        SearchHit("Profile _example_alice_", "https://example.org/u/_example_alice_", "Berlin bio", "searxng"),
+        SearchHit("Generic alice page", "https://example.org/alice", "unrelated example", "searxng"),
+    ]
+    kept = filter_relevant_hits('"_example_alice_"', hits)
+    assert [h.url for h in kept] == ["https://example.org/u/_example_alice_"]
+
+
+async def test_phase1_searxng_empty_no_fallback_and_filters(monkeypatch) -> None:
+    from osint_recon.extractors import _extract_from_embedded_json
+    from osint_recon.search.engine import SearchEngine
+    from osint_recon.vectors.username import generate_handle_variants
+
+    calls: list[str] = []
+
+    async def mock_empty(method, url, headers, json_body, form_body, timeout):
+        _ = (method, headers, json_body, form_body, timeout)
+        calls.append(url)
+        return HttpResponse(200, url, {"content-type": "application/json"}, '{"results": []}')
+
+    monkeypatch.setenv("QWM_SEARXNG_URL", "http://127.0.0.1:8888")
+    eng = SearchEngine(AsyncTransport(request_fn=mock_empty), min_interval=0.0)
+    hits, st, err = await eng.execute_search('"alice_example"')
+    assert hits == [] and st == ProbeStatus.NOT_FOUND and err == "api_ok:searxng"
+    assert len(calls) == 1 and "127.0.0.1:8888" in calls[0] and "engines=" not in calls[0], calls
+
+    from osint_recon.models import ProbeResult
+    from osint_recon.sweep import _compute_search_status
+    empty_dr = ProbeResult(platform="General Web", vector="search", selector='"alice_example"', status=ProbeStatus.NOT_FOUND, url="", extracted={"hits": []}, error="api_ok:searxng")
+    assert _compute_search_status([empty_dr] * 5) == "searxng_ok (0/5 hits, 5 empty, 0 failed)"
+
+    cons = generate_handle_variants("alice_example", deep=False)
+    assert "alice" not in cons and "example_alice" not in cons and "aliceexample" not in cons, cons
+
+    emb = _extract_from_embedded_json({
+        "search": "https://example.org/search?q={search_term_string}",
+        "img": "https://example.org/pic.png",
+        "cdn": "https://cdn.example.org/app",
+        "bio": "https://alice.example.org/profile",
+    })
+    assert emb["links"] == ["https://alice.example.org/profile"], emb
+
+
+async def test_searxng_blocked_falls_through_to_serper_and_inurl_phone_dorks(monkeypatch) -> None:
+    from osint_recon.filters import is_template_bio
+    from osint_recon.models import ProbeResult
+    from osint_recon.search.dorks import build_web_dorks, expand_phone_dork_variants
+    from osint_recon.search.engine import SearchEngine, filter_relevant_hits
+    from osint_recon.sweep import _compute_search_status
+
+    async def mock_req(method, url, headers, json_body, form_body, timeout):
+        _ = (method, headers, json_body, form_body, timeout)
+        if "127.0.0.1:8888" in url:
+            return HttpResponse(200, url, {"content-type": "application/json"}, '{"results": [], "unresponsive_engines": [["duckduckgo", "CAPTCHA"]]}')
+        if "google.serper.dev" in url:
+            return HttpResponse(200, url, {"content-type": "application/json"}, '{"organic": [{"title": "alice_example", "link": "https://example.org/alice_example", "snippet": "Berlin"}]}')
+        return HttpResponse(404, url, {}, "")
+
+    monkeypatch.setenv("QWM_SEARXNG_URL", "http://127.0.0.1:8888")
+    monkeypatch.setenv("SERPER_API_KEY", "test-serper")
+    eng = SearchEngine(AsyncTransport(request_fn=mock_req), min_interval=0.0)
+    hits, st, err = await eng.execute_search('"alice_example"')
+    assert st == ProbeStatus.FOUND and hits and hits[0].source == "serper" and err == "searxng_blocked->serper"
+    dr = ProbeResult(platform="General Web", vector="search", selector='"alice_example"', status=st, url="", extracted={"hits": [{"source": "serper"}]}, error=err)
+    assert _compute_search_status([dr]) == "searxng_blocked -> serper_ok (1/1 hits, 0 empty, 0 failed)"
+
+    dorks = build_web_dorks(handles=["alice_example"], phones=["+15550100200"])
+    assert any(d.query == "inurl:alice_example" for d in dorks)
+    assert not filter_relevant_hits("inurl:alice_example", [SearchHit("alice example", "https://example.org/other", "space split")])
+
+    pvars = expand_phone_dork_variants("+15550100200")
+    assert "+15550100200" in pvars and "555-010-0200" in pvars and "555 010 0200" in pvars, pvars
+
+    assert is_template_bio("dot.profile - start networking in seconds")
+    assert is_template_bio("Minecraft server history for user")
+    assert is_template_bio("Rainbow Six Siege stats overview")

@@ -887,6 +887,7 @@ COMMANDS = {
     "/opsec": "show or set OSINT OPSEC mode (passive|semi-passive|active)",
     "/dossier": "export OSINT Markdown/JSON/GraphML dossier",
     "/osint-guide": "print OSINT usage guide, workflow, and result viewers",
+    "/searxng": "check local SearXNG health or print setup commands",
     "/reconnect": "retry the last prompt after a network/DNS failure",
     "/findings": "show, add, or clear engagement findings",
     "/orch": "pick the orchestrator and sub-agent models",
@@ -917,6 +918,7 @@ USAGE = {
     "/opsec": "/opsec [mode]        set passive | semi-passive | active OPSEC mode",
     "/dossier": "/dossier [dir]       export OSINT dossier, JSON, and GraphML (default: reports)",
     "/osint-guide": "/osint-guide        print OSINT usage guide, workflow, and result viewers",
+    "/searxng": "/searxng            check local SearXNG health or print docker setup snippet",
     "/reconnect": "/reconnect          retry the last prompt after a network/DNS failure",
     "/findings": "/findings [note|clear]  show, append to, or clear .qwm/findings.md",
     "/orch": "/orch                pick the main model, then the sub-agent; /orch off disables",
@@ -1492,12 +1494,35 @@ async def loop(
     async def _run_osint_single_pass(raw_args: str) -> None:
         activate_osint(raw_args)
         parsed_target, parsed_ctx = _parse_osint_args(raw_args)
+        parsed_target = parsed_target.rstrip(",")
         slug = stats["case"]
         from .osint import OsintGraph
-        from .osint.collect import collect_sweep
-        from .osint.dossier import build_llm_digest, export_all
+        from .osint.collect import collect_sweep, run_auto_pivots, select_auto_pivots
+        from .osint.correlate import correlate_anchors, detect_conflicts, deterministic_critic
+        from .osint.dossier import build_llm_digest, export_all, parse_synthesis_output
+        from .osint.graph import auto_build_charter
 
         with OsintGraph(case=slug) as graph:
+            # 1. Auto Case Charter (preserve manual /case override).
+            existing_charter = graph.get_charter()
+            if existing_charter.get("source") != "manual":
+                target_mode = "infra" if ("." in parsed_target and "@" not in parsed_target and " " not in parsed_target) else "person"
+                charter = await auto_build_charter(parsed_target, parsed_ctx, target_mode)
+                graph.set_charter(
+                    goal=charter["goal"],
+                    obj=charter["object"],
+                    hypothesis=charter["hypothesis"],
+                    time_range=charter["time_range"],
+                    data_types=charter["data_types"],
+                    source="auto",
+                )
+                print(
+                    f"charter (auto): goal={charter['goal']} | object={charter['object']} | "
+                    f"hypothesis={charter['hypothesis']} | time_range={charter['time_range']} | "
+                    f"data_types={charter['data_types']}",
+                    flush=True,
+                )
+
             _is_tty = sys.stdout.isatty()
 
             def _sweep_progress(msg: str) -> None:
@@ -1507,6 +1532,7 @@ async def loop(
                 else:
                     print(f"  {msg}", flush=True)
 
+            # 2. Deterministic Wave 1 + Wave 2 sweep.
             sweep_res = await collect_sweep(
                 parsed_target,
                 graph,
@@ -1521,17 +1547,79 @@ async def loop(
             if _is_tty:
                 print("\r\x1b[2K", end="", flush=True)
             print(sweep_res["summary"], flush=True)
+
+            # 3. Bounded autonomous auto-pivot (single pass, max 3 items).
+            if int(stats["max_hops"]) >= 2:
+                case_data = sweep_res.get("case_data") or {}
+                seed_handles = set((case_data.get("seeds") or {}).get("handles") or [])
+                seed_handles.add(parsed_target.lstrip("@").lower())
+                fetched_urls = {
+                    str(p.get("url") or "")
+                    for p in (case_data.get("fetched_pages") or [])
+                    if isinstance(p, dict) and p.get("url")
+                }
+                cands = select_auto_pivots(graph, seed_handles, fetched_urls, limit=6)
+                if cands:
+                    labels = ", ".join(c["value"] for c in cands)
+                    print(f"auto-pivot: {len(cands)} candidates ({labels})", flush=True)
+                    await run_auto_pivots(
+                        graph, cands, stats["opsec"],
+                        session=session, scope=stats["scope"], max_hops=int(stats["max_hops"]), case=slug,
+                    )
+                else:
+                    print("auto-pivot: 0 new high-signal candidates", flush=True)
+
+            # 3b. Bounded OSINT <-> AppSec auto-bridge (<= 3 custom domains / GitHub / crypto pivots).
+            from .osint.transforms import is_freemail_domain, is_shared_platform_domain, run_typed_transforms
+            tech_cands: list[tuple[str, str]] = []
+            seen_tech: set[str] = set()
+            for ent in graph.list_entities(limit=1000):
+                if ent.get("noise_reason"):
+                    continue
+                ek = ent.get("kind")
+                ev_val = str(ent.get("value") or "").strip()
+                if (
+                    ek == "domain"
+                    and ev_val
+                    and not is_freemail_domain(ev_val)
+                    and not is_shared_platform_domain(ev_val)
+                    and ev_val.lower() not in seen_tech
+                ):
+                    seen_tech.add(ev_val.lower())
+                    tech_cands.append(("domain", ev_val))
+                elif ek == "crypto_addr" and ev_val and ev_val not in seen_tech:
+                    seen_tech.add(ev_val)
+                    tech_cands.append(("crypto_addr", ev_val))
+                elif ek == "profile" and ev_val.lower().startswith("github:") and ev_val not in seen_tech:
+                    gh_user = ev_val.split(":", 1)[-1]
+                    if gh_user and gh_user not in seen_tech:
+                        seen_tech.add(gh_user)
+                        tech_cands.append(("repo", f"https://github.com/{gh_user}"))
+            if tech_cands:
+                print(f"tech-pivot: {len(tech_cands[:3])} targets ({', '.join(v for _, v in tech_cands[:3])})", flush=True)
+                for tk, tv in tech_cands[:3]:
+                    await run_typed_transforms(
+                        graph, tv, kind=tk, opsec=stats["opsec"], session=session,
+                        scope=stats["scope"], max_hops=int(stats["max_hops"]), case=slug,
+                    )
+
+            # 4. Deterministic correlation, conflict detection & critic verdicts.
+            corr = correlate_anchors(graph, graph.get_meta("operator_brief", ""))
+            confs = detect_conflicts(graph)
+            deterministic_critic(graph, graph.get_meta("operator_brief", ""))
+            sum_now = graph.summary()
+            by_st = sum_now.get("relations_by_status") or {}
+            print(
+                f"correlate: verified={by_st.get('VERIFIED', 0)}, hypotheses={by_st.get('HYPOTHESIS', 0)}, "
+                f"refuted={by_st.get('REFUTED', 0)}, quarantined={corr['quarantined']}, conflicts={len(confs)}",
+                flush=True,
+            )
+
+            # 5. Single-call LLM synthesis & export.
             assessment = ""
             pivots: list[str] = []
             osint_eff = stats.get("effort") or "medium"
-            if os.getenv("QWM_API_KEY", "").strip():
-                from .osint.correlate import critique_all
-
-                print("  critic: reviewing candidate relations...", flush=True)
-                crevs = await critique_all(session, graph, model, osint_eff, stats=stats)
-                if crevs:
-                    print(f"critic: reviewed {len(crevs)} relations", flush=True)
-            digest = build_llm_digest(graph, case_data=sweep_res.get("case_data"), max_chars=6000)
+            digest = build_llm_digest(graph, case_data=sweep_res.get("case_data"), max_chars=10000)
             if os.getenv("QWM_API_KEY", "").strip():
                 print(f"  synthesis: calling {model} (digest {len(digest)} chars)...", flush=True)
                 reply = await stream(
@@ -1545,11 +1633,7 @@ async def loop(
                 rtxt = (reply.text or "").strip()
                 if rtxt:
                     print("", flush=True)
-                    assessment = rtxt
-                    for ln in rtxt.splitlines():
-                        s = ln.strip()
-                        if s.startswith(("- ", "* ")) and len(s) > 3:
-                            pivots.append(s[2:].strip())
+                    assessment, pivots = parse_synthesis_output(rtxt)
             exp = export_all(
                 graph,
                 Path.cwd() / "reports",
@@ -1928,23 +2012,36 @@ async def loop(
                 print("pivot: start an OSINT case first (/osint <target>)")
                 return ""
             from .osint import OsintGraph
-            from .osint.collect import collect
-            from .osint.correlate import correlate_anchors, detect_conflicts
+            from .osint.correlate import correlate_anchors, detect_conflicts, deterministic_critic
             from .osint.dossier import export_all
+            from .osint.transforms import classify_entity, run_typed_transforms
+            parts = arg.split()
+            override_kind: str | None = None
+            target_val = arg
+            if "--type" in parts:
+                ti = parts.index("--type")
+                if ti + 1 < len(parts):
+                    override_kind = parts[ti + 1].strip().lower()
+                    target_val = " ".join(p for i, p in enumerate(parts) if i not in (ti, ti + 1)).strip()
             with OsintGraph(case=case_name) as g:
-                is_url = arg.startswith(("http://", "https://")) or ("." in arg and "/" in arg)
-                if is_url:
-                    pres = await collect("fetch_page", arg, g, session, opsec=stats["opsec"], scope=stats["scope"], max_hops=int(stats["max_hops"]), case=case_name)
-                    print(pres["summary"])
-                else:
-                    hdl = arg.lstrip("@")
-                    p_enum = await collect("username_enum", hdl, g, session, opsec=stats["opsec"], scope=stats["scope"], max_hops=int(stats["max_hops"]), case=case_name)
-                    print(p_enum["summary"])
-                    p_dork = await collect("social_dork", hdl, g, session, opsec=stats["opsec"], scope=stats["scope"], max_hops=int(stats["max_hops"]), case=case_name)
-                    print(p_dork["summary"])
+                chosen_kind = override_kind or classify_entity(target_val)
+                print(f"pivot({chosen_kind}): {target_val}")
+                t_res = await run_typed_transforms(
+                    g, target_val, kind=chosen_kind, opsec=stats["opsec"],
+                    session=session, scope=stats["scope"], max_hops=int(stats["max_hops"]), case=case_name,
+                )
+                for line in t_res["summaries"]:
+                    if line:
+                        print(f"  {line}")
                 corr = correlate_anchors(g, g.get_meta("operator_brief", ""))
                 confs = detect_conflicts(g)
-                print(f"correlate: avatar={corr['avatar_matches']}, linked={corr['linked_promotions']}, quarantined={corr['quarantined']}, conflicts={len(confs)}")
+                deterministic_critic(g, g.get_meta("operator_brief", ""))
+                sum_now = g.summary()
+                by_st = sum_now.get("relations_by_status") or {}
+                print(
+                    f"correlate: verified={by_st.get('VERIFIED', 0)}, hypotheses={by_st.get('HYPOTHESIS', 0)}, "
+                    f"refuted={by_st.get('REFUTED', 0)}, quarantined={corr['quarantined']}, conflicts={len(confs)}"
+                )
                 exp = export_all(g, Path.cwd() / "reports", slug=case_name)
                 print(f"dossier updated: {exp['md']} (verified={exp['verified']}, hypotheses={exp['hypotheses']})")
             return ""
@@ -2004,6 +2101,16 @@ async def loop(
         if text in ("/osint-guide", "/osint-help"):
             from .osint.guide import format_osint_guide
             print(format_osint_guide())
+            return ""
+        if text == "/searxng":
+            from osint_recon import resolve_search_backend_status
+            st, url = resolve_search_backend_status()
+            if st in ("searxng_ok", "searxng_autodetected"):
+                print(f"search: SearXNG active at {url} ({st})")
+            elif st == "api_key_configured":
+                print("search: API key backend configured (BRAVE_API_KEY / SERPER_API_KEY)")
+            else:
+                print(_SEARXNG_SETUP_NOTICE)
             return ""
         if text == "/fuck" or text.startswith("/fuck "):
             arg = text[5:].strip().lower()
@@ -2175,6 +2282,13 @@ async def loop(
         else:
             for row in banner:
                 print(row)
+        if profile == "osint":
+            from osint_recon import resolve_search_backend_status
+            _sb_st, _sb_url = resolve_search_backend_status()
+            if _sb_st == "searxng_autodetected":
+                print(f"\033[2msearch: auto-detected SearXNG at {_sb_url}\033[0m")
+            elif _sb_st in ("missing", "searxng_unreachable"):
+                print(_SEARXNG_SETUP_NOTICE)
         if initial_target:
             await _run_osint_single_pass(initial_target)
         while True:
@@ -2261,6 +2375,15 @@ async def loop(
 
 
 
+
+
+_SEARXNG_SETUP_NOTICE = """\
+search backend: none configured (HTML dorks may hit captchas; set BRAVE_API_KEY/SERPER_API_KEY or start local SearXNG):
+  sudo systemctl start docker
+  mkdir -p ~/.config/searxng && printf 'use_default_settings: true\\nserver:\\n  secret_key: "qwm-local-searxng-key"\\n  limiter: false\\nsearch:\\n  formats: [html, json]\\n' > ~/.config/searxng/settings.yml
+  docker run -d --name searxng -p 127.0.0.1:8888:8080 -v ~/.config/searxng/settings.yml:/etc/searxng/settings.yml:ro searxng/searxng:latest
+  export QWM_SEARXNG_URL="http://127.0.0.1:8888"
+"""
 
 
 def selftest() -> None:

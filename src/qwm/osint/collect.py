@@ -13,6 +13,7 @@ import time
 import uuid
 from fnmatch import fnmatch
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 import aiohttp
@@ -2024,11 +2025,11 @@ def _extract_bsky_follows(json_text: str) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def generate_handle_variants(handle: str, max_variants: int = 20) -> list[str]:
-    """Generate realistic lowercase username permutations (reversals, collapsed consonants, translits, affixes) via osint-recon."""
+def generate_handle_variants(handle: str, max_variants: int = 20, *, deep: bool = False) -> list[str]:
+    """Generate realistic lowercase username permutations via osint-recon."""
     from osint_recon import generate_handle_variants as _recon_variants
 
-    return _recon_variants(handle, max_variants=max_variants, depth=2)
+    return _recon_variants(handle, max_variants=max_variants, depth=2, deep=deep)
 
 
 async def collect_handle_variants(
@@ -3175,7 +3176,49 @@ async def collect_fetch_page(
     doc = HtmlDocument.parse(html, max_chars=3500)
     visible = doc.visible_text
     title = doc.title.strip() or doc.meta.get("og:title", "")
+
+    from osint_recon import extract_social_meta
+
+    smeta = extract_social_meta(doc, html, url=url)
+    def _ingest_social_profile(meta_d: dict) -> dict | None:
+        if not meta_d:
+            return None
+        h_clean = host.removeprefix("www.")
+        seg = (parts.path or "/").strip("/").split("/", 1)[0].lstrip("@").lower()
+        if seg in ("s", "channel") and len((parts.path or "/").strip("/").split("/")) > 1:
+            seg = (parts.path or "/").strip("/").split("/")[1].lstrip("@").lower()
+        plat_map = {
+            "instagram.com": "instagram",
+            "threads.net": "threads",
+            "threads.com": "threads",
+            "t.me": "telegram",
+            "x.com": "x",
+            "twitter.com": "x",
+            "tiktok.com": "tiktok",
+            "github.com": "github",
+        }
+        plat = next((v for k, v in plat_map.items() if h_clean == k or h_clean.endswith(f".{k}")), "")
+        if not plat or not seg or seg in _SOCIAL_NOISE_HANDLES:
+            return None
+        pattrs = {k: v for k, v in meta_d.items() if v}
+        pattrs["url"] = url
+        graph.add_entity("profile", f"{plat}:{seg}", hop=1, attrs=pattrs)
+        return {"platform": plat, "handle": seg, **pattrs}
+
     if _is_consent_or_login_wall(url, host, title, visible):
+        prof_meta = _ingest_social_profile(smeta)
+        if prof_meta and (smeta.get("display_name") or smeta.get("bio") or smeta.get("outbound_links") or smeta.get("avatar_url")):
+            graph.add_evidence(ev, summary=f"fetch_page({url}): og_meta extracted from login wall")
+            out_lw = _ok(
+                f"fetch_page({url}): HTTP {status} (login-wall OG meta: name={smeta.get('display_name') or '-'}, links={len(smeta.get('outbound_links') or [])})",
+                1,
+                0,
+                ev["sha256"],
+                detail=json.dumps(smeta, ensure_ascii=False),
+            )
+            out_lw["social_meta"] = smeta
+            out_lw["status"] = "ok_og_meta"
+            return out_lw
         graph.add_evidence(ev, summary=f"fetch_page({url}): blocked_consent")
         res = _fail(
             f"fetch_page({url}): blocked_consent (consent wall or login interstitial)",
@@ -3185,8 +3228,9 @@ async def collect_fetch_page(
         res["evidence_sha256"] = ev["sha256"]
         return res
 
+    _ingest_social_profile(smeta)
     spa_facts, spa_urls = _extract_spa_data(_spa_payloads(doc))
-    links = list(dict.fromkeys([*doc.links, *spa_urls]))
+    links = list(dict.fromkeys([*(smeta.get("outbound_links") or []), *doc.links, *spa_urls]))
     spa_blob = "\n".join(spa_facts)
     self_t = graph.get_meta("target", "").strip().lstrip("@").lower()
     rich = _extract_rich_clues(
@@ -3263,13 +3307,15 @@ async def collect_fetch_page(
     title_sn = _sanitize_untrusted_text(title or "-")[:80]
     desc_sn = _sanitize_untrusted_text(desc)[:240]
     desc_part = f", desc={desc_sn!r}" if desc_sn else ""
-    return _ok(
+    out_fp = _ok(
         f"fetch_page({url}): HTTP {status}, title={title_sn!r}{desc_part}, {len(links)} links, {len(rich['handles'])} handles, {len(rich['emails'])} emails, {len(rich['phones'])} phones",
         added_e,
         added_r,
         ev["sha256"],
         detail="\n".join(detail_lines),
     )
+    out_fp["social_meta"] = smeta
+    return out_fp
 
 
 _EXIF_KEEP_KEYS = frozenset(
@@ -3625,9 +3671,14 @@ async def collect_phone_intel(
         "country": info.country,
         "carrier": info.carrier,
         "line_type": info.line_type,
+        "timezone": info.timezones[0] if info.timezones else "",
         "timezones": info.timezones,
         "variants": info.variants,
         "pivot_urls": info.pivot_urls,
+        "passive_previews": {
+            k: {"url": u, "status": "lead_unverified"}
+            for k, u in info.pivot_urls.items()
+        },
     }
     graph.add_entity("phone", info.e164, hop=seed_hop, attrs=phone_attrs)
 
@@ -4291,11 +4342,11 @@ async def collect_sweep(
     def _probe_dicts(items):
         return [x.to_dict() if hasattr(x, "to_dict") else x for x in items]
 
-    probe_keys = ("profiles", "all_username_results", "dorks", "phones", "emails")
+    probe_keys = ("profiles", "all_username_results", "dorks", "phones", "emails", "pivot_profiles")
     bundle = {k: v for k, v in res.items() if k not in probe_keys and k != "screenshots"}
     bundle.update({k: _probe_dicts(res.get(k, [])) for k in probe_keys})
     ev = save_evidence(
-        json.dumps(bundle, ensure_ascii=False),
+        json.dumps(bundle, ensure_ascii=False, default=lambda o: o.to_dict() if hasattr(o, "to_dict") else str(o)),
         source_family="osint_sweep",
         tier="primary",
         url=f"sweep://{clean}",
@@ -4399,9 +4450,20 @@ async def collect_sweep(
         added_r += 1
 
     for pr in res["phones"]:
-        if pr.status == ProbeStatus.FOUND and pr.platform == "phonenumbers":
-            if e164 := str((pr.extracted or {}).get("e164") or ""):
-                ph_id, ph_cr = graph.add_entity("phone", e164, hop=1 if seed_id else 0, attrs=dict(pr.extracted or {}))
+        if pr.platform == "phonenumbers":
+            ex_p = dict(pr.extracted or {})
+            if e164 := str(ex_p.get("e164") or ""):
+                tzs = ex_p.get("timezones") or []
+                if tzs and not ex_p.get("timezone"):
+                    ex_p["timezone"] = str(tzs[0])
+                piv_urls = ex_p.get("pivot_urls") or {}
+                if piv_urls and "passive_previews" not in ex_p:
+                    has_tg = bool(ex_p.get("telegram_display_name") or ex_p.get("telegram_avatar_url"))
+                    ex_p["passive_previews"] = {
+                        k: {"url": u, "status": "found" if (k == "telegram" and has_tg) else "lead_unverified"}
+                        for k, u in piv_urls.items()
+                    }
+                ph_id, ph_cr = graph.add_entity("phone", e164, hop=1 if seed_id else 0, attrs=ex_p)
                 added_e += int(ph_cr)
                 if ph_id != seed_id:
                     graph.add_relation(seed_id, ph_id, "uses_phone", evidence_meta=ev, summary=f"Brief/sweep phone {e164}")
@@ -4422,6 +4484,28 @@ async def collect_sweep(
             added_r += 1
 
     conns = res.get("connectors") or {}
+    hr = conns.get("hudsonrock") or {}
+    if hr.get("status") == "ok":
+        for em in (hr.get("emails") or [])[:10]:
+            em_s = str(em).strip().lower()
+            if "@" in em_s:
+                heid, h_cr = graph.add_entity("email", em_s, hop=1, attrs={"source": "hudsonrock"})
+                added_e += int(h_cr)
+                graph.add_relation(seed_id, heid, "breach_exposure", evidence_meta=ev, summary=f"HudsonRock email: {em_s}")
+                added_r += 1
+        for dom in (hr.get("domains") or [])[:10]:
+            dom_s = str(dom).strip().lower()
+            if dom_s:
+                hdid, d_cr = graph.add_entity("domain", dom_s, hop=1, attrs={"source": "hudsonrock"})
+                added_e += int(d_cr)
+                graph.add_relation(seed_id, hdid, "breach_exposure", evidence_meta=ev, summary=f"HudsonRock domain: {dom_s}")
+                added_r += 1
+        for rec in (hr.get("records") or [])[:10]:
+            label = str(rec.get("date_compromised") or rec.get("computer_name") or "stealer_log").strip()
+            hsid, hs_cr = graph.add_entity("service", f"hudsonrock:{label}", hop=1, attrs={"platform": "hudsonrock", **rec})
+            added_e += int(hs_cr)
+            graph.add_relation(seed_id, hsid, "breach_exposure", evidence_meta=ev, summary=f"HudsonRock record: {label}")
+            added_r += 1
     ix = conns.get("intelx") or {}
     if ix.get("status") == "ok":
         for rec in (ix.get("records") or [])[:10]:
@@ -4450,6 +4534,9 @@ async def collect_sweep(
                 graph.add_relation(seed_id, pid_ip, "resolves_to", evidence_meta=ev, summary=f"Passive DNS {rec.get('source', '')}: {ip_s}")
                 added_r += 1
 
+    from .gate import apply_relevance_gate
+
+    gate_res = apply_relevance_gate(graph, brief=merged_brief)
     corr = correlate_anchors(graph, merged_brief)
     conflicts = detect_conflicts(graph)
     diff = graph.record_snapshot()
@@ -4462,6 +4549,7 @@ async def collect_sweep(
     out = _ok(
         f"sweep({clean}): {len(res['profiles'])} profiles, {len(res['avatars'])} avatars, "
         f"search={res['search_backend_status']}, "
+        f"gate(pass={gate_res['passed']}, quar={gate_res['quarantined']}), "
         f"corr(avatar={corr['avatar_matches']}, linked={corr['linked_promotions']}, quarantined={corr['quarantined']}, conflicts={len(conflicts)})"
         + change_note,
         added_e,
@@ -4545,3 +4633,191 @@ async def collect(
     if collector == "http_trackers":
         return await collect_http_trackers(target, graph, session, fetch_fn=fetch_fn, **common)
     return _fail(f"unknown collector: {collector!r}")
+
+
+from osint_recon.filters import BIO_AGGREGATOR_HOSTS as _AUTO_PIVOT_BIO_HOSTS
+from osint_recon.filters import RESERVED_ROUTE_HANDLES as _AUTO_PIVOT_RESERVED
+
+
+_AUTO_PIVOT_SOCIAL_PLATFORMS = frozenset({"instagram", "threads", "telegram", "tiktok", "x", "github"})
+
+
+def select_auto_pivots(
+    graph: OsintGraph,
+    seed_handles: set[str],
+    already_fetched_urls: set[str],
+    limit: int = 6,
+) -> list[dict[str, str]]:
+    """Select up to `limit` highest-signal explicit brief social profiles, bio-card URLs, and @handles."""
+    if limit <= 0:
+        return []
+    seeds_low = {h.strip().lstrip("@").lower() for h in seed_handles if h and h.strip()}
+    fetched_low = {u.strip().rstrip("/").lower() for u in already_fetched_urls if u and u.strip()}
+    with contextlib.suppress(Exception):
+        for (ev_url,) in graph.conn.execute(
+            "SELECT url FROM evidence WHERE url IS NOT NULL AND url != '' AND source_family IN ('web_page', 'wave2_fetch')"
+        ):
+            fetched_low.add(str(ev_url).strip().rstrip("/").lower())
+
+    ents = graph.list_entities(limit=2000)
+    rels = graph.list_relations(limit=4000)
+    noise_handles: set[str] = set()
+    for e in ents:
+        if e.get("noise_reason"):
+            noise_handles.add(str(e.get("value") or "").strip().lstrip("@").lower())
+
+    social_cands: list[dict[str, str]] = []
+    url_cands: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+    for e in ents:
+        if e.get("noise_reason"):
+            continue
+        attrs = e.get("attrs") or {}
+        if e.get("kind") == "profile":
+            pv = str(e.get("value") or "").strip().lower()
+            plat = pv.split(":", 1)[0] if ":" in pv else ""
+            hdl = pv.split(":", 1)[1].lstrip("@") if ":" in pv else ""
+            pu = str(attrs.get("url") or "").strip()
+            pnorm = pu.rstrip("/").lower()
+            if (
+                plat in _AUTO_PIVOT_SOCIAL_PLATFORMS
+                and pu.startswith(("http://", "https://"))
+                and pnorm not in fetched_low
+                and pnorm not in seen_urls
+                and (attrs.get("source") == "operator_brief" or hdl in seeds_low)
+            ):
+                seen_urls.add(pnorm)
+                social_cands.append({"kind": "url", "value": pu, "reason": f"brief_social:{plat}"})
+        raw_urls: list[str] = []
+        for k in ("url", "outbound_links", "bio_links", "links"):
+            v = attrs.get(k)
+            if isinstance(v, str):
+                raw_urls.append(v)
+            elif isinstance(v, list):
+                raw_urls.extend(str(x) for x in v if isinstance(x, str))
+        for raw_u in raw_urls:
+            u = raw_u.strip()
+            norm = u.rstrip("/").lower()
+            if not u.startswith(("http://", "https://")) or norm in fetched_low or norm in seen_urls:
+                continue
+            host = (urlsplit(u).hostname or "").lower().removeprefix("www.")
+            if any(host == bh or host.endswith(f".{bh}") for bh in _AUTO_PIVOT_BIO_HOSTS):
+                seen_urls.add(norm)
+                url_cands.append({"kind": "url", "value": u, "reason": f"bio_aggregator:{host}"})
+
+    handle_cands: list[dict[str, str]] = []
+    seen_handles: set[str] = set()
+    for r in rels:
+        if r.get("rel_type") not in ("mentions_handle", "related_handle"):
+            continue
+        val = str(r.get("dst_value") or "").strip().lstrip("@").lower()
+        if (
+            len(val) < 3
+            or val in seeds_low
+            or val in _AUTO_PIVOT_RESERVED
+            or val in noise_handles
+            or val in seen_handles
+        ):
+            continue
+        seen_handles.add(val)
+        handle_cands.append({"kind": "handle", "value": val, "reason": f"rel:{r['rel_type']}"})
+
+    for e in ents:
+        if e.get("noise_reason"):
+            continue
+        attrs = e.get("attrs") or {}
+        for tag in attrs.get("tags") or []:
+            val = str(tag).strip().lstrip("@").lower()
+            if (
+                len(val) < 3
+                or val in seeds_low
+                or val in _AUTO_PIVOT_RESERVED
+                or val in noise_handles
+                or val in seen_handles
+            ):
+                continue
+            seen_handles.add(val)
+            handle_cands.append({"kind": "handle", "value": val, "reason": "profile_tag"})
+
+    return (social_cands + url_cands + handle_cands)[:limit]
+
+
+def _social_fallback_urls(url: str) -> list[str]:
+    """Return public metadata fallback URLs for Instagram/Threads/Telegram profile URLs."""
+    sp = urlsplit(url.strip())
+    host = (sp.hostname or "").lower().removeprefix("www.")
+    seg = (sp.path or "/").strip("/").split("/", 1)[0].lstrip("@")
+    if not seg or seg.lower() in _AUTO_PIVOT_RESERVED:
+        return []
+    if host == "instagram.com":
+        return [
+            f"https://www.instagram.com/{seg}/embed/",
+            f"https://www.instagram.com/{seg}/channel/",
+        ]
+    if host in ("threads.net", "threads.com"):
+        return [f"https://www.threads.net/@{seg}/embed"]
+    if host == "t.me":
+        return [f"https://t.me/s/{seg}"]
+    return []
+
+
+async def run_auto_pivots(
+    graph: OsintGraph,
+    candidates: list[dict[str, str]],
+    opsec: str,
+    render_js: bool = False,
+    *,
+    session: Any = None,
+    scope: str = "",
+    max_hops: int = 2,
+    case: str | None = None,
+    fetch_fn=None,
+) -> list[str]:
+    """Execute a single bounded pass (max 6 items) over selected URL/handle auto-pivot candidates."""
+    summaries: list[str] = []
+    case_name = case or graph.case
+    seed_val = (graph.get_meta("target") or "").strip().lstrip("@").lower()
+    seed_id, _ = graph.add_entity("username", seed_val, hop=0) if seed_val else (None, False)
+
+    for item in candidates[:6]:
+        kind = str(item.get("kind") or "").strip().lower()
+        val = str(item.get("value") or "").strip()
+        if not val:
+            continue
+        if kind == "url":
+            res = await collect_fetch_page(
+                val, graph, session, opsec=opsec, scope=scope, max_hops=max_hops,
+                case=case_name, render_js=render_js, fetch_fn=fetch_fn,
+            )
+            summaries.append(f"url({val}): {res.get('summary', '')}")
+            smeta = res.get("social_meta") or {}
+            host = (urlsplit(val).hostname or "").lower().removeprefix("www.")
+            need_fb = (host == "t.me") or (
+                host in ("instagram.com", "threads.net", "threads.com")
+                and (not smeta.get("display_name") or not smeta.get("outbound_links"))
+            )
+            if need_fb:
+                for fb_url in _social_fallback_urls(val):
+                    if fb_url.rstrip("/").lower() == val.rstrip("/").lower():
+                        continue
+                    fb_res = await collect_fetch_page(
+                        fb_url, graph, session, opsec=opsec, scope=scope, max_hops=max_hops,
+                        case=case_name, render_js=render_js, fetch_fn=fetch_fn,
+                    )
+                    summaries.append(f"url_fb({fb_url}): {fb_res.get('summary', '')}")
+        elif kind == "handle":
+            hdl = val.lstrip("@").lower()
+            h_id, _ = graph.add_entity("username", hdl, hop=1)
+            if seed_id and h_id != seed_id:
+                ev = save_evidence(f"auto_pivot handle {hdl}", source_family="auto_pivot", tier="secondary", url=f"pivot://{hdl}", ext="txt", root=graph.root, case=case_name)
+                graph.add_relation(seed_id, h_id, "related_handle", evidence_meta=ev, summary=f"Auto-pivot handle @{hdl}")
+            p_enum = await collect(
+                "username_enum", hdl, graph, session, opsec=opsec, scope=scope, max_hops=max_hops,
+                case=case_name, fetch_fn=fetch_fn,
+            )
+            p_dork = await collect(
+                "social_dork", f'"{hdl}"', graph, session, opsec=opsec, scope=scope, max_hops=max_hops,
+                case=case_name, fetch_fn=fetch_fn,
+            )
+            summaries.append(f"handle({hdl}): {p_enum.get('summary', '')}; {p_dork.get('summary', '')}")
+    return summaries

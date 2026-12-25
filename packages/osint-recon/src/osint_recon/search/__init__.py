@@ -18,6 +18,7 @@ from .dorks import (
     build_phone_dorks,
     build_phone_variant_dorks,
     build_telegram_post_dorks,
+    build_web_dorks,
 )
 from .engine import (
     CircuitBreaker,
@@ -28,6 +29,7 @@ from .engine import (
     extract_emails_from_hits,
     extract_usernames_from_email,
     filter_relevant_hits,
+    resolve_search_backend_status,
     search_dorks,
 )
 
@@ -51,11 +53,13 @@ __all__ = [
     "build_phone_dorks",
     "build_phone_variant_dorks",
     "build_telegram_post_dorks",
+    "build_web_dorks",
     "dedupe_hits",
     "detect_input_type",
     "extract_domains_from_hits",
     "extract_emails_from_hits",
     "extract_usernames_from_email",
     "filter_relevant_hits",
+    "resolve_search_backend_status",
     "search_dorks",
 ]
