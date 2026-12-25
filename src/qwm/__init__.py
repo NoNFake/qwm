@@ -2532,28 +2532,45 @@ def main() -> None:
     effort = _effort(raw)
     if effort and effort not in EFFORTS:
         raise SystemExit(f"qwm: invalid effort {raw!r}; use {', '.join(EFFORTS)} or off")
+    def _run_with_sigterm(coro):
+        import signal
+        prev = signal.getsignal(signal.SIGTERM)
+        def _on_term(_signum, _frame):
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGTERM, _on_term)
+        try:
+            return asyncio.run(coro)
+        finally:
+            signal.signal(signal.SIGTERM, prev)
+
     if args.osint is not None:
         if os.getenv("QWM_API_KEY", "").strip():
             try:
-                asyncio.run(loop(
+                _run_with_sigterm(loop(
                     args.model, args.yes, effort, args.scope or "",
                     profile="osint", opsec=args.opsec, max_hops=args.max_hops,
                     initial_target=args.osint,
                 ))
             except KeyboardInterrupt:
-                pass
+                return
             return
-        asyncio.run(_osint_pipeline(
-            args.osint, args.model, effort, args.opsec, args.scope or "", args.max_hops,
-            args.critic, args.critic_model,
-        ))
+        try:
+            _run_with_sigterm(_osint_pipeline(
+                args.osint, args.model, effort, args.opsec, args.scope or "", args.max_hops,
+                args.critic, args.critic_model,
+            ))
+        except KeyboardInterrupt:
+            raise SystemExit(143)
         return
     if args.scan is not None:
-        asyncio.run(_scan_pipeline(
-            Path(args.scan), args.model, effort, args.yes,
-            args.verify_patch, args.test_cmd, args.python, args.sarif, args.external,
-            all_sinks=args.all_sinks, critic=args.critic, critic_model=args.critic_model,
-        ))
+        try:
+            _run_with_sigterm(_scan_pipeline(
+                Path(args.scan), args.model, effort, args.yes,
+                args.verify_patch, args.test_cmd, args.python, args.sarif, args.external,
+                all_sinks=args.all_sinks, critic=args.critic, critic_model=args.critic_model,
+            ))
+        except KeyboardInterrupt:
+            raise SystemExit(143)
         return
     if args.eval is not None:
         from .eval import run_ab_eval, run_eval
@@ -2566,7 +2583,7 @@ def main() -> None:
         asyncio.run(run_eval(_system(scope), models, effort))
         return
     try:
-        asyncio.run(loop(
+        _run_with_sigterm(loop(
             args.model, args.yes, effort, args.scope or "",
             profile=args.mode, opsec=args.opsec, max_hops=args.max_hops,
         ))
