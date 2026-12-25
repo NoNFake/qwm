@@ -2138,7 +2138,7 @@ async def loop(
                     "* you alone are responsible for every action taken.",
                 )
                 if sys.stdout.isatty():
-                    for art, row in zip(_mascot("fuck"), notice):
+                    for art, row in zip(_mascot("fuck"), notice, strict=False):
                         print(f"{_FUCK_ANSI}{art}  {row}\033[0m")
                 else:
                     for row in notice:
@@ -2279,7 +2279,7 @@ async def loop(
             "\033[2mtype / for commands · /help <cmd> · Tab completes options · Shift+Tab toggles the orchestrator\033[0m",
         )
         if sys.stdout.isatty():
-            for art, row in zip(_mascot(mode_name), banner):
+            for art, row in zip(_mascot(mode_name), banner, strict=False):
                 print(f"{art}  {row}")
         else:
             for row in banner:
@@ -2560,7 +2560,7 @@ def main() -> None:
                 args.critic, args.critic_model,
             ))
         except KeyboardInterrupt:
-            raise SystemExit(143)
+            raise SystemExit(143) from None
         return
     if args.scan is not None:
         try:
@@ -2570,7 +2570,7 @@ def main() -> None:
                 all_sinks=args.all_sinks, critic=args.critic, critic_model=args.critic_model,
             ))
         except KeyboardInterrupt:
-            raise SystemExit(143)
+            raise SystemExit(143) from None
         return
     if args.eval is not None:
         from .eval import run_ab_eval, run_eval

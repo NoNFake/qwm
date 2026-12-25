@@ -48,7 +48,7 @@ def build_brief_context(graph: OsintGraph, *, brief: str = "") -> dict[str, Any]
         not in {
             "the", "and", "from", "with", "city", "location", "phone", "email", "instagram",
             "threads", "telegram", "tiktok", "github", "gitlab", "twitter", "brief", "target",
-            "uses", "uses", "lives", "based", "verify", "single", "operator", "controls",
+            "uses", "lives", "based", "verify", "single", "operator", "controls",
         }
     ]
     names = {t for t in tokens if len(t) >= 3}

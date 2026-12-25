@@ -2846,7 +2846,7 @@ async def collect_social_dork(
     dork_reports: list[dict] = []
     dropped_seo = 0
 
-    for (label, query_s), (hits, prov, derr) in zip(dorks, results):
+    for (label, query_s), (hits, prov, derr) in zip(dorks, results, strict=False):
         if prov != "none":
             providers_used.add(prov)
         kept_here = 0

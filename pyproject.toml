@@ -48,6 +48,6 @@ packages = ["src/qwm", "packages/osint-recon/src/osint_recon"]
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F"]
+select = ["B", "E4", "E7", "E9", "F"]
 # imports are deliberately compact and .env must load before the qwm modules import
 ignore = ["E401", "E402"]
