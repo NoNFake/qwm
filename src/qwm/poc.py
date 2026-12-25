@@ -12,7 +12,10 @@ import aiohttp
 
 from . import confirm
 from .chat import EFFORT, MODEL, Reply, _conc, _effort, _usage_cost, stream
+from .log import get_logger
 from .tools import MAX_OUT, _kill_group, _num_env, sanitize_terminal
+
+_log = get_logger("qwm.poc")
 from .progress import Progress, quiet
 from .triage import _cap, _valid_cand, _write
 
@@ -318,6 +321,7 @@ def _sandbox(
                 "(install bwrap or set QWM_SANDBOX=unshare|off)"
             )
         if mode == "auto" and not _warned:
+            _log.warning("bwrap not found; falling back to unshare (network isolated, filesystem NOT isolated)")
             print("qwm: bwrap not found; falling back to unshare (network isolated, filesystem NOT isolated)")
             _warned = True
         return [unshare, "-Urn", "--"]
@@ -325,6 +329,7 @@ def _sandbox(
         raise RuntimeError(f"QWM_SANDBOX={mode} but neither bwrap nor unshare is installed")
     if mode in ("auto", "bwrap", "unshare"):
         if not _warned:
+            _log.warning("no sandbox tool found (QWM_SANDBOX=%s); PoC runs with user rights", mode)
             print(f"qwm: no sandbox tool found (QWM_SANDBOX={mode}); the PoC runs with your file and network rights")
             _warned = True
     return None
