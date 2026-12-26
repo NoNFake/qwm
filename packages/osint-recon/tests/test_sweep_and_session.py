@@ -55,7 +55,7 @@ async def test_session_cookie_injection_and_investigate_case(tmp_path, monkeypat
     assert any(p.platform == "github" for p in res["profiles"])
     assert "+12025550147" in res["seeds"]["phones"]
     assert "alice.w2@example.org" in res["discovered_emails"]
-    assert "alice.snippet@example.org" in res["discovered_emails"]
+    assert "alice.snippet@example.org" not in res["discovered_emails"]
     assert "alice_tg_resolved" in res["discovered_handles"]
     assert any((p.extracted or {}).get("telegram_username") == "alice_tg_resolved" for p in res["phones"])
 

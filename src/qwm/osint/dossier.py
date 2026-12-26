@@ -16,7 +16,6 @@ from .collect import (
     _is_boilerplate_domain,
     _is_generic_pgp_query,
     _is_noise_bio_link,
-    _is_person_blocked_infra_domain,
     _is_public_platform_domain,
 )
 from .evidence import verify_evidence
@@ -358,7 +357,7 @@ def build_actor_clusters(
                 elif okind == "org" and rt == "affiliated_with":
                     education_work.add(oval)
                 elif okind == "domain" and rt == "owns_domain":
-                    if not _is_platform_or_noise_domain(oval) and not _is_person_blocked_infra_domain(oval):
+                    if not _is_platform_or_noise_domain(oval):
                         domains.add(oval)
 
         if not (len(member_ids) >= 2 or emails or phones or domains or names or locations or past_locations or timezones):

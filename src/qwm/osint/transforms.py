@@ -168,48 +168,53 @@ async def run_typed_transforms(
             summaries.append(res.get("summary", ""))
 
         elif ekind in ("domain", "url"):
+            from .collect import _host_in_scope
+
             url_val = clean if ekind == "url" else f"https://{clean}"
             dom = (urlsplit(url_val).hostname or clean).lower().removeprefix("www.")
-            did, _ = graph.add_entity("domain", dom, hop=0)
-            for col in ("rdap", "dns", "crtsh", "wayback"):
-                res = await collect(col, dom, graph, session, opsec=opsec, scope=scope, max_hops=max_hops, case=case_name)
-                actions.append(col)
-                summaries.append(res.get("summary", ""))
-            if ekind == "url":
-                fp = await collect_fetch_page(url_val, graph, session, opsec=opsec, scope=scope, max_hops=max_hops, case=case_name, render_js=render_js)
-                actions.append("fetch_page")
-                summaries.append(fp.get("summary", ""))
+            if graph.get_meta("target_mode", "") == "person" and not (scope.strip() and _host_in_scope(dom, scope)):
+                summaries.append(f"skipped infra/web_surface on '{dom}' in person mode (pass --scope to override)")
+            else:
+                did, _ = graph.add_entity("domain", dom, hop=0)
+                for col in ("rdap", "dns", "crtsh", "wayback"):
+                    res = await collect(col, dom, graph, session, opsec=opsec, scope=scope, max_hops=max_hops, case=case_name)
+                    actions.append(col)
+                    summaries.append(res.get("summary", ""))
+                if ekind == "url":
+                    fp = await collect_fetch_page(url_val, graph, session, opsec=opsec, scope=scope, max_hops=max_hops, case=case_name, render_js=render_js)
+                    actions.append("fetch_page")
+                    summaries.append(fp.get("summary", ""))
 
-            ws = await extract_web_surface(url_val, t)
-            if not ws.get("error"):
-                ev = _store_ev(graph, json.dumps(ws), "web_surface", url_val, case_name)
-                did, _ = graph.add_entity("domain", dom, hop=0, attrs={"trackers": ws.get("trackers"), "generator": ws.get("generator"), "api_paths": ws.get("api_paths"), "subdomains": ws.get("subdomains"), "buckets": ws.get("buckets")})
-                for em in ws.get("emails") or []:
-                    em_id, _ = graph.add_entity("email", em, hop=1, attrs={"source": "js_bundle"})
-                    graph.add_relation(did, em_id, "exposes_email", evidence_meta=ev, summary=f"Web/JS exposed email: {em}")
-                for sub in ws.get("subdomains") or []:
-                    sid, _ = graph.add_entity("domain", sub, hop=1, attrs={"source": "js_bundle"})
-                    graph.add_relation(did, sid, "has_subdomain", evidence_meta=ev, summary=f"Web/JS subdomain: {sub}")
-                actions.append("web_surface")
-                summaries.append(
-                    f"web_surface({dom}): trackers={len(ws.get('trackers') or {})}, "
-                    f"emails={len(ws.get('emails') or [])}, apis={len(ws.get('api_paths') or [])}, "
-                    f"subs={len(ws.get('subdomains') or [])}"
-                )
+                ws = await extract_web_surface(url_val, t)
+                if not ws.get("error"):
+                    ev = _store_ev(graph, json.dumps(ws), "web_surface", url_val, case_name)
+                    did, _ = graph.add_entity("domain", dom, hop=0, attrs={"trackers": ws.get("trackers"), "generator": ws.get("generator"), "api_paths": ws.get("api_paths"), "subdomains": ws.get("subdomains"), "buckets": ws.get("buckets")})
+                    for em in ws.get("emails") or []:
+                        em_id, _ = graph.add_entity("email", em, hop=1, attrs={"source": "js_bundle"})
+                        graph.add_relation(did, em_id, "exposes_email", evidence_meta=ev, summary=f"Web/JS exposed email: {em}")
+                    for sub in ws.get("subdomains") or []:
+                        sid, _ = graph.add_entity("domain", sub, hop=1, attrs={"source": "js_bundle"})
+                        graph.add_relation(did, sid, "has_subdomain", evidence_meta=ev, summary=f"Web/JS subdomain: {sub}")
+                    actions.append("web_surface")
+                    summaries.append(
+                        f"web_surface({dom}): trackers={len(ws.get('trackers') or {})}, "
+                        f"emails={len(ws.get('emails') or [])}, apis={len(ws.get('api_paths') or [])}, "
+                        f"subs={len(ws.get('subdomains') or [])}"
+                    )
 
-            if ekind == "url" and urlsplit(url_val).path.lower().endswith(_DOC_EXTS):
-                try:
-                    dresp = await t.request("GET", url_val)
-                    if dresp.status_code == 200 and dresp.content:
-                        dmeta = extract_doc_metadata(dresp.content, urlsplit(url_val).path)
-                        if dmeta:
-                            ev = _store_ev(graph, json.dumps(dmeta), "doc_metadata", url_val, case_name)
-                            mid, _ = graph.add_entity("document", url_val, hop=1, attrs={"metadata": dmeta})
-                            graph.add_relation(did, mid, "has_document", evidence_meta=ev, summary=f"Doc metadata: {dmeta}")
-                            actions.append("doc_metadata")
-                            summaries.append(f"doc_metadata: {dmeta}")
-                except Exception:  # noqa: BLE001 - best-effort passive document metadata
-                    pass
+                if ekind == "url" and urlsplit(url_val).path.lower().endswith(_DOC_EXTS):
+                    try:
+                        dresp = await t.request("GET", url_val)
+                        if dresp.status_code == 200 and dresp.content:
+                            dmeta = extract_doc_metadata(dresp.content, urlsplit(url_val).path)
+                            if dmeta:
+                                ev = _store_ev(graph, json.dumps(dmeta), "doc_metadata", url_val, case_name)
+                                mid, _ = graph.add_entity("document", url_val, hop=1, attrs={"metadata": dmeta})
+                                graph.add_relation(did, mid, "has_document", evidence_meta=ev, summary=f"Doc metadata: {dmeta}")
+                                actions.append("doc_metadata")
+                                summaries.append(f"doc_metadata: {dmeta}")
+                    except Exception:  # noqa: BLE001 - best-effort passive document metadata
+                        pass
 
         elif ekind == "repo":
             m = _REPO_URL_RE.match(clean)

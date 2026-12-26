@@ -2974,37 +2974,16 @@ def _is_public_platform_domain(dom: str) -> bool:
     return bool(low) and any(low == p or low.endswith(f".{p}") for p in _PUBLIC_PLATFORM_HOSTS)
 
 
-def _is_academic_domain(dom: str) -> bool:
-    """Return True for university/academic domains (.edu, .ac.uk, .edu.<cc>, .ac.<cc>)."""
-    low = (dom or "").strip().lower().rstrip(".")
-    return bool(low) and (low.endswith(".edu") or ".edu." in low or low.endswith(".ac") or ".ac." in low)
-
-
-def _is_person_blocked_infra_domain(dom: str) -> bool:
-    """Return True for academic, platform, CDN, package-registry, or search domains skipped in person mode."""
-    low = (dom or "").strip().lower().rstrip(".")
-    if not low:
-        return False
-    return (
-        _is_academic_domain(low)
-        or _is_public_platform_domain(low)
-        or _is_boilerplate_domain(low)
-        or any(low == h or low.endswith(f".{h}") for h in _INFRA_PACKAGE_ARCHIVE_HOSTS)
-    )
-
-
 def _check_person_infra_guard(dom: str, scope: str, graph: OsintGraph) -> str | None:
-    """Block crtsh/dns/rdap on universities, platforms, or CDNs during person investigations unless scoped."""
+    """Block crtsh/dns/rdap in person mode unless domain is explicitly in --scope."""
     if graph.get_meta("target_mode", "") != "person":
         return None
     if scope.strip() and _host_in_scope(dom, scope):
         return None
-    if _is_person_blocked_infra_domain(dom):
-        return (
-            f"blocked: target_mode=person skips infra collector on university/platform/CDN domain '{dom}'; "
-            "pass explicit --scope to override"
-        )
-    return None
+    return (
+        f"blocked: target_mode=person skips infra collector on domain '{dom}'; "
+        "pass explicit --scope to override"
+    )
 
 
 def _is_generic_pgp_query(query: str) -> bool:
@@ -4660,7 +4639,6 @@ def select_auto_pivots(
             fetched_low.add(str(ev_url).strip().rstrip("/").lower())
 
     ents = graph.list_entities(limit=2000)
-    rels = graph.list_relations(limit=4000)
     noise_handles: set[str] = set()
     for e in ents:
         if e.get("noise_reason"):
@@ -4707,21 +4685,6 @@ def select_auto_pivots(
 
     handle_cands: list[dict[str, str]] = []
     seen_handles: set[str] = set()
-    for r in rels:
-        if r.get("rel_type") not in ("mentions_handle", "related_handle"):
-            continue
-        val = str(r.get("dst_value") or "").strip().lstrip("@").lower()
-        if (
-            len(val) < 3
-            or val in seeds_low
-            or val in _AUTO_PIVOT_RESERVED
-            or val in noise_handles
-            or val in seen_handles
-        ):
-            continue
-        seen_handles.add(val)
-        handle_cands.append({"kind": "handle", "value": val, "reason": f"rel:{r['rel_type']}"})
-
     for e in ents:
         if e.get("noise_reason"):
             continue

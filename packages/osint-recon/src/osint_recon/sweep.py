@@ -414,8 +414,6 @@ async def investigate_case(
                 if not isinstance(hit, dict):
                     continue
                 snippet_blob = f"{hit.get('title') or ''} {hit.get('snippet') or ''}"
-                discovered_emails.update(_clean_emails(snippet_blob))
-                discovered_phones.update(_clean_phones(snippet_blob))
                 for m in _MENTION_RE.findall(snippet_blob):
                     mh = m.lower()
                     if mh not in _RESERVED_ROUTE_HANDLES and mh not in handles:

@@ -475,7 +475,6 @@ def _parse_lat_lon(ent: dict) -> tuple[float, float] | None:
 
 def detect_conflicts(graph: OsintGraph) -> list[dict]:
     """Detect geo, identity, timeline, and infrastructure ownership contradictions across sources."""
-    from .evidence import save_evidence
     from .geo import geocode_city, haversine_km
 
     ents = graph.list_entities(limit=2000)
@@ -485,11 +484,7 @@ def detect_conflicts(graph: OsintGraph) -> list[dict]:
 
     def _emit(src_id: int, key: str, reason: str, summary: str) -> None:
         cid, _ = graph.add_entity("conflict", key, hop=1, attrs={"conflict_reason": reason, "summary": summary})
-        ev1 = save_evidence(summary, source_family="conflict_check_a", tier="primary", url=f"conflict://{key}", ext="txt", root=graph.root, case=graph.case)
-        ev2 = save_evidence(reason, source_family="conflict_check_b", tier="secondary", url=f"conflict://{key}", ext="txt", root=graph.root, case=graph.case)
-        rid = graph.add_relation(src_id, cid, "conflicts_with", attrs={"conflict_reason": reason}, evidence_meta=ev1, summary=summary)
-        graph.add_evidence(ev2, relation_id=rid, summary=reason)
-        graph.recompute_status(rid)
+        graph.add_relation(src_id, cid, "conflicts_with", attrs={"conflict_reason": reason}, summary=summary)
         conflicts.append({"key": key, "reason": reason, "summary": summary})
 
     # 1. Geo conflict: bio location city vs EXIF GPS > 100 km
@@ -522,8 +517,11 @@ def detect_conflicts(graph: OsintGraph) -> list[dict]:
             d = by_id.get(int(r["dst_id"]))
             if not (s and d and s["kind"] == "profile" and d["kind"] == "profile"):
                 continue
-            n1 = str((s.get("attrs") or {}).get("display_name") or "").strip().lower()
-            n2 = str((d.get("attrs") or {}).get("display_name") or "").strip().lower()
+            sa, da = (s.get("attrs") or {}), (d.get("attrs") or {})
+            if sa.get("source") == "operator_brief" or da.get("source") == "operator_brief":
+                continue
+            n1 = str(sa.get("display_name") or "").strip().lower()
+            n2 = str(da.get("display_name") or "").strip().lower()
             if n1 and n2 and n1 != n2 and n1 not in n2 and n2 not in n1:
                 w1, w2 = set(re.findall(r"\w{3,}", n1)), set(re.findall(r"\w{3,}", n2))
                 if w1 and w2 and not (w1 & w2):
