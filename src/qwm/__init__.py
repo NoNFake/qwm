@@ -2348,7 +2348,7 @@ def main() -> None:
             print("qwm: no API key yet; set one with /provider <url> <key>")
     saved = _effort(str(_load_prefs().get("effort") or ""))
     env_effort = os.getenv("QWM_EFFORT", "").strip()
-    raw = args.effort if args.effort is not None else (env_effort or saved)
+    raw = args.effort if args.effort is not None else (env_effort or ("low" if args.mode == "osint" else saved))
     effort = _effort(raw)
     if effort and effort not in EFFORTS:
         raise SystemExit(f"qwm: invalid effort {raw!r}; use {', '.join(EFFORTS)} or off")

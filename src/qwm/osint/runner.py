@@ -9,7 +9,8 @@ import re
 from pathlib import Path
 from typing import Any
 
-_DEFAULT_TIMEOUT = 60
+_DEFAULT_TIMEOUT = 45
+_MAX_TIMEOUT = 45
 _DEFAULT_SIBLING = Path(__file__).resolve().parents[4] / "osint-whiteboard" / "tools"
 _FALLBACK_TOOLS = Path("/home/qurii/py_project/osint-whiteboard/tools")
 
@@ -107,7 +108,7 @@ async def run_plugin(
 
     vdir = Path(vault_dir) if vault_dir else (Path.cwd() / ".qwm" / "osint" / "vault")
     vdir.mkdir(parents=True, exist_ok=True)
-    run_timeout = int(timeout if timeout is not None else manifest.get("timeout", _DEFAULT_TIMEOUT))
+    run_timeout = int(timeout) if timeout is not None else min(int(manifest.get("timeout", _DEFAULT_TIMEOUT)), _MAX_TIMEOUT)
     cli_target = _expand_target(target)
 
     proc = await asyncio.create_subprocess_exec(
