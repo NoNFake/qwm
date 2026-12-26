@@ -1,6 +1,15 @@
 Changelog
 =========
 
+0.3.7 - 2026-12-26
+------------------
+changed
+  - replaced the monolithic OSINT pipeline (`packages/osint-recon/` and `src/qwm/osint/collect.py`, `correlate.py`, `dossier.py`, `evidence.py`, `gate.py`, `geo.py`, `graph.py`, `transforms.py`) with a thin subprocess plugin runner (~290 LOC) backed by `osint-whiteboard/tools` (override with `OSINT_TOOLS_DIR`)
+  - model-driven OSINT workflow with two tools (`osint_list_tools`, `osint_run`) returning strict `{tool, status, confidence, evidence, pivots}` JSON; no auto-pivoting, no SERP email scraping, no synthetic conflict evidence
+  - added 4 detective cat mascot variants (9x3 ASCII) for `--mode osint` in `src/qwm/__init__.py`
+  - dropped `curl-cffi`, `phonenumbers`, and `pillow` from `qwm` runtime dependencies (only `aiohttp` and `prompt-toolkit` remain)
+  - updated `prompt/modes/osint`, `pyproject.toml`, and `.github/workflows/ci.yml` for the thin plugin runner
+
 0.3.6 - 2026-12-19
 ------------------
 added

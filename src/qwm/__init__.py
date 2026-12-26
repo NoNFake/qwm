@@ -1398,12 +1398,19 @@ def _list_sessions(root: Path = SESSIONS_DIR) -> list[dict]:
 
 
 def _mascot(mode: str = "") -> tuple[str, str, str]:
-    """Three-line 9-column mascot: cat normally, devil when /fuck mode is active."""
+    """Three-line 9-column mascot: cat normally, detective in osint mode, devil in /fuck mode."""
     if mode == "fuck":
         top = random.choice((" \\/_\\/   ", " \\/_\\/ ~ "))
         eyes = random.choice((">_<", ">_>", "o_O", "x_x", "-_-"))
         paws = random.choice((" />--E   ", " /> <\\~  ", " /| |\\~  "))
         return top, f"( {eyes} )  ", paws
+    if mode == "osint":
+        return random.choice((
+            (" /\\_/\\ ? ", "( o_O )  ", " /> -O   "),
+            (" /\\_/\\ . ", "( o_o )  ", " />  Q   "),
+            (" /\\_/\\ ? ", "( -_O )  ", " />  |   "),
+            (" /\\_/\\ ? ", "( o_O )  ", " /> o-   "),
+        ))
     state = random.choice(("sleepy", "coffee", "item"))
     if state == "sleepy":
         top = random.choice((" /\\_/\\ z ", " /\\_/\\ zZ"))
@@ -1444,24 +1451,9 @@ def _init_osint_case(
     max_hops: int = DEFAULT_MAX_HOPS,
     root: Path | None = None,
 ) -> str:
-    """Create isolated case `.qwm/osint/<slug>/graph.db`, seed hop-0 entity, return slug."""
-    from .osint import OsintGraph
-
-    kind, norm, raw_t, slug = _detect_osint_target(target)
-    extra_ctx = context.strip()
-    target_mode = "person" if kind in ("username", "email", "person", "phone") else "infra"
-    with OsintGraph(root=root, case=slug) as g:
-        g.set_meta("target", raw_t)
-        g.set_meta("target_kind", kind)
-        g.set_meta("target_mode", target_mode)
-        g.set_meta("case_slug", slug)
-        g.set_meta("scope", scope)
-        g.set_meta("opsec_mode", opsec)
-        g.set_meta("max_hops", str(max_hops))
-        attrs = {"aliases": [raw_t]} if raw_t != norm else {}
-        g.add_entity(kind, norm, hop=0, attrs=attrs)
-        if extra_ctx:
-            g.append_operator_brief(extra_ctx)
+    """Return a clean case slug for an OSINT target (no SQLite graph needed)."""
+    _ = (context, opsec, scope, max_hops, root)
+    _, _, _, slug = _detect_osint_target(target)
     return slug
 
 
@@ -1538,166 +1530,30 @@ async def loop(
         )
 
     async def _run_osint_single_pass(raw_args: str) -> None:
+        from .osint import list_tools, resolve_tools_dir, run_plugin
+
+        arg = (raw_args or "").strip()
+        if arg in ("tools", "list"):
+            tdir = resolve_tools_dir()
+            items = list_tools(tdir)
+            print(f"tools dir: {tdir} ({len(items)} plugins)")
+            for it in items:
+                st = "ready" if it.get("configured", True) else f"missing {it.get('env_key')}"
+                print(f"  {it['name']:<18} [{it.get('mode', 'passive')}] {st}")
+            return
+        if arg.startswith("run "):
+            parts = arg.split(None, 2)
+            if len(parts) < 3:
+                print("usage: /osint run <tool> <target>")
+                return
+            res = await run_plugin(parts[1], parts[2], vault_dir=Path.cwd() / ".qwm" / "osint" / (stats.get("case") or "default") / "vault")
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return
         activate_osint(raw_args)
-        parsed_target, parsed_ctx = _parse_osint_args(raw_args)
-        parsed_target = parsed_target.rstrip(",")
-        slug = stats["case"]
-        from .osint import OsintGraph
-        from .osint.collect import collect_sweep, run_auto_pivots, select_auto_pivots
-        from .osint.correlate import correlate_anchors, detect_conflicts, deterministic_critic
-        from .osint.dossier import build_llm_digest, export_all, parse_synthesis_output
-        from .osint.graph import auto_build_charter
+        items = list_tools()
+        print(f"osint mode active: case={stats['case']} | {len(items)} plugins in {resolve_tools_dir()}")
+        print("use /osint tools, /osint run <tool> <target>, or ask the agent to call osint_list_tools / osint_run.")
 
-        with OsintGraph(case=slug) as graph:
-            # 1. Auto Case Charter (preserve manual /case override).
-            existing_charter = graph.get_charter()
-            if existing_charter.get("source") != "manual":
-                target_mode = "infra" if ("." in parsed_target and "@" not in parsed_target and " " not in parsed_target) else "person"
-                charter = await auto_build_charter(parsed_target, parsed_ctx, target_mode)
-                graph.set_charter(
-                    goal=charter["goal"],
-                    obj=charter["object"],
-                    hypothesis=charter["hypothesis"],
-                    time_range=charter["time_range"],
-                    data_types=charter["data_types"],
-                    source="auto",
-                )
-                print(
-                    f"charter (auto): goal={charter['goal']} | object={charter['object']} | "
-                    f"hypothesis={charter['hypothesis']} | time_range={charter['time_range']} | "
-                    f"data_types={charter['data_types']}",
-                    flush=True,
-                )
-
-            _is_tty = sys.stdout.isatty()
-
-            def _sweep_progress(msg: str) -> None:
-                if _is_tty:
-                    cols = max(40, shutil.get_terminal_size((100, 20)).columns - 3)
-                    print(f"\r\x1b[2K  {msg[:cols]}", end="", flush=True)
-                else:
-                    print(f"  {msg}", flush=True)
-
-            # 2. Deterministic Wave 1 + Wave 2 sweep.
-            sweep_res = await collect_sweep(
-                parsed_target,
-                graph,
-                session,
-                hints=parsed_ctx,
-                opsec=stats["opsec"],
-                scope=stats["scope"],
-                max_hops=int(stats["max_hops"]),
-                case=slug,
-                progress=_sweep_progress,
-            )
-            if _is_tty:
-                print("\r\x1b[2K", end="", flush=True)
-            print(sweep_res["summary"], flush=True)
-
-            # 3. Bounded autonomous auto-pivot (single pass, max 3 items).
-            if int(stats["max_hops"]) >= 2:
-                case_data = sweep_res.get("case_data") or {}
-                seed_handles = set((case_data.get("seeds") or {}).get("handles") or [])
-                seed_handles.add(parsed_target.lstrip("@").lower())
-                fetched_urls = {
-                    str(p.get("url") or "")
-                    for p in (case_data.get("fetched_pages") or [])
-                    if isinstance(p, dict) and p.get("url")
-                }
-                cands = select_auto_pivots(graph, seed_handles, fetched_urls, limit=6)
-                if cands:
-                    labels = ", ".join(c["value"] for c in cands)
-                    print(f"auto-pivot: {len(cands)} candidates ({labels})", flush=True)
-                    await run_auto_pivots(
-                        graph, cands, stats["opsec"],
-                        session=session, scope=stats["scope"], max_hops=int(stats["max_hops"]), case=slug,
-                    )
-                else:
-                    print("auto-pivot: 0 new high-signal candidates", flush=True)
-
-            # 3b. Bounded OSINT <-> AppSec auto-bridge (<= 3 custom domains / GitHub / crypto pivots).
-            from .osint.transforms import is_freemail_domain, is_shared_platform_domain, run_typed_transforms
-            tech_cands: list[tuple[str, str]] = []
-            seen_tech: set[str] = set()
-            for ent in graph.list_entities(limit=1000):
-                if ent.get("noise_reason"):
-                    continue
-                ek = ent.get("kind")
-                ev_val = str(ent.get("value") or "").strip()
-                if (
-                    ek == "domain"
-                    and ev_val
-                    and not is_freemail_domain(ev_val)
-                    and not is_shared_platform_domain(ev_val)
-                    and ev_val.lower() not in seen_tech
-                ):
-                    seen_tech.add(ev_val.lower())
-                    tech_cands.append(("domain", ev_val))
-                elif ek == "crypto_addr" and ev_val and ev_val not in seen_tech:
-                    seen_tech.add(ev_val)
-                    tech_cands.append(("crypto_addr", ev_val))
-                elif ek == "profile" and ev_val.lower().startswith("github:") and ev_val not in seen_tech:
-                    gh_user = ev_val.split(":", 1)[-1]
-                    if gh_user and gh_user not in seen_tech:
-                        seen_tech.add(gh_user)
-                        tech_cands.append(("repo", f"https://github.com/{gh_user}"))
-            if tech_cands:
-                print(f"tech-pivot: {len(tech_cands[:3])} targets ({', '.join(v for _, v in tech_cands[:3])})", flush=True)
-                for tk, tv in tech_cands[:3]:
-                    await run_typed_transforms(
-                        graph, tv, kind=tk, opsec=stats["opsec"], session=session,
-                        scope=stats["scope"], max_hops=int(stats["max_hops"]), case=slug,
-                    )
-
-            # 4. Deterministic correlation, conflict detection & critic verdicts.
-            corr = correlate_anchors(graph, graph.get_meta("operator_brief", ""))
-            confs = detect_conflicts(graph)
-            deterministic_critic(graph, graph.get_meta("operator_brief", ""))
-            sum_now = graph.summary()
-            by_st = sum_now.get("relations_by_status") or {}
-            print(
-                f"correlate: verified={by_st.get('VERIFIED', 0)}, hypotheses={by_st.get('HYPOTHESIS', 0)}, "
-                f"refuted={by_st.get('REFUTED', 0)}, quarantined={corr['quarantined']}, conflicts={len(confs)}",
-                flush=True,
-            )
-
-            # 5. Single-call LLM synthesis & export.
-            assessment = ""
-            pivots: list[str] = []
-            osint_eff = stats.get("effort") or "medium"
-            digest = build_llm_digest(graph, case_data=sweep_res.get("case_data"), max_chars=10000)
-            if os.getenv("QWM_API_KEY", "").strip():
-                print(f"  synthesis: calling {model} (digest {len(digest)} chars)...", flush=True)
-                reply = await stream(
-                    session,
-                    [messages[0], {"role": "user", "content": digest}],
-                    model=model,
-                    effort=osint_eff,
-                    sid=sid,
-                    tools=None,
-                )
-                rtxt = (reply.text or "").strip()
-                if rtxt:
-                    print("", flush=True)
-                    assessment, pivots = parse_synthesis_output(rtxt)
-            exp = export_all(
-                graph,
-                Path.cwd() / "reports",
-                slug=slug,
-                assessment=assessment,
-                next_pivots=pivots[:10] or None,
-            )
-        print(
-            f"dossier: {exp['md']} (verified={exp['verified']}, hypotheses={exp['hypotheses']}, "
-            f"leads={exp['leads']}, refuted={exp['refuted']}, evidence_ok={exp['evidence_ok']})"
-        )
-
-    if profile == "osint" and scope and not initial_target:
-        from .osint import OsintGraph
-        with OsintGraph(case="default") as g:
-            g.set_meta("scope", scope)
-            g.set_meta("opsec_mode", opsec)
-            g.set_meta("max_hops", str(max_hops))
     if initial_target:
         exit_after_initial = not sys.stdin.isatty()
     sid = uuid.uuid4().hex
@@ -2066,91 +1922,16 @@ async def loop(
             await _run_osint_single_pass(raw_osint)
             return ""
         if text == "/pivot" or text.startswith("/pivot "):
-            arg = text[6:].strip()
-            if not arg:
-                print("pivot: usage /pivot <handle_or_url>")
-                return ""
-            case_name = stats.get("case") or ("default" if stats["profile"] == "osint" else "")
-            if not case_name:
-                print("pivot: start an OSINT case first (/osint <target>)")
-                return ""
-            from .osint import OsintGraph
-            from .osint.correlate import correlate_anchors, detect_conflicts, deterministic_critic
-            from .osint.dossier import export_all
-            from .osint.transforms import classify_entity, run_typed_transforms
-            parts = arg.split()
-            override_kind: str | None = None
-            target_val = arg
-            if "--type" in parts:
-                ti = parts.index("--type")
-                if ti + 1 < len(parts):
-                    override_kind = parts[ti + 1].strip().lower()
-                    target_val = " ".join(p for i, p in enumerate(parts) if i not in (ti, ti + 1)).strip()
-            with OsintGraph(case=case_name) as g:
-                chosen_kind = override_kind or classify_entity(target_val)
-                print(f"pivot({chosen_kind}): {target_val}")
-                t_res = await run_typed_transforms(
-                    g, target_val, kind=chosen_kind, opsec=stats["opsec"],
-                    session=session, scope=stats["scope"], max_hops=int(stats["max_hops"]), case=case_name,
-                )
-                for line in t_res["summaries"]:
-                    if line:
-                        print(f"  {line}")
-                corr = correlate_anchors(g, g.get_meta("operator_brief", ""))
-                confs = detect_conflicts(g)
-                deterministic_critic(g, g.get_meta("operator_brief", ""))
-                sum_now = g.summary()
-                by_st = sum_now.get("relations_by_status") or {}
-                print(
-                    f"correlate: verified={by_st.get('VERIFIED', 0)}, hypotheses={by_st.get('HYPOTHESIS', 0)}, "
-                    f"refuted={by_st.get('REFUTED', 0)}, quarantined={corr['quarantined']}, conflicts={len(confs)}"
-                )
-                exp = export_all(g, Path.cwd() / "reports", slug=case_name)
-                print(f"dossier updated: {exp['md']} (verified={exp['verified']}, hypotheses={exp['hypotheses']})")
+            print("pivot: removed; use /osint run <tool> <target> (see /osint tools)")
             return ""
         if text == "/brief" or text.startswith("/brief "):
-            case_name = stats.get("case") or ("default" if stats["profile"] == "osint" else "")
-            if not case_name:
-                print("brief: switch to OSINT mode first (/osint <target>)")
-                return ""
-            from .osint import OsintGraph
-            with OsintGraph(case=case_name) as g:
-                if text == "/brief":
-                    print(g.get_meta("operator_brief").strip() or "brief: empty; add with /brief <text>")
-                else:
-                    arg = text[7:].strip()
-                    if arg.lower() in ("-", "clear"):
-                        g.clear_operator_brief()
-                        print("brief: cleared")
-                    elif arg:
-                        g.append_operator_brief(arg)
-                        print("brief: saved (unverified hint in graph.db)")
+            print("brief: removed in thin plugin mode; pass context directly in chat")
             return ""
         if text == "/case" or text.startswith("/case "):
-            case_name = stats.get("case") or ("default" if stats["profile"] == "osint" else "")
-            if not case_name:
-                print("case: switch to OSINT mode first (/osint <target>)")
-                return ""
-            from .osint import OsintGraph
-            with OsintGraph(case=case_name) as g:
-                arg = text[5:].strip()
-                if not arg:
-                    ch = g.get_charter()
-                    print(" | ".join(f"{k}={v}" for k, v in ch.items()) if ch else "charter: empty; set with /case goal=... hypothesis=...")
-                else:
-                    kv: dict[str, str] = {}
-                    for m in re.finditer(r"(\w+)=(\"[^\"]*\"|'[^']*'|[^\s]+)", arg):
-                        kv[m.group(1).lower()] = m.group(2).strip("\"'")
-                    if kv:
-                        ch = g.set_charter(**kv)
-                        print("charter saved: " + " | ".join(f"{k}={v}" for k, v in ch.items()))
-                    else:
-                        print("case: use key=value (goal, object, hypothesis, time_range, data_types)")
+            print("case: removed in thin plugin mode; use osint-whiteboard for case boards")
             return ""
         if text == "/dossier" or text.startswith("/dossier "):
-            arg = text[8:].strip() or "reports"
-            res = await run_osint_tool("osint_dossier", {"out_dir": arg}, ask, case=stats.get("case") or None)
-            print(res)
+            print("dossier: removed in thin plugin mode; use osint-whiteboard export")
             return ""
         if text in ("/reconnect", "/retry"):
             nonlocal last_failed_prompt
@@ -2166,14 +1947,9 @@ async def loop(
             print(format_osint_guide())
             return ""
         if text == "/searxng":
-            from osint_recon import resolve_search_backend_status
-            st, url = resolve_search_backend_status()
-            if st in ("searxng_ok", "searxng_autodetected"):
-                print(f"search: SearXNG active at {url} ({st})")
-            elif st == "api_key_configured":
-                print("search: API key backend configured (BRAVE_API_KEY / SERPER_API_KEY)")
-            else:
-                print(_SEARXNG_SETUP_NOTICE)
+            from .osint import list_tools, resolve_tools_dir
+            tdir = resolve_tools_dir()
+            print(f"osint tools dir: {tdir} ({len(list_tools(tdir))} plugins)")
             return ""
         if text == "/fuck" or text.startswith("/fuck "):
             arg = text[5:].strip().lower()
@@ -2347,12 +2123,8 @@ async def loop(
             for row in banner:
                 print(row)
         if profile == "osint":
-            from osint_recon import resolve_search_backend_status
-            _sb_st, _sb_url = resolve_search_backend_status()
-            if _sb_st == "searxng_autodetected":
-                print(f"\033[2msearch: auto-detected SearXNG at {_sb_url}\033[0m")
-            elif _sb_st in ("missing", "searxng_unreachable"):
-                print(_SEARXNG_SETUP_NOTICE)
+            from .osint import list_tools, resolve_tools_dir
+            print(f"\033[2mosint plugins: {len(list_tools())} ({resolve_tools_dir()})\033[0m")
         if initial_target:
             await _run_osint_single_pass(initial_target)
         while True:
@@ -2479,37 +2251,23 @@ async def _osint_pipeline(
     target: str, model: str, effort: str, opsec: str, scope: str, max_hops: int,
     critic: bool, critic_model: str | None,
 ) -> None:
-    """Zero-key deterministic OSINT fallback when QWM_API_KEY is unset (same sweep as interactive mode)."""
-    from .osint import OsintGraph
-    from .osint.collect import collect_sweep
-    from .osint.correlate import critique_all
-    from .osint.dossier import export_all
-    from .triage import default_critic_model
+    """Headless OSINT plugin runner: `tool:target` runs one plugin, otherwise lists plugins."""
+    _ = (model, effort, opsec, scope, max_hops, critic, critic_model)
+    from .osint import list_tools, resolve_tools_dir, run_plugin
 
-    scope = (scope or os.getenv("QWM_SCOPE", "")).strip()
-    os.environ["QWM_OPSEC"] = opsec
-    parsed_target, parsed_ctx = _parse_osint_args(target)
-    _, norm, _, slug = _detect_osint_target(parsed_target)
-    _init_osint_case(parsed_target, context=parsed_ctx, opsec=opsec, scope=scope, max_hops=max_hops)
-
-    with OsintGraph(case=slug) as graph:
-        async with aiohttp.ClientSession(trust_env=True) as session:
-            res = await collect_sweep(
-                norm, graph, session, hints=parsed_ctx, opsec=opsec, scope=scope,
-                max_hops=max_hops, case=slug,
-            )
-            print(res["summary"])
-            if critic:
-                cm = critic_model or default_critic_model(model)
-                crevs = await critique_all(session, graph, cm, effort)
-                print(f"critic({cm}): reviewed {len(crevs)} relations")
-        exp = export_all(graph, Path.cwd() / "reports", slug=slug)
-    print(
-        f"dossier: {exp['md']} (verified={exp['verified']}, hypotheses={exp['hypotheses']}, "
-        f"leads={exp['leads']}, refuted={exp['refuted']}, evidence_ok={exp['evidence_ok']})"
-    )
-    if not os.getenv("QWM_API_KEY", "").strip():
-        print("tip: set QWM_API_KEY (or /provider) to run the autonomous LLM synthesis")
+    raw = (target or "").strip()
+    if ":" in raw and not raw.startswith(("http://", "https://")):
+        tool, val = raw.split(":", 1)
+        res = await run_plugin(tool.strip(), val.strip())
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    tdir = resolve_tools_dir()
+    items = list_tools(tdir)
+    print(f"tools dir: {tdir} ({len(items)} plugins)")
+    for it in items:
+        st = "ready" if it.get("configured", True) else f"missing {it.get('env_key')}"
+        print(f"  {it['name']:<18} [{it.get('mode', 'passive')}] {st}")
+    print("run one: qwm --osint <tool>:<target>")
 
 
 async def _scan_pipeline(
