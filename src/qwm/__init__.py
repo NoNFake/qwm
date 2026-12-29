@@ -265,7 +265,7 @@ def _drop_oldest(messages: list[dict]) -> int:
 LABELS = {
     "bash": "Bash", "read_file": "Read", "search": "Search", "repo_map": "Map",
     "replace": "Replace", "write_file": "Write", "delegate": "Delegate", "verify": "Verify",
-    "ledger": "Ledger", **OSINT_LABELS,
+    "ledger": "Ledger", "http": "HTTP", "finding": "Finding", "report": "Report", **OSINT_LABELS,
 }
 
 
@@ -1071,6 +1071,7 @@ COMMANDS = {
     "/scope": "show or set authorized scope (<text>)",
     "/pentest": "toggle authorized pentest engagement mode",
     "/findings": "show, add, or clear engagement findings",
+    "/report": "generate the engagement report (report.md + report.json)",
     "/session": "pick or load a saved session",
     "/cd": "change working directory (bare /cd opens folder picker)",
     "/ls": "list directory entries with permissions and size",
@@ -1090,7 +1091,7 @@ COMMAND_GROUPS: tuple[tuple[str, tuple], ...] = (
         ("run", ("/osint run", "/osint tools")),
         ("config", ("/osint opsec", "/osint guide")),
     )),
-    ("security", ("/engagement", "/scope", "/pentest", "/findings")),
+    ("security", ("/engagement", "/scope", "/pentest", "/findings", "/report")),
     ("session", ("/session", "/usage", "/compact", "/handoff", "/clear")),
     ("system", ("/cd", "/ls", "/reconnect", "/update", "/fuck", "/help", "/exit")),
 )
@@ -1127,6 +1128,7 @@ USAGE = {
     "/osint-guide": "/osint-guide        print OSINT plugin usage guide",
     "/reconnect": "/reconnect          retry the last prompt after a network/DNS failure",
     "/findings": "/findings [note|clear]  show, append to, or clear .qwm/findings.md",
+    "/report": "/report             generate the engagement report (report.md + report.json)",
     "/orch": "/orch                pick the main model, then the sub-agent; /orch off disables",
     "/tasks": "/tasks [n]           show status of last parallel sub-agents or inspect task n",
     "/swarm": "/swarm <goal> | t1 | t2  auto-plan parallel sub-agents (or pass explicit tasks separated by |)",
@@ -2107,6 +2109,26 @@ async def loop(
             _save_prefs({**_load_prefs(), "effort": val})
             print(f"effort: {stats['effort'] or 'default'} · saved")
             return ""
+        if text == "/report":
+            brief = _engagement.active()
+            if brief is None:
+                print("report: load an engagement brief first (/engagement <path>)")
+                return ""
+            from . import engagement_report as _engagement_report
+            from .tools import _audit
+            try:
+                md_path, json_path, counts = _engagement_report.generate(Path.cwd(), brief)
+            except (ValueError, OSError) as exc:
+                print(f"report: {exc}")
+                return ""
+            print(_engagement_report.report_line(Path.cwd(), md_path, json_path, counts))
+            _audit(
+                "report",
+                {"action": "generate"},
+                f"confirmed {counts['confirmed']} open {counts['open']} "
+                f"candidates {counts['candidates']} ruled_out {counts['ruled_out']}",
+            )
+            return ""
         if text == "/engagement" or text.startswith("/engagement "):
             arg = text[12:].strip()
             current = _engagement.active()
@@ -2635,7 +2657,8 @@ def main() -> None:
     ap.add_argument("--osint", default=None, metavar="TARGET", help="run one OSINT plugin (`tool:target`) or enter OSINT mode for TARGET")
     ap.add_argument("--osint-guide", action="store_true", help="print the OSINT plugin guide, active policy, examples and result schema")
     ap.add_argument("--scope", default=None, help="free-form authorized target scope for this session (not with --engagement)")
-    ap.add_argument("--engagement", default=None, metavar="PATH", help="load a TOML engagement brief (authorization, scope, window, OPSEC ceiling)")
+    ap.add_argument("--engagement", default=None, metavar="PATH", help="load a TOML engagement brief (authorization, scope, window, OPSEC ceiling, HTTP limits: rate_limit_rps, max_requests, allow_active)")
+    ap.add_argument("--report", action="store_true", help="generate the engagement report (report.md + report.json) from the active brief and findings; no API key needed")
     ap.add_argument("-y", "--yes", action="store_true", help="auto-approve tools")
     ap.add_argument("--scan", nargs="?", const=".", default=None, metavar="PATH", help="run white-box scanner pipeline on PATH")
     ap.add_argument("--verify-patch", action="store_true", help="verify generated patches during --scan")
@@ -2671,6 +2694,21 @@ def main() -> None:
             raise SystemExit("qwm: --engagement and --scope cannot be combined; put targets in the brief")
         _engagement.activate(brief)
         _audit_engagement(brief, "loaded")
+    if args.report:
+        if brief is None:
+            print(
+                "qwm: --report requires an active engagement brief (use --engagement <path> or /engagement <path>)",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        from . import engagement_report as _engagement_report
+        try:
+            md_path, json_path, counts = _engagement_report.generate(Path.cwd(), brief)
+        except (ValueError, OSError) as exc:
+            print(f"qwm: report: {exc}", file=sys.stderr)
+            raise SystemExit(2) from None
+        print(_engagement_report.report_line(Path.cwd(), md_path, json_path, counts))
+        return
     explicit_opsec = args.opsec or (os.getenv("QWM_OPSEC", "").strip().lower() or None)
     if explicit_opsec is not None and explicit_opsec not in OPSEC_MODES:
         raise SystemExit(f"qwm: invalid OPSEC mode {explicit_opsec!r}; use {', '.join(OPSEC_MODES)}")

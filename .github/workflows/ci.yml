@@ -33,6 +33,8 @@ jobs:
           uv run python -m qwm.triage --selftest
           uv run python -m qwm.poc --selftest
           uv run python -m qwm.report --selftest
+          uv run python -m qwm.doccheck
+          uv run python -m qwm.bench validate --results bench/results
       - name: lint
         run: uvx ruff@0.17.7 check src
 

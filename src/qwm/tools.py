@@ -258,6 +258,95 @@ SCHEMAS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "http",
+            "description": (
+                "Send or replay an in-scope HTTP request inside the active engagement brief and return "
+                "the evidence ID. Requires an active brief; scope, window, active methods, rate and "
+                "budget are enforced before any network call and on every redirect hop. Secrets must "
+                "be written as ${VAR} references (literal sensitive headers are refused) and cookies "
+                "flow only through a named session role. Replay re-sends stored evidence with replay_of"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["request", "replay"], "description": "request or replay"},
+                    "method": {"type": "string", "description": "request method (GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE)"},
+                    "url": {"type": "string", "description": "http/https URL inside the brief (may contain ${VAR})"},
+                    "headers": {"type": "object", "description": "request headers; sensitive headers must use ${VAR}"},
+                    "body": {"type": "string", "description": "request body (may contain ${VAR})"},
+                    "session": {"type": "string", "description": "named session role whose cookie jar is used"},
+                    "timeout": {"type": "number", "description": "seconds, 0.05-60 (default QWM_HTTP_TIMEOUT or 15)"},
+                    "max_bytes": {"type": "integer", "description": "response byte cap, 1024-10000000"},
+                    "follow_redirects": {"type": "boolean", "description": "follow redirects with per-hop re-check (default true)"},
+                    "evidence_id": {"type": "string", "description": "evidence ID for action=replay"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "finding",
+            "description": (
+                "Structured engagement findings in .qwm/engagements/<slug>/findings.json: action add records a "
+                "candidate/open finding with a stable F-NNN id and fingerprint dedupe, update edits fields "
+                "(confirmed is not allowed via update), rule_out needs a reason, replay re-sends the finding's "
+                "evidence and evaluates replay_check, confirm sets confirmed only when existing verified evidence, "
+                "a valid non-echo replay check and an ok=true replay record are present. Decoys (5xx, "
+                "reflection-only, timeout, missing header) never confirm"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["add", "update", "get", "list", "rule_out", "replay", "confirm"]},
+                    "id": {"type": "string", "description": "finding ID (F-NNN)"},
+                    "title": {"type": "string"},
+                    "category": {"type": "string", "description": "class such as idor, sqli, xss, auth, business-logic"},
+                    "target": {"type": "string", "description": "endpoint or location"},
+                    "parameter": {"type": "string"},
+                    "severity": {"type": "string", "enum": ["info", "low", "medium", "high", "critical"]},
+                    "cvss": {"type": "object", "description": "score 0-10 and CVSS vector"},
+                    "cwe": {"type": "string"},
+                    "owasp": {"type": "string"},
+                    "summary": {"type": "string"},
+                    "impact": {"type": "string"},
+                    "reproduction": {"type": "string"},
+                    "remediation": {"type": "string"},
+                    "status": {"type": "string", "description": "candidate|open|ruled_out (confirm via action=confirm)"},
+                    "evidence_ids": {"type": "array", "items": {"type": "string"}},
+                    "replay_check": {"type": "object", "description": "status/headers/body_contains criteria; 5xx and reflection-only rejected"},
+                    "reason": {"type": "string", "description": "required for rule_out"},
+                    "timeout": {"type": "number", "description": "optional replay timeout seconds"},
+                    "max_bytes": {"type": "integer", "description": "optional replay byte cap"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "report",
+            "description": (
+                "Generate the standalone engagement report from the active brief, findings store and verified "
+                "evidence: writes .qwm/engagements/<slug>/report.md and deterministic report.json (scope/ROE, "
+                "methodology, summary, confirmed findings with evidence/replay/reproduction/impact/remediation, "
+                "open/candidates/ruled_out and limitations). Secrets never reach the report; no API key or "
+                "network is required"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["generate"], "description": "generate the report files"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
 ]
 
 
@@ -443,6 +532,15 @@ async def run(
         from .osint.tools import run_osint_tool
         return await run_osint_tool(name, args, confirm, case=case, root=root, opsec_mode=opsec_mode)
     base = (root or Path.cwd()).resolve()
+    if name == "http":
+        from .engagement_http import run_http_tool
+        return await run_http_tool(args, root=base)
+    if name == "finding":
+        from .finding_store import run_finding_tool
+        return await run_finding_tool(args, root=base)
+    if name == "report":
+        from .engagement_report import run_report_tool
+        return run_report_tool(args, root=base)
     try:
         if name == "ledger":
             action = str(args.get("action") or "read").strip().lower()

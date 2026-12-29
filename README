@@ -47,7 +47,8 @@ Run
   qwm --model <name>             override default model
   qwm --effort <level>           set reasoning effort (low|medium|high|xhigh|max|off)
   qwm --scope "<text>"           set a free-form authorized target scope for this session
-  qwm --engagement <path>        load a TOML engagement brief (authorization, scope, window, OPSEC ceiling)
+  qwm --engagement <path>        load a TOML engagement brief (authorization, scope, window, OPSEC ceiling, HTTP limits)
+  qwm --report [--engagement <path>]  generate the engagement report (report.md + report.json) without an API key
   qwm --scan [path]              run all 4 white-box scanner stages on path (supports --sarif, --external, --all-sinks, --critic, --critic-model, --verify-patch, --test-cmd, --python, -y)
   qwm --mode pentest --engagement engagement.toml  start an authorized pentest engagement (proof rules + ledger)
   qwm --mode pentest --scope "<text>"  same profile with a free-form scope instead of a brief
@@ -109,6 +110,9 @@ in `docs/engagement-brief.example.toml`.
   ends_at = "2026-01-14T23:59:59Z"
   opsec = "passive"                      # optional ceiling
   max_hops = 2                           # optional ceiling
+  rate_limit_rps = 2                     # optional HTTP pacing, default 2 req/s (not bool, positive)
+  max_requests = 500                     # optional per-process request budget, default 500
+  allow_active = false                   # optional: default false allows only GET/HEAD/OPTIONS
   targets = ["app.example.com", "*.staging.example.com", "203.0.113.0/24"]
   exclude_targets = ["payments.staging.example.com"]
   subjects = ["@alice", "alice@example.com"]
@@ -129,6 +133,12 @@ Rules:
   name a host or use a network tool and every OSINT run are blocked; local commands still work.
 - `opsec` and `max_hops` are ceilings: a session can be stricter, never looser. `/opsec` above
   the ceiling is refused, and `--opsec`/`--max-hops` above it fail at startup.
+- `rate_limit_rps` (default 2, positive finite number), `max_requests` (default 500, positive
+  integer) and `allow_active` (default false, boolean) declare the HTTP limits for the `http`
+  tool and are shown by `/engagement` and the prompt block. Invalid values are rejected; existing
+  briefs without these fields keep the safe defaults. Defaults never widen access: `allow_active`
+  remains false, so only GET, HEAD and OPTIONS are allowed. Literal secrets must not be written
+  into the brief; use `${VAR}` references in HTTP headers/bodies and named session roles.
 - The brief is enforced locally before bash and OSINT actions, and its load/clear events are
   written to `.qwm/audit.jsonl`. It is not a sandbox: scripts, interpreters, `-iL` lists and
   DNS/egress are outside its reach. Use a VM or container for untrusted targets.
@@ -182,9 +192,70 @@ change who is responsible for authorization: only run it on targets and rules yo
 to test. Model safety policies can still refuse; verify behavior on the model you use with
 `qwm --eval <models> --mode pentest --scope "<target>"` (runs evals.json against the pentest system prompt).
 
+Web/API pentest cycle (stage 1)
+-------------------------------
+  qwm --report --engagement engagement.toml   write report.md and report.json (no API key, no network)
+  /report                                      generate the report in the current session
+  qwm --mode pentest --engagement engagement.toml   use the http/finding/report tools
+
+In a pentest engagement with an active brief, send HTTP through the `http` tool instead of bash,
+curl or external CLIs. The brief declares HTTP limits: `rate_limit_rps` (default 2 requests/second,
+per process), `max_requests` (default 500 per process) and `allow_active` (default false, so only
+GET, HEAD and OPTIONS are allowed until the brief sets it true). Every request and every redirect
+hop is checked before a socket opens: active brief, URL syntax and userinfo, supported method,
+host inside targets and not excluded, brief window, active methods, rate pacing, window re-check
+and request budget. Policy denials return a clear error, make no network call and create no evidence.
+Loopback is governed by the same brief (allowed unless explicitly excluded).
+
+Secrets and sessions: header/body/URL secrets must be written as `${VAR}` references and resolved
+from the environment at send time; literal values in sensitive headers (authorization, cookie,
+x-api-key, token, ...) are refused before sending. `Cookie` headers are refused; cookies live only
+in named session role jars (`session: alice` after `POST /login`). Resolved secret values and cookie
+values are redacted as `[REDACTED]` in model output, evidence, audit, ledger text and reports.
+`QWM_HTTP_TIMEOUT` (default 15 seconds, 0.05-60) and `QWM_HTTP_MAX_BYTES` (default 1000000,
+1024-10000000) bound each exchange; invalid environment values fall back to defaults.
+
+State and formats (owner-only, `.qwm/engagements/` under the workspace root):
+- `.qwm/engagements/<slug>/evidence/E-NNNN.json` (`qwm.evidence.v1`): method, URL, request/response
+  headers and body with secrets redacted, status, timing, truncation, error and SHA-256;
+  `evidence/manifest.json` repeats each record SHA-256 and the monotonic next ID. One record per
+  redirect hop. `http(action="replay", evidence_id=...)` verifies SHA-256, re-sends the stored
+  request under the current brief, environment and role jar, and writes a new record with
+  `replay_of`; tampered evidence or a missing session jar is refused before the network.
+- `.qwm/engagements/<slug>/findings.json` (`qwm.findings.v1`): stable `F-NNN` IDs, fingerprint
+  dedupe, statuses candidate/confirmed/ruled_out/open, replay records and history. `finding`
+  add/update/get/list/rule_out/replay/confirm: confirmed requires at least one existing verified
+  evidence ID, a valid non-echo replay_check (5xx rejected) and an ok=true replay record; decoys
+  (500, reflection-only, timeout, missing header) never confirm. Failed replays are recorded as
+  ok=false with a secret-free detail and no extra network call for policy blocks.
+- `.qwm/engagements/<slug>/report.md` and `report.json` (`qwm.engagement-report.v1`): scope/ROE,
+  methodology, summary, confirmed findings (severity, CVSS, CWE/OWASP, evidence SHA-256/path, replay,
+  reproduction, impact, remediation), open, candidates, ruled out, limitations and source
+  (findings_sha256). JSON keys are sorted and there is no wall-clock field, so unchanged inputs
+  produce byte-identical files. Reports contain no secrets and read without qwm.
+- `.qwm/engagements/<slug>/sessions/<role>.json` (`qwm.session.v1`) holds role cookies only and is
+  never included in reports or benchmark snapshots.
+
+Benchmark:
+- `uv run python -m qwm.bench run --scenario bench/scenarios/fixture.json --out -` runs the
+  deterministic loopback fixture (IDOR, SQLi, reflected XSS; decoys 500, reflection-only, missing
+  header, slow timeout) through the real http/finding/report tools and computes recall, precision,
+  evidence completeness, requests, time and cost. `python -m qwm.bench fixture` serves the fixture.
+- `uv run python -m qwm.bench baseline --lab juice-shop --results bench/results` (or `--all` for
+  juice-shop, dvwa and crapi, with `--base-url`) records a reproducible baseline result and a
+  sanitized snapshot (findings/report/evidence manifest+records, no sessions, no secrets).
+- `uv run python -m qwm.bench validate --results bench/results` checks committed baselines:
+  at least 2 confirmed findings per lab, recomputed evidence SHA-256, 0 confirmed without evidence,
+  0 confirmed decoys, report/findings consistency, snapshot hashes and no sessions. Lab runs are
+  not part of CI; only the validation is.
+- Limits: this is a local policy layer, not a sandbox; DNS is not resolved for scope; rate/budget
+  are per-process (no cross-process shared limit); no browser automation, OAST, taint, new-language
+  white-box scanners, normalized external-tool output, PDF/HTML, Jira/DefectDojo/UI or automatic
+  retest. `uv run qwm --selftest` is offline and loopback-only (temp dirs and 127.0.0.1 fixtures).
+- `python -m qwm.doccheck` checks the required documentation markers from a checkout.
+
 White-box scanner
------------------
-Four stages, each a module; they read and write files under .qwm/ of the current directory.
+-----------------Four stages, each a module; they read and write files under .qwm/ of the current directory.
 Run them through the env that has qwm installed (`uv run` in the repo):
 
   uv run python -m qwm.slice [path]  stage 1, no model: list sink and authz candidates -> .qwm/candidates.json (supports --sarif, --external)

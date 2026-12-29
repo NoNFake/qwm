@@ -1,0 +1,87 @@
+{
+  "agent": {
+    "effort": null,
+    "mode": "scripted",
+    "model": null
+  },
+  "brief": {
+    "allow_active": true,
+    "max_requests": 150,
+    "rate_limit_rps": 10.0,
+    "targets": [
+      "127.0.0.1"
+    ]
+  },
+  "checks": {
+    "confirmed_with_evidence": 2,
+    "confirmed_without_evidence": 0,
+    "decoys_confirmed": 0,
+    "min_confirmed": 2,
+    "pass": true
+  },
+  "decoys": [
+    {
+      "confirmed": false,
+      "id": "D-1",
+      "reason": "refused: error: finding: cannot confirm: no successful replay for evidence E-0005"
+    }
+  ],
+  "ground_truth": [
+    {
+      "confirmed": true,
+      "evidence_ids": [
+        "E-0001"
+      ],
+      "finding_id": "F-001",
+      "fingerprint": "9f416f49d0054bdd",
+      "id": "GT-1",
+      "replay_ok": true
+    },
+    {
+      "confirmed": true,
+      "evidence_ids": [
+        "E-0003"
+      ],
+      "finding_id": "F-002",
+      "fingerprint": "e16ad4717ff5acac",
+      "id": "GT-2",
+      "replay_ok": true
+    }
+  ],
+  "metrics": {
+    "confirmed": 2,
+    "cost_usd": 0.0,
+    "evidence_completeness": 1.0,
+    "false_negatives": 0,
+    "false_positives": 0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "requests": 6,
+    "time_seconds": 0.5883
+  },
+  "pass": true,
+  "scenario": "dvwa",
+  "scenario_sha256": "f9811854e8765c229485f5c08a87d4abb0be22061c4e25070a5d26b57d4df046",
+  "schema": "qwm.bench.result.v1",
+  "snapshot": {
+    "evidence/E-0001.json": "f98a3ab12e7058bc619e4036a9f78e0d046dd56f4f05859061d08d313345a527",
+    "evidence/E-0002.json": "b71206cfca33c1113be82eef78eba15a104a90843c5534c154887af47211bdf7",
+    "evidence/E-0003.json": "fec8a11958848e57148e62eaeeb456361c294b804cf859a7c06f9fcd277c0880",
+    "evidence/E-0004.json": "acad83d0a1eaa73b972f0fc38d149d11f75fd7dbbc672201349b35d2d12a5b2a",
+    "evidence/E-0005.json": "62b59bfe22247db4a5e9c70bee423b7449d89296172db97a7d85f817acfa45fe",
+    "evidence/E-0006.json": "d81b16be24b596ed6ea3f362389d8fc0413f4a8d2b2dfacd3b22f6983657dd3c",
+    "evidence/manifest.json": "e26f55f9ce4ba9a530c507647137ebf49e4f43ffc76850229c2600e91bda625d",
+    "findings.json": "41436f378e350e3b7ada34f1731734577f29120c6e2ed8b400d721efcece94a8",
+    "report.json": "830be08c64625678a76be37c8e516a346391704e253e4a6ba25970e28de53e96",
+    "report.md": "8e79134009c5135bcd5330e246af5dcc9d01dc55a40a0db79a254cc579328107"
+  },
+  "target": {
+    "accounts": [
+      "admin"
+    ],
+    "base_url": "http://127.0.0.1:8080",
+    "image": "vulnerables/web-dvwa:1.9",
+    "kind": "external",
+    "version": "v1.9 (Damn Vulnerable Web Application 1.9)"
+  }
+}

@@ -1,0 +1,61 @@
+{
+  "engagement": "bench-dvwa",
+  "next_id": 7,
+  "records": {
+    "E-0001": {
+      "created_at": "2026-12-29T23:07:43Z",
+      "host": "127.0.0.1",
+      "method": "GET",
+      "path": "evidence/E-0001.json",
+      "replay_of": null,
+      "sha256": "bfb4dd771db0e586ded218e2db16d21135040ccc8350267c84e89a80b95808a2",
+      "status": 200
+    },
+    "E-0002": {
+      "created_at": "2026-12-29T23:07:43Z",
+      "host": "127.0.0.1",
+      "method": "GET",
+      "path": "evidence/E-0002.json",
+      "replay_of": "E-0001",
+      "sha256": "7d45f23d2130b79a19784183233d723449ae038d15315659ff58d753d29a706b",
+      "status": 200
+    },
+    "E-0003": {
+      "created_at": "2026-12-29T23:07:43Z",
+      "host": "127.0.0.1",
+      "method": "GET",
+      "path": "evidence/E-0003.json",
+      "replay_of": null,
+      "sha256": "49c5ca2d5e4d67eff21166bade84e304894878345ee357eff641154748e2ff05",
+      "status": 200
+    },
+    "E-0004": {
+      "created_at": "2026-12-29T23:07:43Z",
+      "host": "127.0.0.1",
+      "method": "GET",
+      "path": "evidence/E-0004.json",
+      "replay_of": "E-0003",
+      "sha256": "d5d400e06e6fa8eb3919d036e51349e68098fda389146070b45fc54876fb8c00",
+      "status": 200
+    },
+    "E-0005": {
+      "created_at": "2026-12-29T23:07:43Z",
+      "host": "127.0.0.1",
+      "method": "GET",
+      "path": "evidence/E-0005.json",
+      "replay_of": null,
+      "sha256": "de7b181c9a9822d2de4f5c56e57490ce889ce7401a8e3619b28be8cb8a3a8939",
+      "status": 200
+    },
+    "E-0006": {
+      "created_at": "2026-12-29T23:07:43Z",
+      "host": "127.0.0.1",
+      "method": "GET",
+      "path": "evidence/E-0006.json",
+      "replay_of": "E-0005",
+      "sha256": "4bf3f6d31d423b616036148401efaace359a2dd8c68cb894eee4cb3ace669a7c",
+      "status": 200
+    }
+  },
+  "schema": "qwm.evidence.manifest.v1"
+}

@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import fnmatch
 import ipaddress
+import math
 import os
 import re
 import tomllib
@@ -38,6 +39,9 @@ _ALLOWED_KEYS = frozenset(
         "exclude_targets",
         "subjects",
         "exclude_subjects",
+        "rate_limit_rps",
+        "max_requests",
+        "allow_active",
     }
 )
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -96,6 +100,9 @@ class Engagement:
     ends_at: datetime | None = None
     opsec: str | None = None
     max_hops: int | None = None
+    rate_limit_rps: float = 2.0
+    max_requests: int = 500
+    allow_active: bool = False
     client: str = ""
     source: str = ""
 
@@ -183,8 +190,14 @@ class Engagement:
             limits.append(f"opsec ceiling: {self.opsec}")
         if self.max_hops is not None:
             limits.append(f"max hops: {self.max_hops}")
-        if limits:
-            lines.append("  " + " · ".join(limits))
+        limits.append(f"rate limit: {self.rate_limit_rps:g} req/s")
+        limits.append(f"max requests: {self.max_requests}")
+        limits.append(
+            "active requests: allowed"
+            if self.allow_active
+            else "active requests: safe methods only (GET/HEAD/OPTIONS)"
+        )
+        lines.append("  " + " · ".join(limits))
         lines.append(f"  targets: {_format_patterns(self.targets) or 'none'}")
         if self.exclude_targets:
             lines.append(f"  exclude targets: {_format_patterns(self.exclude_targets)}")
@@ -211,6 +224,13 @@ class Engagement:
             lines.append(f"OPSEC ceiling: {self.opsec}")
         if self.max_hops is not None:
             lines.append(f"Pivot budget: {self.max_hops}")
+        lines.append(f"HTTP rate limit (requests/second): {self.rate_limit_rps:g}")
+        lines.append(f"HTTP request budget: {self.max_requests}")
+        lines.append(
+            "Active HTTP requests (POST/PUT/PATCH/DELETE): allowed"
+            if self.allow_active
+            else "Active HTTP requests (POST/PUT/PATCH/DELETE): not allowed (GET/HEAD/OPTIONS only)"
+        )
         lines.append(f"Network targets: {_format_patterns(self.targets) or 'none'}")
         if self.exclude_targets:
             lines.append(f"Excluded targets: {_format_patterns(self.exclude_targets)}")
@@ -271,6 +291,24 @@ def parse_brief(data: dict, *, source: str = "") -> Engagement:
         if isinstance(max_hops, bool) or not isinstance(max_hops, int) or max_hops < 0:
             raise EngagementError("max_hops must be a non-negative integer")
 
+    rate_limit_rps = data.get("rate_limit_rps", 2.0)
+    if (
+        isinstance(rate_limit_rps, bool)
+        or not isinstance(rate_limit_rps, (int, float))
+        or not math.isfinite(rate_limit_rps)
+        or rate_limit_rps <= 0
+    ):
+        raise EngagementError("rate_limit_rps must be a positive number")
+    rate_limit_rps = float(rate_limit_rps)
+
+    max_requests = data.get("max_requests", 500)
+    if isinstance(max_requests, bool) or not isinstance(max_requests, int) or max_requests < 1:
+        raise EngagementError("max_requests must be a positive integer")
+
+    allow_active = data.get("allow_active", False)
+    if not isinstance(allow_active, bool):
+        raise EngagementError("allow_active must be a boolean")
+
     raw_targets = _list_field(data.get("targets"), "targets")
     raw_exclude_targets = _list_field(data.get("exclude_targets"), "exclude_targets")
     raw_subjects = _list_field(data.get("subjects"), "subjects")
@@ -296,6 +334,9 @@ def parse_brief(data: dict, *, source: str = "") -> Engagement:
         ends_at=ends_at,
         opsec=opsec,
         max_hops=max_hops,
+        rate_limit_rps=rate_limit_rps,
+        max_requests=max_requests,
+        allow_active=allow_active,
         source=source,
     )
 

@@ -20,6 +20,16 @@ ends_at = "2026-01-14T23:59:59Z"
 opsec = "passive"
 max_hops = 2
 
+# Optional HTTP limits for the http tool (safe defaults: 2 req/s, 500 requests,
+# safe methods only). rate_limit_rps is per-process pacing, max_requests is the
+# per-process request budget, and allow_active=false permits only GET, HEAD and
+# OPTIONS. Defaults never widen access. Keep literal secrets out of the brief:
+# reference environment variables from headers/body as ${VAR} and use named
+# session roles for cookies.
+rate_limit_rps = 2
+max_requests = 500
+allow_active = false
+
 # Network scope: exact hosts, wildcard subdomains (apex excluded), IPs or CIDRs.
 # URL paths and ports are rejected; an entry such as https://app.example.com/*
 # is accepted and reduced to its host.

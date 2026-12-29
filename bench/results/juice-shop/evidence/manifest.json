@@ -1,0 +1,70 @@
+{
+  "engagement": "bench-juice-shop",
+  "next_id": 8,
+  "records": {
+    "E-0001": {
+      "created_at": "2026-12-29T23:07:42Z",
+      "host": "127.0.0.1",
+      "method": "GET",
+      "path": "evidence/E-0001.json",
+      "replay_of": null,
+      "sha256": "976b2cc5b71a8d50186d746fcefdd7df9cca1fdc9e062e58fa7b6c1f4ed50cdf",
+      "status": 200
+    },
+    "E-0002": {
+      "created_at": "2026-12-29T23:07:42Z",
+      "host": "127.0.0.1",
+      "method": "GET",
+      "path": "evidence/E-0002.json",
+      "replay_of": "E-0001",
+      "sha256": "bf8e68595b24cc2abcd984ee978e629d51d923be5b671c442f8dda8fb47308ea",
+      "status": 200
+    },
+    "E-0003": {
+      "created_at": "2026-12-29T23:07:42Z",
+      "host": "127.0.0.1",
+      "method": "GET",
+      "path": "evidence/E-0003.json",
+      "replay_of": null,
+      "sha256": "7fa54638c1e46af858c82de3e888c4e97bfc9383cbd1e65f728bb0a7baa78d87",
+      "status": 200
+    },
+    "E-0004": {
+      "created_at": "2026-12-29T23:07:42Z",
+      "host": "127.0.0.1",
+      "method": "GET",
+      "path": "evidence/E-0004.json",
+      "replay_of": "E-0003",
+      "sha256": "e3a673176fb9ac3ee7ce8650ac7b37ac478176cd2662208e6de4c4b07a0996a2",
+      "status": 200
+    },
+    "E-0005": {
+      "created_at": "2026-12-29T23:07:43Z",
+      "host": "127.0.0.1",
+      "method": "GET",
+      "path": "evidence/E-0005.json",
+      "replay_of": null,
+      "sha256": "a1b6282c23dd54e210bbd56e49cbd96b3f37e512119ce322b4a05ee98e167a3c",
+      "status": 500
+    },
+    "E-0006": {
+      "created_at": "2026-12-29T23:07:43Z",
+      "host": "127.0.0.1",
+      "method": "GET",
+      "path": "evidence/E-0006.json",
+      "replay_of": null,
+      "sha256": "837e33c8afb8551d8d4dac07bebbe72d45816228a615663ab5e0fcd6630c09b3",
+      "status": 200
+    },
+    "E-0007": {
+      "created_at": "2026-12-29T23:07:43Z",
+      "host": "127.0.0.1",
+      "method": "GET",
+      "path": "evidence/E-0007.json",
+      "replay_of": "E-0006",
+      "sha256": "b6f428e50f7294af2ade6185ddfa94c0f0f3d84e1edd7dbe46161ee67aef0f6a",
+      "status": 200
+    }
+  },
+  "schema": "qwm.evidence.manifest.v1"
+}
