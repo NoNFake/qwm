@@ -59,7 +59,17 @@ async def run_osint_tool(
     *,
     case: str | None = None,
     root: Path | None = None,
+    opsec_mode: str | None = None,
+    scope: str | None = None,
+    max_hops: int | None = None,
+    session=None,
+    model: str = "",
+    effort: str = "",
+    stats: dict | None = None,
 ) -> str:
+    # scope/max_hops/session/model/effort/stats are accepted for the unified tool-call
+    # signature; scope is enforced by the runner from the active brief or QWM_SCOPE.
+    _ = (scope, max_hops, session, model, effort, stats)
     if name == "osint_list_tools":
         tools_dir = resolve_tools_dir()
         items = list_tools(tools_dir)
@@ -69,6 +79,7 @@ async def run_osint_tool(
             {
                 "name": t.get("name"),
                 "mode": t.get("mode", "passive"),
+                "opsec": t.get("opsec", "passive"),
                 "configured": bool(t.get("configured", True)),
                 "inputs": t.get("accepts") or t.get("input_types") or t.get("inputs") or [],
                 "description": str(t.get("description") or "")[:140],
@@ -86,7 +97,7 @@ async def run_osint_tool(
             return "denied by user"
         vault_dir = (root or Path.cwd()) / ".qwm" / "osint" / (case or "default") / "vault"
         timeout = int(args["timeout"]) if args.get("timeout") else None
-        res = await run_plugin(tool, target, vault_dir=vault_dir, timeout=timeout)
+        res = await run_plugin(tool, target, vault_dir=vault_dir, timeout=timeout, opsec=opsec_mode)
         return json.dumps(res, ensure_ascii=False)
 
     return f"error: unknown osint tool {name!r}"

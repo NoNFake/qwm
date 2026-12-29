@@ -1,9 +1,9 @@
 import asyncio, contextlib, difflib, hashlib, ipaddress, json, os, re, signal, subprocess, time
-from fnmatch import fnmatch
 from collections import deque
 from pathlib import Path
 
 from .chat import _num_env
+from .engagement import active as active_engagement, legacy_scope_allows
 from .pentest import findings_path, load_findings
 from .repo_map import build_repo_map
 from .verify import detect as detect_verify
@@ -101,35 +101,19 @@ def passive_block(cmd: str) -> list[str]:
 
 
 def out_of_scope(cmd: str) -> list[str]:
-    """Hosts in cmd that QWM_SCOPE does not cover; empty when no scope is set.
+    """Hosts in cmd outside the active engagement brief, or QWM_SCOPE when no brief is loaded.
 
-    This is an accident guard, not a boundary: interpreters, scripts and target lists
-    passed by file (-iL, -l) are not inspected. See README "Scope".
+    Empty when no scope is set. This is an accident guard, not a boundary: interpreters,
+    scripts and target lists passed by file (-iL, -l) are not inspected. See README "Scope".
     """
+    hosts = _extract_hosts(cmd)
+    brief = active_engagement()
+    if brief is not None:
+        return sorted(h for h in hosts if not brief.allows_host(h))
     scope = os.getenv("QWM_SCOPE", "")
     if not scope.strip():
         return []
-    nets = []
-    for tok in re.findall(r"[0-9a-fA-F:.]+/\d{1,3}", scope):
-        with contextlib.suppress(ValueError):
-            nets.append(ipaddress.ip_network(tok, strict=False))
-    host_scope = re.sub(r"[0-9a-fA-F:.]+/\d{1,3}", " ", scope.lower())
-    pats = re.findall(r"(?:\*\.)?(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+", host_scope)
-    hosts = _extract_hosts(cmd)
-
-    def _allowed(h: str) -> bool:
-        low = h.lower()
-        if low in ("localhost", "0.0.0.0"):
-            return True
-        if any(fnmatch(low, p) for p in pats):
-            return True
-        try:
-            ip = ipaddress.ip_address(h)
-            return ip.is_loopback or any(ip in net for net in nets)
-        except ValueError:
-            return False
-
-    return sorted(h for h in hosts if not _allowed(h))
+    return sorted(h for h in hosts if not legacy_scope_allows(h, scope))
 
 
 DELEGATE = {
@@ -457,7 +441,7 @@ async def run(
         return "error: tool arguments must be a JSON object"
     if name.startswith("osint_"):
         from .osint.tools import run_osint_tool
-        return await run_osint_tool(name, args, confirm, case=case, root=root)
+        return await run_osint_tool(name, args, confirm, case=case, root=root, opsec_mode=opsec_mode)
     base = (root or Path.cwd()).resolve()
     try:
         if name == "ledger":
@@ -581,8 +565,16 @@ async def run(
                     )
                     _audit(name, {"cmd": cmd}, res)
                     return res
+            brief = active_engagement()
+            if brief is not None:
+                if err := brief.window_error():
+                    if _extract_hosts(cmd) or _NET_TOOL.search(cmd.lower()):
+                        res = f"blocked: {err}"
+                        _audit(name, {"cmd": cmd}, res)
+                        return res
             if bad := out_of_scope(cmd):
-                res = f"blocked: {', '.join(bad)} is outside the authorized scope; widen it with /scope"
+                hint = "update targets in the engagement brief" if brief is not None else "widen it with /scope"
+                res = f"blocked: {', '.join(bad)} is outside the authorized scope; {hint}"
                 _audit(name, {"cmd": cmd}, res)
                 return res
             if not await confirm(f"run: {sanitize_terminal(cmd)}?"):

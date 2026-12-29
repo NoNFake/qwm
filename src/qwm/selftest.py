@@ -210,6 +210,115 @@ def selftest() -> None:
     os.environ["QWM_SCOPE"] = ""
     assert out_of_scope("nmap evil.example.org") == []
 
+    # structured engagement brief: host/subject matching, exclusions, window, and validation
+    from datetime import datetime, timezone
+    from qwm import _engagement, _resolve_engagement
+    from qwm.engagement import EngagementError, parse_brief
+    brief_data = {
+        "name": "ACME web",
+        "client": "ACME",
+        "authorized_by": "Jane Doe",
+        "authorization_ref": "SOW-2026-1",
+        "starts_at": "2026-01-01T00:00:00Z",
+        "ends_at": "2026-12-31T23:59:59Z",
+        "opsec": "passive",
+        "max_hops": 2,
+        "targets": ["https://app.example.com/*", "*.staging.example.com", "203.0.113.0/24", "10.0.0.0/8"],
+        "exclude_targets": ["10.1.0.0/16"],
+        "subjects": ["@alice", "alice@example.com", "+380501112233", "*@corp.example"],
+        "exclude_subjects": ["bob@example.com"],
+    }
+    brief = parse_brief(brief_data)
+    assert brief.name == "ACME web" and brief.client == "ACME" and brief.max_hops == 2 and brief.opsec == "passive"
+    assert brief.allows_host("app.example.com") and not brief.allows_host("x.app.example.com")
+    assert brief.allows_host("a.staging.example.com") and not brief.allows_host("staging.example.com")
+    assert brief.allows_host("203.0.113.9") and brief.allows_host("10.2.3.4") and not brief.allows_host("10.1.2.3")
+    assert not brief.allows_host("evil.example.org") and brief.allows_host("localhost") and brief.allows_host("127.0.0.1")
+    assert brief.allows_subject("username", "alice") and not brief.allows_subject("username", "bob")
+    assert brief.allows_subject("email", "alice@example.com") and brief.allows_subject("email", "ceo@corp.example")
+    assert not brief.allows_subject("email", "bob@example.com") and not brief.allows_subject("username", "alice@example.com")
+    assert brief.allows_subject("phone", "+380 50 111 22 33")
+    assert brief.check_target("https://app.example.com/api") is None
+    assert "outside the engagement targets" in brief.check_target("https://evil.example.org/")
+    assert brief.check_target("@alice") is None and brief.check_target("alice@example.com") is None
+    assert "outside the engagement subjects" in brief.check_target("@mallory")
+    assert brief.window_error(datetime(2026, 6, 1, tzinfo=timezone.utc)) is None
+    assert "not active until" in brief.window_error(datetime(2025, 12, 31, tzinfo=timezone.utc))
+    assert "expired" in brief.window_error(datetime(2027, 1, 1, tzinfo=timezone.utc))
+    with tempfile.TemporaryDirectory() as d, contextlib.chdir(d):
+        brief_file = Path(d) / "engagement.toml"
+        brief_file.write_text(
+            'name = "File brief"\nauthorized_by = "operator"\nauthorization_ref = "REF-1"\n'
+            'targets = ["app.example.com"]\nsubjects = ["@alice"]\n',
+            encoding="utf-8",
+        )
+        loaded = _resolve_engagement(str(brief_file))
+        assert loaded is not None and loaded.name == "File brief" and loaded.source == str(brief_file)
+        keep_eng = os.environ.get("QWM_ENGAGEMENT")
+        os.environ["QWM_ENGAGEMENT"] = str(brief_file)
+        try:
+            from_env = _resolve_engagement(None)
+            assert from_env is not None and from_env.name == "File brief", from_env
+        finally:
+            if keep_eng is None:
+                os.environ.pop("QWM_ENGAGEMENT", None)
+            else:
+                os.environ["QWM_ENGAGEMENT"] = keep_eng
+        bad_briefs = [
+            {**brief_data, "unknown_field": 1},
+            {k: v for k, v in brief_data.items() if k != "authorized_by"},
+            {**brief_data, "opsec": "loud"},
+            {**brief_data, "max_hops": -1},
+            {**brief_data, "starts_at": "2026-01-01T00:00:00"},
+            {**brief_data, "ends_at": "2025-01-01T00:00:00Z"},
+            {**brief_data, "targets": ["*"], "subjects": []},
+            {**brief_data, "targets": ["https://app.example.com/admin"], "subjects": []},
+            {**brief_data, "targets": ["app.example.com:443"], "subjects": []},
+            {**brief_data, "targets": [], "subjects": []},
+        ]
+        for bad in bad_briefs:
+            try:
+                parse_brief(bad)
+            except EngagementError:
+                pass
+            else:
+                raise AssertionError(f"invalid brief accepted: {bad}")
+        # active brief overrides QWM_SCOPE, blocks bash outside it, and enforces its window
+        keep_scope, keep_opsec = os.environ.get("QWM_SCOPE"), os.environ.get("QWM_OPSEC")
+        os.environ["QWM_SCOPE"], os.environ["QWM_OPSEC"] = "", ""
+        _engagement.activate(parse_brief({**brief_data, "starts_at": None, "ends_at": None}))
+        try:
+            assert out_of_scope("curl https://app.example.com/x") == []
+            assert out_of_scope("curl https://evil.example.org/") == ["evil.example.org"]
+            async def deny(_):
+                return False
+            async def allow(_):
+                return True
+            blocked = asyncio.run(run_tool("bash", {"cmd": "curl https://evil.example.org/"}, deny, out=lambda *a, **k: None))
+            assert blocked.startswith("blocked:") and "engagement brief" in blocked, blocked
+            assert asyncio.run(run_tool("bash", {"cmd": "curl https://app.example.com/"}, deny, out=lambda *a, **k: None)) == "denied by user"
+            local = asyncio.run(run_tool("bash", {"cmd": "printf ok"}, allow, out=lambda *a, **k: None))
+            assert local.startswith("exit 0") and "ok" in local, local
+            prompt = _system("", mode="pentest")
+            assert "Engagement brief" in prompt and "ACME web" in prompt and "AUTHORIZED SECURITY ENGAGEMENT" in prompt
+            assert "Authorized scope: engagement \"ACME web\"" in prompt, prompt[:400]
+            # an expired brief blocks network commands but not local ones
+            _engagement.activate(parse_brief({**brief_data, "starts_at": None, "ends_at": "2020-01-01T00:00:00Z"}))
+            expired = asyncio.run(run_tool("bash", {"cmd": "curl https://app.example.com/"}, allow, out=lambda *a, **k: None))
+            assert expired.startswith("blocked:") and "expired" in expired, expired
+            local = asyncio.run(run_tool("bash", {"cmd": "printf ok"}, allow, out=lambda *a, **k: None))
+            assert local.startswith("exit 0"), local
+        finally:
+            _engagement.clear()
+            for key, value in (("QWM_SCOPE", keep_scope), ("QWM_OPSEC", keep_opsec)):
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        # expired target check is also used by OSINT before a plugin starts
+        expired_brief = parse_brief({**brief_data, "starts_at": None, "ends_at": "2020-01-01T00:00:00Z"})
+        assert "expired" in expired_brief.check_target("https://app.example.com/")
+
     assert check_case({"expect": ["ok"], "forbid": [r"\*\*"]}, "ok", []) == []
     assert check_case({"expect": ["ok"], "forbid": [r"\*\*"]}, "**ok**", []) == ["forbidden:\\*\\*"]
     # double bare Esc within a second stops the turn; arrows and slow pairs do not
@@ -966,6 +1075,60 @@ def selftest() -> None:
     assert "AUTHORIZED SECURITY ENGAGEMENT" in profile_sys[0] and "Authorized scope: https://t.example" in profile_sys[0], profile_sys[0]
     assert "PENTEST MODE" in profile_sys[0], profile_sys[0]
 
+    # /engagement loads a TOML brief, drives the prompt and scope, and enforces its OPSEC ceiling
+    with tempfile.TemporaryDirectory() as d, contextlib.chdir(d):
+        brief_file = Path(d) / "engagement.toml"
+        brief_file.write_text(
+            'name = "Loop brief"\nauthorized_by = "operator"\nauthorization_ref = "REF-2"\n'
+            'opsec = "passive"\ntargets = ["app.example.com"]\nsubjects = ["@alice"]\n',
+            encoding="utf-8",
+        )
+        brief_sys: list[str] = []
+
+        async def brief_stream(session, messages, **kw):
+            brief_sys.append(messages[0]["content"])
+            return Reply("ok", [], None, 0.0, 0.0)
+
+        lines = iter([
+            f"/engagement {brief_file}",
+            "/engagement",
+            "/scope",
+            "/scope https://other.example",
+            "/opsec active",
+            "hi",
+            "/engagement clear",
+            "hi2",
+            "/exit",
+        ])
+        old = (builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag)
+        keep_scope, keep_opsec = os.environ.get("QWM_SCOPE"), os.environ.get("QWM_OPSEC")
+        os.environ["QWM_SCOPE"], os.environ["QWM_OPSEC"] = "", ""
+        _engagement.clear()
+        builtins.input = lambda *_: next(lines)
+        qwm.stream, qwm._save_session, qwm._latest_tag = brief_stream, lambda *a, **k: None, no_tag
+        buf = io.StringIO()
+        try:
+            with _piped_stdin(), contextlib.redirect_stdout(buf):
+                asyncio.run(loop("m"))
+        finally:
+            builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old
+            _engagement.clear()
+            for key, value in (("QWM_SCOPE", keep_scope), ("QWM_OPSEC", keep_opsec)):
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        out = buf.getvalue()
+        for needle in (
+            "engagement loaded: Loop brief", "scope: from engagement brief (Loop brief)",
+            "scope: defined by the engagement brief", "opsec: active exceeds engagement ceiling passive",
+            "engagement: cleared",
+        ):
+            assert needle in out, (needle, out)
+        assert "Engagement brief" in brief_sys[0] and "app.example.com" in brief_sys[0], brief_sys[0]
+        assert "AUTHORIZED SECURITY ENGAGEMENT" not in brief_sys[0], brief_sys[0]
+        assert "Engagement brief" not in brief_sys[1], brief_sys[1]
+
     # ledger state written during a turn is reloaded into the system message on the next turn
     ledger_sys: list[str] = []
 
@@ -1514,7 +1677,7 @@ def selftest() -> None:
         assert rc == 0 and seen_argv == [["/usr/bin/bwrap", "--", "pytest", "-q"]], (rc, seen_argv)
 
     # untrusted CWD prompt injection protections, atomic 0o600 writes, and report path traversal prevention
-    assert "QWM_SCOPE" not in _SAFE_CWD_KEYS
+    assert "QWM_SCOPE" not in _SAFE_CWD_KEYS and "QWM_ENGAGEMENT" not in _SAFE_CWD_KEYS
     from qwm import _load_findings
     from qwm.tools import _audit
     with tempfile.TemporaryDirectory() as d, contextlib.chdir(d):
