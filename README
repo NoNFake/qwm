@@ -263,6 +263,7 @@ Chat commands
   /orch               pick the main model, then the sub-agent; /orch off disables
   /tasks [n]          show status of last parallel sub-agents or inspect task n
   /session [n|id]     pick or load a session; its history is reprinted
+  /cd [path]          change working directory; bare /cd opens the folder picker
   /auto               toggle tool auto-approve (or press 'a' at [y/N/a])
   /usage              context window fill, session tokens, cache hit and cost
   /compact [focus]    summarize conversation in place to free context; optional focus
