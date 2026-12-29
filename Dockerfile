@@ -5,7 +5,6 @@ WORKDIR /app
 COPY pyproject.toml uv.lock README LICENSE ./
 COPY src ./src
 COPY prompt ./prompt
-COPY packages/osint-recon/src ./packages/osint-recon/src
 RUN uv build --wheel --out-dir /dist
 
 FROM python:3.13-slim

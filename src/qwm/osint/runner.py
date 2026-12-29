@@ -9,10 +9,8 @@ import re
 from pathlib import Path
 from typing import Any
 
-_DEFAULT_TIMEOUT = 45
-_MAX_TIMEOUT = 45
+_TIMEOUT = 45
 _DEFAULT_SIBLING = Path(__file__).resolve().parents[4] / "osint-whiteboard" / "tools"
-_FALLBACK_TOOLS = Path("/home/qurii/py_project/osint-whiteboard/tools")
 
 
 def case_slug(target: str) -> str:
@@ -27,9 +25,7 @@ def resolve_tools_dir(tools_dir: str | Path | None = None) -> Path:
         return Path(tools_dir).expanduser()
     if env := os.getenv("OSINT_TOOLS_DIR", "").strip():
         return Path(env).expanduser()
-    if _DEFAULT_SIBLING.is_dir():
-        return _DEFAULT_SIBLING
-    return _FALLBACK_TOOLS
+    return _DEFAULT_SIBLING
 
 
 def list_tools(tools_dir: str | Path | None = None) -> list[dict[str, Any]]:
@@ -108,7 +104,7 @@ async def run_plugin(
 
     vdir = Path(vault_dir) if vault_dir else (Path.cwd() / ".qwm" / "osint" / "vault")
     vdir.mkdir(parents=True, exist_ok=True)
-    run_timeout = int(timeout) if timeout is not None else min(int(manifest.get("timeout", _DEFAULT_TIMEOUT)), _MAX_TIMEOUT)
+    run_timeout = int(timeout) if timeout is not None else min(int(manifest.get("timeout", _TIMEOUT)), _TIMEOUT)
     cli_target = _expand_target(target)
 
     proc = await asyncio.create_subprocess_exec(

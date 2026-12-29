@@ -878,23 +878,13 @@ async def _summarize(session, messages: list[dict], sid: str, model: str, stats:
 SESSIONS_DIR = Path.cwd() / ".qwm" / "sessions"
 _SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 OSINT_SUBCOMMANDS = {
-    "run": "run 2/3-wave OSINT sweep + synthesis on <target>",
-    "pivot": "probe a handle or URL in the active case",
-    "case": "show or set Case Charter fields (goal, object, hypothesis, time_range, data_types)",
-    "brief": "show, append, or clear operator brief (unverified hints)",
+    "run": "run one OSINT plugin: /osint run <tool> <target>",
+    "tools": "list available OSINT plugins and BYOK status",
     "opsec": "show or set OPSEC tier (passive|semi-passive|active)",
-    "dossier": "export md / html / json / graphml dossier",
-    "searxng": "check local SearXNG health or print setup commands",
-    "guide": "print OSINT usage guide, workflow, and result viewers",
+    "guide": "print OSINT usage guide",
 }
 _OSINT_SUB_ALIAS = {
-    "run": "/osint",
-    "pivot": "/pivot",
-    "case": "/case",
-    "brief": "/brief",
     "opsec": "/opsec",
-    "dossier": "/dossier",
-    "searxng": "/searxng",
     "guide": "/osint-guide",
 }
 COMMANDS = {
@@ -904,7 +894,7 @@ COMMANDS = {
     "/orch": "pick the orchestrator and sub-agent models",
     "/tasks": "inspect output from the last parallel sub-agent batch",
     "/auto": "toggle auto-approve for tools",
-    "/osint": "OSINT: run | pivot | case | brief | opsec | dossier | searxng | guide",
+    "/osint": "OSINT: run | tools | opsec | guide",
     "/scope": "show or set authorized scope (<text>)",
     "/findings": "show, add, or clear engagement findings",
     "/session": "pick or load a saved session",
@@ -921,9 +911,8 @@ COMMANDS = {
 COMMAND_GROUPS: tuple[tuple[str, tuple], ...] = (
     ("model & agent", ("/model", "/effort", "/provider", "/orch", "/tasks", "/auto")),
     ("osint", (
-        ("run", ("/osint run", "/osint pivot")),
-        ("case", ("/osint case", "/osint brief", "/osint opsec")),
-        ("output", ("/osint dossier", "/osint searxng", "/osint guide")),
+        ("run", ("/osint run", "/osint tools")),
+        ("config", ("/osint opsec", "/osint guide")),
     )),
     ("security", ("/scope", "/findings")),
     ("session", ("/session", "/usage", "/compact", "/handoff", "/clear")),
@@ -955,14 +944,9 @@ USAGE = {
     "/provider": "/provider [url] [key]  set a custom provider; bare /provider asks for url and key",
     "/effort": "/effort [level]     pick or set low | medium | high | xhigh | max | off",
     "/scope": "/scope <text>        set authorized scope; /scope - clears it",
-    "/osint": "/osint <target> [context]  run 2/3-wave OSINT sweep + single-call synthesis on <target>",
-    "/pivot": "/pivot <handle_or_url>     probe a single handle or URL on the active OSINT case",
-    "/brief": "/brief [text|clear]  show, append to, or clear operator_brief in current OSINT case",
-    "/case": "/case [k=v ...]       show or set OSINT Case Charter (goal, object, hypothesis, time_range, data_types)",
+    "/osint": "/osint <target> | tools | run <tool> <target>",
     "/opsec": "/opsec [mode]        set passive | semi-passive | active OPSEC mode",
-    "/dossier": "/dossier [dir]       export OSINT dossier, JSON, and GraphML (default: reports)",
-    "/osint-guide": "/osint-guide        print OSINT usage guide, workflow, and result viewers",
-    "/searxng": "/searxng            check local SearXNG health or print docker setup snippet",
+    "/osint-guide": "/osint-guide        print OSINT plugin usage guide",
     "/reconnect": "/reconnect          retry the last prompt after a network/DNS failure",
     "/findings": "/findings [note|clear]  show, append to, or clear .qwm/findings.md",
     "/orch": "/orch                pick the main model, then the sub-agent; /orch off disables",
@@ -1118,12 +1102,8 @@ def _complete_matches(text: str, models: list[dict], sessions: list[dict]) -> li
         opts = ["on", "off"]
     elif head == "/opsec":
         opts = list(OPSEC_MODES)
-    elif head == "/dossier":
-        opts = ["reports"]
     elif head == "/osint":
         opts = list(OSINT_SUBCOMMANDS)
-    elif head == "/brief":
-        opts = ["clear"]
     elif head == "/findings":
         opts = ["clear"]
     else:
@@ -1428,33 +1408,18 @@ def _mascot(mode: str = "") -> tuple[str, str, str]:
 
 
 def _parse_osint_args(raw: str) -> tuple[str, str]:
-    """Split `/osint` or `--osint` raw input into (target, context) with quote support and no shlex."""
+    """Split `/osint` or `--osint` raw input into (target, context) with quote support."""
+    import shlex
     s = (raw or "").strip()
     if not s:
         return "", ""
-    if s[0] in ('"', "'"):
-        q = s[0]
-        end = s.find(q, 1)
-        if end != -1:
-            return s[1:end].strip(), s[end + 1:].strip()
-        return s[1:].strip(), ""
-    parts = s.split(None, 1)
-    return parts[0], parts[1].strip() if len(parts) > 1 else ""
-
-
-def _init_osint_case(
-    target: str,
-    *,
-    context: str = "",
-    opsec: str = "passive",
-    scope: str = "",
-    max_hops: int = DEFAULT_MAX_HOPS,
-    root: Path | None = None,
-) -> str:
-    """Return a clean case slug for an OSINT target (no SQLite graph needed)."""
-    _ = (context, opsec, scope, max_hops, root)
-    _, _, _, slug = _detect_osint_target(target)
-    return slug
+    try:
+        parts = shlex.split(s)
+    except ValueError:
+        parts = s.split(None, 1)
+    if not parts:
+        return "", ""
+    return parts[0].strip(), " ".join(parts[1:]).strip()
 
 
 async def loop(
@@ -1513,21 +1478,11 @@ async def loop(
         stats["profile"] = "osint"
         mode_name = "osint"
         os.environ["QWM_OPSEC"] = stats["opsec"]
-        parsed_target, parsed_ctx = _parse_osint_args(raw)
-        slug = _init_osint_case(
-            parsed_target,
-            context=parsed_ctx,
-            opsec=stats["opsec"],
-            scope=stats["scope"],
-            max_hops=int(stats["max_hops"]),
-        )
+        parsed_target, _ = _parse_osint_args(raw)
+        _, _, _, slug = _detect_osint_target(parsed_target)
         stats["case"] = slug
         sync_system()
-        brief_note = " · brief saved" if parsed_ctx else ""
-        print(
-            f"osint case: {slug} · .qwm/osint/{slug}/graph.db · "
-            f"opsec {stats['opsec']} · hops {stats['max_hops']}{brief_note}"
-        )
+        print(f"osint case: {slug} · opsec {stats['opsec']}")
 
     async def _run_osint_single_pass(raw_args: str) -> None:
         from .osint import list_tools, resolve_tools_dir, run_plugin
@@ -1907,31 +1862,19 @@ async def loop(
             first, _, rest = raw_osint.partition(" ")
             sub = first.lower()
             if sub in _OSINT_SUB_ALIAS:
-                if sub == "run":
-                    parsed_target, _ = _parse_osint_args(rest)
-                    if not parsed_target:
-                        print("osint: usage /osint run <target> [context]")
-                        return ""
-                    await _run_osint_single_pass(rest.strip())
-                    return ""
                 return await command(f"{_OSINT_SUB_ALIAS[sub]} {rest}".strip())
+            if sub in ("run", "tools", "list"):
+                arg = rest.strip() if sub == "run" else sub
+                if sub == "run" and not arg:
+                    print("osint: usage /osint run <tool> <target>")
+                    return ""
+                await _run_osint_single_pass(arg)
+                return ""
             parsed_target, _ = _parse_osint_args(raw_osint)
             if not parsed_target:
-                print("osint: usage /osint <target> [context] or /osint <run|pivot|case|brief|opsec|dossier|searxng|guide>")
+                print("osint: usage /osint <target> or /osint <run|tools|opsec|guide>")
                 return ""
             await _run_osint_single_pass(raw_osint)
-            return ""
-        if text == "/pivot" or text.startswith("/pivot "):
-            print("pivot: removed; use /osint run <tool> <target> (see /osint tools)")
-            return ""
-        if text == "/brief" or text.startswith("/brief "):
-            print("brief: removed in thin plugin mode; pass context directly in chat")
-            return ""
-        if text == "/case" or text.startswith("/case "):
-            print("case: removed in thin plugin mode; use osint-whiteboard for case boards")
-            return ""
-        if text == "/dossier" or text.startswith("/dossier "):
-            print("dossier: removed in thin plugin mode; use osint-whiteboard export")
             return ""
         if text in ("/reconnect", "/retry"):
             nonlocal last_failed_prompt
@@ -1945,11 +1888,6 @@ async def loop(
         if text in ("/osint-guide", "/osint-help"):
             from .osint.guide import format_osint_guide
             print(format_osint_guide())
-            return ""
-        if text == "/searxng":
-            from .osint import list_tools, resolve_tools_dir
-            tdir = resolve_tools_dir()
-            print(f"osint tools dir: {tdir} ({len(list_tools(tdir))} plugins)")
             return ""
         if text == "/fuck" or text.startswith("/fuck "):
             arg = text[5:].strip().lower()
@@ -2213,15 +2151,6 @@ async def loop(
 
 
 
-_SEARXNG_SETUP_NOTICE = """\
-search backend: none configured (HTML dorks may hit captchas; set BRAVE_API_KEY/SERPER_API_KEY or start local SearXNG):
-  sudo systemctl start docker
-  mkdir -p ~/.config/searxng && printf 'use_default_settings: true\\nserver:\\n  secret_key: "%s"\\n  limiter: false\\nsearch:\\n  formats: [html, json]\\n' "$(openssl rand -hex 32)" > ~/.config/searxng/settings.yml
-  docker run -d --name searxng -p 127.0.0.1:8888:8080 -v ~/.config/searxng/settings.yml:/etc/searxng/settings.yml:ro searxng/searxng:latest
-  export QWM_SEARXNG_URL="http://127.0.0.1:8888"
-"""
-
-
 def selftest() -> None:
     from .selftest import selftest as _selftest
     _selftest()
@@ -2247,12 +2176,8 @@ def _clean() -> tuple[int, float]:
     return len(gone), freed / 1_000_000
 
 
-async def _osint_pipeline(
-    target: str, model: str, effort: str, opsec: str, scope: str, max_hops: int,
-    critic: bool, critic_model: str | None,
-) -> None:
+async def _osint_pipeline(target: str) -> None:
     """Headless OSINT plugin runner: `tool:target` runs one plugin, otherwise lists plugins."""
-    _ = (model, effort, opsec, scope, max_hops, critic, critic_model)
     from .osint import list_tools, resolve_tools_dir, run_plugin
 
     raw = (target or "").strip()
@@ -2375,10 +2300,7 @@ def main() -> None:
                 return
             return
         try:
-            _run_with_sigterm(_osint_pipeline(
-                args.osint, args.model, effort, args.opsec, args.scope or "", args.max_hops,
-                args.critic, args.critic_model,
-            ))
+            _run_with_sigterm(_osint_pipeline(args.osint))
         except KeyboardInterrupt:
             raise SystemExit(143) from None
         return
