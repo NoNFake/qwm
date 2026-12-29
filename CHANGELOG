@@ -6,10 +6,14 @@ Unreleased
 added
   - `repo_map` tool: bounded, read-only map of files, key configs, tests and top-level symbols (Python AST, JS/TS/Go/Rust regexes) so the model orients before search/read; sends paths and symbol names only
   - `verify` tool and auto-verify loop: after a successful replace, write_file or delegated edit, the harness runs the project's checks (QWM_VERIFY_CMD, `[tool.qwm].verify`, package.json test/lint, pytest anywhere in the tree, cargo, go, make, ruff), feeds failures back and keeps the edit unverified until a check passes; also runs before round-cap summaries and on DSML-loop stops; success ends the turn with a verification note
-  - repo_map uses `-c core.fsmonitor=false` plus isolated git config env and never falls back to an unfiltered walk when git returns an empty file list
-  - selftests for repo map bounds/skips, verify detection precedence and tool execution, and the auto-verify pass/fail/off paths
+  - `--mode pentest` and `/pentest`: authorized engagement profile with an operator-confirmation brief (`src/qwm/pentest.py`, `prompt/modes/pentest`), in-scope active testing and PoCs without self-imposed refusals or legal warnings, one-active-hypothesis loop, CONFIRMED/RULED_OUT proof rules, and a "do not edit the target" default
+  - `ledger` tool: reads/writes the owner-only engagement state in `.qwm/findings.md` without confirmation; state is reloaded into the system prompt before every turn and after /compact and /handoff
+  - bash tool results now include the `[evidence: .qwm/evidence/...]` path when full output is saved
+  - engagement brief propagated to the `/swarm` planner, delegated sub-agents, and scanner triage/PoC/report prompts; PoC prompts call the input a verification payload
+  - selftests for pentest prompt/brief, /pentest toggling, ledger permissions/symlink refusal, scanner brief propagation, and security swarm planning
 changed
-  - `prompt/tools` now asks the model to map before exploring, plan multi-step work, verify after edits and never claim success without a passing check
+  - `prompt/system`: active scanners and PoCs are allowed inside a confirmed scope without a second text confirmation; in-scope security work is explicitly authorized and out-of-scope targets remain forbidden
+  - `prompt/tools` now asks the model to map before exploring, plan multi-step work, keep the pentest ledger current, verify after edits and never claim success without a passing check
   - README, .env.example and provided repo pyproject document QWM_VERIFY_CMD, QWM_AUTO_VERIFY, QWM_AUTO_VERIFY_TRIES and `[tool.qwm].verify`
 
 0.3.8 - 2026-12-29
