@@ -1991,7 +1991,7 @@ async def loop(
             for i, t in enumerate(tasks, 1):
                 print(f"  {i}. {t}")
             sub_model = stats["sub"] or model
-            result = await _delegate_many(session, tasks, sid, sub_model, stats, confirm, messages)
+            result = await _delegate_many(session, tasks, sid, sub_model, stats, ask, messages)
             messages.append({"role": "user", "content": f"/swarm {raw_sw}"})
             messages.append({"role": "assistant", "content": result})
             print(f"\n{result}")
