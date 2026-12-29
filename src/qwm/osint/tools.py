@@ -57,17 +57,9 @@ async def run_osint_tool(
     args: dict[str, Any],
     confirm=None,
     *,
-    opsec_mode: str = "passive",
-    scope: str = "",
-    max_hops: int = 2,
     case: str | None = None,
-    session=None,
-    model: str = "",
-    effort: str = "",
-    stats: dict | None = None,
     root: Path | None = None,
 ) -> str:
-    _ = (opsec_mode, scope, max_hops, session, model, effort, stats)
     if name == "osint_list_tools":
         tools_dir = resolve_tools_dir()
         items = list_tools(tools_dir)

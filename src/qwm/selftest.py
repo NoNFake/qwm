@@ -1050,17 +1050,17 @@ def selftest() -> None:
     # _dsml() parses string="true"/"false" parameter attributes and skips empty invoke names
     dsml_attrs = (
         '<｜DSML｜ calls>'
-        '<｜DSML｜ invoke name="osint_graph">'
-        '<｜DSML｜ parameter name="action" string="true">relations</｜DSML｜ parameter>'
-        '<｜DSML｜ parameter name="limit" string="false">5</｜DSML｜ parameter>'
+        '<｜DSML｜ invoke name="osint_run">'
+        '<｜DSML｜ parameter name="tool" string="true">crt_sh</｜DSML｜ parameter>'
+        '<｜DSML｜ parameter name="timeout" string="false">5</｜DSML｜ parameter>'
         '</｜DSML｜ invoke>'
         '<｜DSML｜ invoke name=""></｜DSML｜ invoke>'
         '</｜DSML｜ calls>'
     )
     d_clean, d_calls = _dsml(dsml_attrs)
     assert d_clean == "" and len(d_calls) == 1, (d_clean, d_calls)
-    assert d_calls[0]["function"]["name"] == "osint_graph"
-    assert json.loads(d_calls[0]["function"]["arguments"]) == {"action": "relations", "limit": 5}
+    assert d_calls[0]["function"]["name"] == "osint_run"
+    assert json.loads(d_calls[0]["function"]["arguments"]) == {"tool": "crt_sh", "timeout": 5}
 
     # _DsmlFilter suppresses DSML across chunk splits, preserves normal '<', and isolates dim channels
     out_chunks: list[tuple[str, bool]] = []

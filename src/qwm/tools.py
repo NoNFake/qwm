@@ -75,16 +75,14 @@ def osint_evidence_bash_block(cmd: str) -> str | None:
     """Return a redirect hint when bash tries to parse .qwm/osint/ artifacts directly."""
     if _OSINT_INTERNAL_PATH_RE.search(cmd):
         return (
-            "blocked: do not parse .qwm/osint/ evidence or graph.db via bash; "
-            "use osint_graph(action='search_evidence', query=...) or "
-            "osint_graph(action='summary'|'entities'|'relations'|'pivots') instead"
+            "blocked: do not parse .qwm/osint/ artifacts via bash; "
+            "use osint_list_tools / osint_run instead"
         )
     return None
 
 
-def passive_block(cmd: str, scope: str = "") -> list[str]:
+def passive_block(cmd: str) -> list[str]:
     """Hosts in cmd disallowed in passive OPSEC mode (everything except loopback and passive third-party APIs)."""
-    _ = scope
     blocked: list[str] = []
     for h in sorted(_extract_hosts(cmd)):
         low = h.lower()
@@ -404,22 +402,8 @@ async def run(
     if not isinstance(args, dict):
         return "error: tool arguments must be a JSON object"
     if name.startswith("osint_"):
-        from .osint import DEFAULT_MAX_HOPS
         from .osint.tools import run_osint_tool
-        return await run_osint_tool(
-            name,
-            args,
-            confirm,
-            opsec_mode=opsec_mode or os.getenv("QWM_OPSEC", "passive") or "passive",
-            scope=os.getenv("QWM_SCOPE", "") if scope is None else scope,
-            max_hops=DEFAULT_MAX_HOPS if max_hops is None else max_hops,
-            case=case,
-            session=session,
-            model=model,
-            effort=effort,
-            stats=stats,
-            root=root,
-        )
+        return await run_osint_tool(name, args, confirm, case=case, root=root)
     base = (root or Path.cwd()).resolve()
     try:
         if name == "read_file":
@@ -498,16 +482,16 @@ async def run(
             if not isinstance(cmd, str) or not cmd.strip():
                 return "error: missing 'cmd'"
             cmd = cmd.strip()
-            in_osint = bool(os.getenv("QWM_OPSEC", "").strip()) or opsec_mode is not None or case is not None
-            if in_osint:
+            eff_opsec = (opsec_mode if opsec_mode is not None else os.getenv("QWM_OPSEC", "")).strip().lower()
+            if eff_opsec or case is not None:
                 if hint := osint_evidence_bash_block(cmd):
                     _audit(name, {"cmd": cmd}, hint)
                     return hint
-            if os.getenv("QWM_OPSEC", "").strip().lower() == "passive":
+            if eff_opsec == "passive":
                 if pbad := passive_block(cmd):
                     res = (
                         f"blocked: {', '.join(pbad)} disallowed in --passive OPSEC mode; "
-                        "use osint_collect or switch to --active"
+                        "use osint_run or switch to --active"
                     )
                     _audit(name, {"cmd": cmd}, res)
                     return res
