@@ -717,16 +717,25 @@ def selftest() -> None:
             assert "leaked" not in res[0], res
             (repo / ".env").unlink()
             # files in $HOME outside repo are also hidden
-            with tempfile.NamedTemporaryFile("w", dir=Path.home(), delete=False) as hf:
-                hf.write("home-secret\n")
-                hpath = Path(hf.name)
-            try:
-                script = ("import pathlib\ntry:\n    print(pathlib.Path(%s).read_text())\nexcept OSError:\n    print('blocked')"
-                          % json.dumps(str(hpath)))
-                res = asyncio.run(_run(script, repo, None))
-                assert "home-secret" not in res[0], res
-            finally:
-                hpath.unlink(missing_ok=True)
+            with tempfile.TemporaryDirectory(prefix="qwm-home-", dir=tempfile.gettempdir()) as home_d:
+                old_home = os.environ.get("HOME")
+                os.environ["HOME"] = home_d
+                try:
+                    with tempfile.NamedTemporaryFile("w", dir=Path.home(), delete=False) as hf:
+                        hf.write("home-secret\n")
+                        hpath = Path(hf.name)
+                    try:
+                        script = ("import pathlib\ntry:\n    print(pathlib.Path(%s).read_text())\nexcept OSError:\n    print('blocked')"
+                                  % json.dumps(str(hpath)))
+                        res = asyncio.run(_run(script, repo, None))
+                        assert "home-secret" not in res[0], res
+                    finally:
+                        hpath.unlink(missing_ok=True)
+                finally:
+                    if old_home is None:
+                        os.environ.pop("HOME", None)
+                    else:
+                        os.environ["HOME"] = old_home
         # require fails closed when no sandbox tool is installed
         real_which = shutil.which
         shutil.which = lambda _: None
