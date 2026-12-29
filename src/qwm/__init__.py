@@ -1978,24 +1978,39 @@ async def loop(
             if not raw_sw:
                 print(f"  {USAGE['/swarm']}")
                 return ""
-            if "|" in raw_sw:
-                tasks = [t.strip() for t in raw_sw.split("|") if t.strip()]
-            else:
-                try:
-                    tasks = await _swarm_plan(session, raw_sw, sid, model, stats)
-                except Exception as e:
-                    print(f"swarm: plan error: {e}")
-                    return ""
-            if not tasks:
-                print("swarm: could not split goal into subtasks")
-                return ""
-            for i, t in enumerate(tasks, 1):
-                print(f"  {i}. {t}")
-            sub_model = stats["sub"] or model
-            result = await _delegate_many(session, tasks, sid, sub_model, stats, ask, messages)
-            messages.append({"role": "user", "content": f"/swarm {raw_sw}"})
-            messages.append({"role": "assistant", "content": result})
-            print(f"\n{result}")
+            async def _run_sw() -> None:
+                if "|" in raw_sw:
+                    tasks = [t.strip() for t in raw_sw.split("|") if t.strip()]
+                else:
+                    print("\033[2mswarm: planning...\033[0m", flush=True)
+                    try:
+                        tasks = await _swarm_plan(session, raw_sw, sid, model, stats)
+                    except Exception as e:
+                        print(f"swarm: plan error: {e}")
+                        return
+                if not tasks:
+                    print("swarm: could not split goal into subtasks")
+                    return
+                for i, t in enumerate(tasks, 1):
+                    print(f"  {i}. {t}")
+                sub_model = stats["sub"] or model
+                result = await _delegate_many(session, tasks, sid, sub_model, stats, ask, messages)
+                messages.append({"role": "user", "content": f"/swarm {raw_sw}"})
+                messages.append({"role": "assistant", "content": result})
+                print(f"\n{result}")
+
+            sw_task = asyncio.create_task(_run_sw())
+            watch["task"], watch["stopped"], watch["last"] = sw_task, False, 0.0
+            _arm()
+            try:
+                await sw_task
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling() or not watch["stopped"]:
+                    raise
+                print("\n[swarm stopped]")
+            finally:
+                watch["task"] = None
+                _pause()
             return ""
         if text == "/tasks" or text.startswith("/tasks "):
             arg = text[6:].strip()
