@@ -909,6 +909,7 @@ COMMANDS = {
     "/findings": "show, add, or clear engagement findings",
     "/session": "pick or load a saved session",
     "/cd": "change working directory (bare /cd opens folder picker)",
+    "/ls": "list directory entries with permissions and size",
     "/usage": "context window fill, session tokens, cache hit, cost",
     "/compact": "summarize conversation in place to free context",
     "/handoff": "summarize into a fresh session for the next task",
@@ -928,7 +929,7 @@ COMMAND_GROUPS: tuple[tuple[str, tuple], ...] = (
     )),
     ("security", ("/scope", "/findings")),
     ("session", ("/session", "/usage", "/compact", "/handoff", "/clear")),
-    ("system", ("/cd", "/reconnect", "/update", "/fuck", "/help", "/exit")),
+    ("system", ("/cd", "/ls", "/reconnect", "/update", "/fuck", "/help", "/exit")),
 )
 
 
@@ -970,6 +971,7 @@ USAGE = {
     "/tasks": "/tasks [n]           show status of last parallel sub-agents or inspect task n",
     "/session": "/session [n|id]    load a saved session; bare /session opens the picker",
     "/cd": "/cd [path]           change working directory; bare /cd opens the folder picker",
+    "/ls": "/ls [path]           list entries with permissions (rwx) and human-readable size",
     "/auto": "/auto                 toggle tool auto-approve",
     "/usage": "/usage                context window fill, session tokens, cache hit, cost",
     "/compact": "/compact [focus]    summarize this session in place; optional focus instruction",
@@ -1128,7 +1130,7 @@ def _complete_matches(text: str, models: list[dict], sessions: list[dict]) -> li
         opts = ["clear"]
     elif head == "/findings":
         opts = ["clear"]
-    elif head == "/cd":
+    elif head in ("/cd", "/ls"):
         p_raw = Path(arg).expanduser()
         d = p_raw if arg.endswith("/") else p_raw.parent
         d = d if str(d) not in ("", ".") else Path.cwd()
@@ -1839,17 +1841,51 @@ async def loop(
                 except OSError as e:
                     print(f"cd: {e}")
                     return ""
-                labels = [". (here)", "..", *(f"{d}/" for d in dirs)]
+                home = Path.home()
+                labels = [". (here)", "..", f"~ ({home})", *(f"{d}/" for d in dirs)]
                 picked = _pick(labels, f"cd · {cur}", 0)
                 if picked is None or picked == 0:
                     print(f"cd: {Path.cwd()}")
                     return ""
+                if picked == 1:
+                    nxt = cur.parent
+                elif picked == 2:
+                    nxt = home
+                else:
+                    nxt = cur / dirs[picked - 3]
                 try:
-                    os.chdir(cur.parent if picked == 1 else cur / dirs[picked - 2])
+                    os.chdir(nxt)
                 except OSError as e:
                     print(f"cd: {e}")
                     return ""
                 sync_system()
+        if text == "/ls" or text.startswith("/ls "):
+            import stat
+            raw_ls = text[3:].strip()
+            target = Path(raw_ls).expanduser() if raw_ls else Path.cwd()
+            try:
+                entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+            except OSError as e:
+                print(f"ls: {e}")
+                return ""
+            if not entries:
+                print(f"ls: {target} (empty)")
+                return ""
+            for p in entries:
+                try:
+                    st = p.lstat()
+                    mode = stat.filemode(st.st_mode)
+                    n = float(st.st_size)
+                    for u in ("B", "K", "M", "G", "T"):
+                        if n < 1024 or u == "T":
+                            sz = f"{int(n)}B" if u == "B" else f"{n:.1f}{u}"
+                            break
+                        n /= 1024
+                except OSError:
+                    mode, sz = "??????????", "?"
+                suffix = "/" if p.is_dir() else ("@" if p.is_symlink() else "")
+                print(f"{mode}  {sz:>7}  {p.name}{suffix}")
+            return ""
         if text == "/session":
             sessions_cache = _list_sessions()
             if not sessions_cache:
