@@ -8,7 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
-packages/osint-recon/.venv/
 about
 # secrets & runtime state
 .env
