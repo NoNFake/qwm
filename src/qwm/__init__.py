@@ -633,14 +633,14 @@ async def _delegate(session, task, sid, model, stats, confirm_fn, messages, out=
 
 
 async def _swarm_plan(session, goal: str, sid: str, model: str, stats: dict) -> list[str]:
-    """One model call (no tools) to split a security/pentest/CVE goal into 2-5 parallel subtasks."""
+    """One model call (no tools) to split a security/pentest/CVE goal into parallel subtasks."""
     scope_line = f"\nAuthorized scope: {stats['scope']}" if stats.get("scope") else ""
     msgs = [
         {
             "role": "system",
             "content": (
-                "Split the authorized security/pentest/CVE verification goal into 2 to 5 independent, "
-                "concrete, non-overlapping subtasks that parallel sub-agents can run simultaneously. "
+                "Split the authorized security/pentest/CVE verification goal into as many independent, "
+                "concrete, non-overlapping subtasks as actually needed (no unnecessary filler). "
                 "Reply with a JSON array of strings only — no markdown, no extra text." + scope_line
             ),
         },
@@ -661,7 +661,7 @@ async def _swarm_plan(session, goal: str, sid: str, model: str, stats: dict) -> 
         return []
     if not isinstance(items, list):
         return []
-    return [str(x).strip() for x in items if str(x).strip()][:5]
+    return [str(x).strip() for x in items if str(x).strip()]
 
 
 async def _delegate_many(session, tasks, sid, model, stats, confirm_fn, messages) -> str:
@@ -935,7 +935,7 @@ COMMANDS = {
     "/provider": "set a custom base URL and API key",
     "/orch": "pick the orchestrator and sub-agent models",
     "/tasks": "inspect output from the last parallel sub-agent batch",
-    "/swarm": "auto-plan and run 2-5 parallel pentest/CVE sub-agents",
+    "/swarm": "auto-plan and run parallel pentest/CVE sub-agents",
     "/auto": "toggle auto-approve for tools",
     "/osint": "OSINT: run | pivot | case | brief | opsec | dossier | searxng | guide",
     "/scope": "show or set authorized scope (<text>)",
@@ -1000,7 +1000,7 @@ USAGE = {
     "/findings": "/findings [note|clear]  show, append to, or clear .qwm/findings.md",
     "/orch": "/orch                pick the main model, then the sub-agent; /orch off disables",
     "/tasks": "/tasks [n]           show status of last parallel sub-agents or inspect task n",
-    "/swarm": "/swarm <goal> | t1 | t2  auto-plan 2-5 parallel sub-agents (or pass explicit tasks separated by |)",
+    "/swarm": "/swarm <goal> | t1 | t2  auto-plan parallel sub-agents (or pass explicit tasks separated by |)",
     "/session": "/session [n|id]    load a saved session; bare /session opens the picker",
     "/auto": "/auto                 toggle tool auto-approve",
     "/usage": "/usage                context window fill, session tokens, cache hit, cost",
@@ -1918,7 +1918,7 @@ async def loop(
                 print(f"  {USAGE['/swarm']}")
                 return ""
             if "|" in raw_sw:
-                tasks = [t.strip() for t in raw_sw.split("|") if t.strip()][:5]
+                tasks = [t.strip() for t in raw_sw.split("|") if t.strip()]
             else:
                 try:
                     tasks = await _swarm_plan(session, raw_sw, sid, model, stats)
