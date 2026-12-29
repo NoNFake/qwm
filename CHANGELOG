@@ -1,6 +1,27 @@
 Changelog
 =========
 
+0.3.8 - 2026-12-29
+------------------
+added
+  - `/swarm <goal>` auto-planner (`_swarm_plan` over `_delegate_many`) that splits authorized pentest/CVE goals into parallel sub-agent tasks (no artificial task cap; throttled by `QWM_CONCURRENCY`); supports explicit `/swarm t1 | t2 | ...`
+  - `/cd [path]` with interactive `_pick()` folder browser (`.`, `..`, `~` home, subdirectories) and subdir Tab completion
+  - `/ls [path]` listing entries with `stat.filemode` (`rwx`) permissions, human-readable sizes (`B/K/M/G/T`), and subdir Tab completion
+  - independent stacking of `orch`, `osint`, and `fuck` modes (`orch osint fuck >`); `_system()` appends `prompt/modes/fuck` on top of base/`osint` instead of replacing it, plus `osint+fuck` mascot variant
+changed
+  - silent in-place mode toggles: `Shift+Tab` / `/orch off` updates the prompt via `on_toggle` + `event.app.invalidate()` without printing a new line; `/fuck` and bare `/osint` toggle via prompt tag only
+  - plugin timeout capped at 45s and default OSINT effort set to `low`; updated `.env.example`
+  - rewrote stale `osint-recon` / SearXNG / CI sections of `README` to match the thin `osint-whiteboard/tools` plugin runner
+  - replaced manual quote parsing in `_parse_osint_args` with stdlib `shlex.split`
+  - synced `command-groups`, `docs-code-parity`, `graceful-shutdown-docker`, and `terminal-ui-style` skills
+removed
+  - broken `COPY packages/osint-recon/src` in `Dockerfile` and stale `packages/osint-recon/.venv/` in `.gitignore`
+  - dead slash stubs (`/pivot`, `/brief`, `/case`, `/dossier`, `/searxng`), unused `_SEARXNG_SETUP_NOTICE`, `_FUCK_ANSI`, `_init_osint_case`, and ghost kwargs in `_osint_pipeline`, `osint/tools.py`, and `passive_block`
+  - hardcoded `/home/qurii/py_project/osint-whiteboard/tools` fallback path in `src/qwm/osint/runner.py`
+fixed
+  - stopped `src/qwm/tools.py` and `src/qwm/selftest.py` from referencing deleted `osint_graph` / `osint_collect` tools
+  - honored explicit `opsec_mode` argument in `bash` tool OPSEC check (`src/qwm/tools.py`)
+
 0.3.7 - 2026-12-26
 ------------------
 changed
