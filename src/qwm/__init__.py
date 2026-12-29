@@ -1271,7 +1271,7 @@ def _pick(items: list[str], title: str = "select", start: int = 0) -> int | None
             print(f"\x1b[{drawn - 1}A\r", end="", flush=True)
 
 
-def _prompt_session(models=lambda: [], sessions=lambda: [], bar=None, mode=lambda: ""):
+def _prompt_session(models=lambda: [], sessions=lambda: [], bar=None, mode=lambda: "", on_toggle=None):
     """Session whose menu lists commands with descriptions as soon as / is typed."""
     from prompt_toolkit import PromptSession
     from prompt_toolkit.completion import Completer, Completion
@@ -1290,7 +1290,10 @@ def _prompt_session(models=lambda: [], sessions=lambda: [], bar=None, mode=lambd
 
     @kb.add("s-tab")
     def _(event):
-        # None marks Shift+Tab for the caller; what was typed stays in the session buffer
+        if on_toggle and on_toggle():
+            event.app.invalidate()
+            return
+        # None marks Shift+Tab for the caller (no saved orch prefs yet); keep typed text
         event.app.exit(result=None)
 
     toolbar = None
@@ -1499,6 +1502,7 @@ async def loop(
         lambda: sessions_cache or _list_sessions(),
         lambda: _toolbar_text(stats),
         lambda: mode_name,
+        lambda: (orch_off() or True) if stats["sub"] else orch_on(),
     ) if sys.stdin.isatty() else None
     prefill = ""
     base = [{"role": "system", "content": _system(scope, mode_name)}] if SYSTEM else []
@@ -1568,7 +1572,6 @@ async def loop(
         if stats["sub"]:
             model, stats["sub"] = plain, ""
             stats["ctx"] = ctx_of(model)
-        print(f"orchestrator: off · model {model}")
 
     def orch_on() -> bool:
         nonlocal model, plain
@@ -1580,7 +1583,6 @@ async def loop(
             plain = model
         model, stats["sub"] = main, sub
         stats["ctx"] = ctx_of(model)
-        print(f"orchestrator: on · main {model} · sub-agent {sub}")
         return True
 
     async def pick_orch() -> None:
@@ -2134,10 +2136,14 @@ async def loop(
                 if exit_after_initial:
                     return
                 try:
-                    tags = " ".join(t for t in ("orch" if stats["sub"] else "", mode_name) if t)
-                    msg = f"\n{tags} > " if tags else "\n> "
-                    prompt_msg = [("class:fuck-prompt", msg)] if mode_name == "fuck" else msg
-                    raw = await ps.prompt_async(prompt_msg, default=prefill) if ps else input(msg)
+                    def _prompt_msg():
+                        tags = " ".join(t for t in ("orch" if stats["sub"] else "", mode_name) if t)
+                        msg = f"\n{tags} > " if tags else "\n> "
+                        return [("class:fuck-prompt", msg)] if mode_name == "fuck" else msg
+                    raw = await ps.prompt_async(_prompt_msg, default=prefill) if ps else input(
+                        f"\n{' '.join(t for t in ('orch' if stats['sub'] else '', mode_name) if t)} > "
+                        if (stats["sub"] or mode_name) else "\n> "
+                    )
                     prefill = ""
                 except (EOFError, KeyboardInterrupt):
                     print()

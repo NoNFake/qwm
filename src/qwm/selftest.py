@@ -780,7 +780,7 @@ def selftest() -> None:
     for needle in (
         "/model [n|name]", "unknown command: /nope\n", "auto: on", "auto: off", "cleared", "new chat",
         "set with /scope <text>, clear with /scope -", "scope: cleared", "effort: high", "effort: invalid 'bogus'", "no saved sessions",
-        "session not found: 1", "provider: https://x.example/v1\n", "[  1] m1", "model: no [9]", "model: other", "orchestrator: off",
+        "session not found: 1", "provider: https://x.example/v1\n", "[  1] m1", "model: no [9]", "model: other",
         "updated, restart qwm", "unknown command: /nope",
         "compact: nothing to compact", "handoff: nothing to hand off",
         "fuck: on", "fuck: off",
