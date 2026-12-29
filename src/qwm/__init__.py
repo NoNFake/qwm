@@ -96,7 +96,6 @@ PROMPT_DIR = next(
 MAX_ROUNDS = max(0, int(_num_env("QWM_MAX_ROUNDS", 0) or 0))  # 0 = no limit
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _FUCK_HEX = "#af5f5f"
-_FUCK_ANSI = "\033[38;5;131m"
 
 
 def _load_system() -> str:
@@ -1899,10 +1898,13 @@ async def loop(
                 print(f"  │{t['idx']} {ln}")
             return ""
         if text == "/osint":
-            print(
-                f"osint: profile={stats['profile']} · case={stats['case'] or 'none'} · "
-                f"opsec={stats['opsec']} · start a case with /osint <target>"
-            )
+            if stats["profile"] == "osint":
+                stats["profile"], mode_name = "sast", ""
+                os.environ.pop("QWM_OPSEC", None)
+            else:
+                stats["profile"], mode_name = "osint", "osint"
+                os.environ["QWM_OPSEC"] = stats["opsec"]
+            sync_system()
             return ""
         if text.startswith("/osint "):
             raw_osint = text[7:].strip()
@@ -1970,20 +1972,6 @@ async def loop(
                 return ""
             mode_name = want
             sync_system()
-            if mode_name == "fuck":
-                notice = (
-                    "fuck: on",
-                    "* authorized targets only; respect scope and laws.",
-                    "* you alone are responsible for every action taken.",
-                )
-                if sys.stdout.isatty():
-                    for art, row in zip(_mascot("fuck"), notice, strict=False):
-                        print(f"{_FUCK_ANSI}{art}  {row}\033[0m")
-                else:
-                    for row in notice:
-                        print(row)
-            else:
-                print("fuck: off")
             return ""
         if text == "/findings":
             print(_load_findings() or "findings: empty; add with /findings <note>")

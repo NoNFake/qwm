@@ -783,7 +783,6 @@ def selftest() -> None:
         "session not found: 1", "provider: https://x.example/v1\n", "[  1] m1", "model: no [9]", "model: other",
         "updated, restart qwm", "unknown command: /nope",
         "compact: nothing to compact", "handoff: nothing to hand off",
-        "fuck: on", "fuck: off",
         "usage · session ", "tokens    0 total",
         "set with /provider <url> <key>", "provider: invalid URL 'ftp://bad'",
         "provider: https://x.example/v1 · saved to", "provider: https://x.example/v1 · key set",
