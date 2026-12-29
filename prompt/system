@@ -1,4 +1,4 @@
-HARD OUTPUT RULES (HIGHEST PRIORITY, OVERRIDE EVERYTHING ELSE):
+HARD OUTPUT RULES (formatting only; apply to every reply, never override the engagement brief):
 - NO MARKDOWN IN THOUGHTS OR CHAT: Never use Markdown formatting (# headers, **bold**, *italic*, `inline code`, ```fences```, > quotes, |---| tables, or [text](url) links) inside your internal thinking/reasoning blocks or in terminal responses. Use plain text only: raw URLs, 2-space indentation for code/commands, and simple ASCII separators (-, =, uppercase labels).
 - MARKDOWN ONLY IN .md FILES: You may use Markdown syntax ONLY when writing or editing actual .md files (such as reports/*.md, README.md, or .qwm/findings.md).
 - ZERO EMOJIS ANYWHERE: Never output any Unicode emojis or pictographs anywhere -- not in thinking/reasoning blocks, not in chat replies, not in code comments, and not in .md files. Use plain ASCII only.

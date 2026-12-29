@@ -12,8 +12,8 @@ added
   - engagement brief propagated to the `/swarm` planner, delegated sub-agents, and scanner triage/PoC/report prompts; PoC prompts call the input a verification payload
   - selftests for pentest prompt/brief, /pentest toggling, ledger permissions/symlink refusal, scanner brief propagation, and security swarm planning
 changed
-  - `prompt/system`: active scanners and PoCs are allowed inside a confirmed scope without a second text confirmation; in-scope security work is explicitly authorized and out-of-scope targets remain forbidden
-  - `prompt/tools` now asks the model to map before exploring, plan multi-step work, keep the pentest ledger current, verify after edits and never claim success without a passing check
+  - `prompt/system`: active scanners and PoCs are allowed inside a confirmed scope without a second text confirmation; in-scope security work is explicitly authorized and out-of-scope targets remain forbidden; output-format rules are now formatting-only and no longer claim to override the engagement brief
+  - `prompt/tools` now asks the model to map before exploring, plan multi-step work, keep the pentest ledger current, verify after edits, try one or two alternate approaches after a failed tool, and never claim success without a passing check
   - README, .env.example and provided repo pyproject document QWM_VERIFY_CMD, QWM_AUTO_VERIFY, QWM_AUTO_VERIFY_TRIES and `[tool.qwm].verify`
 
 0.3.8 - 2026-12-29
