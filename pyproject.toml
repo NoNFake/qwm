@@ -45,3 +45,7 @@ line-length = 120
 select = ["B", "E4", "E7", "E9", "F"]
 # imports are deliberately compact and .env must load before the qwm modules import
 ignore = ["E401", "E402"]
+
+# command run by the model's verify tool and by auto-verify after code changes
+[tool.qwm]
+verify = ".venv/bin/python -m qwm --selftest"

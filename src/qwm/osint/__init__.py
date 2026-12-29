@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import re
 
+from ..engagement import OPSEC_MODES
 from .runner import case_slug, list_tools, resolve_tools_dir, run_plugin
 
-OPSEC_MODES = ("passive", "semi-passive", "active")
 DEFAULT_MAX_HOPS = 2
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")

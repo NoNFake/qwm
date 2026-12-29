@@ -1,0 +1,91 @@
+{
+  "agent": {
+    "effort": null,
+    "mode": "scripted",
+    "model": null
+  },
+  "brief": {
+    "allow_active": true,
+    "max_requests": 200,
+    "rate_limit_rps": 20.0,
+    "targets": [
+      "127.0.0.1"
+    ]
+  },
+  "checks": {
+    "confirmed_with_evidence": 2,
+    "confirmed_without_evidence": 0,
+    "decoys_confirmed": 0,
+    "min_confirmed": 2,
+    "pass": true
+  },
+  "decoys": [
+    {
+      "confirmed": false,
+      "id": "D-1",
+      "reason": "refused: error: finding: cannot confirm: no successful replay for evidence E-0008"
+    }
+  ],
+  "ground_truth": [
+    {
+      "confirmed": true,
+      "evidence_ids": [
+        "E-0004"
+      ],
+      "finding_id": "F-001",
+      "fingerprint": "28f6662330f1dfbf",
+      "id": "GT-1",
+      "replay_ok": true
+    },
+    {
+      "confirmed": true,
+      "evidence_ids": [
+        "E-0006"
+      ],
+      "finding_id": "F-002",
+      "fingerprint": "9b8726eee845c2c6",
+      "id": "GT-2",
+      "replay_ok": true
+    }
+  ],
+  "metrics": {
+    "confirmed": 2,
+    "cost_usd": 0.0,
+    "evidence_completeness": 1.0,
+    "false_negatives": 0,
+    "false_positives": 0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "requests": 9,
+    "time_seconds": 0.5008
+  },
+  "pass": true,
+  "scenario": "crapi",
+  "scenario_sha256": "9cec2963fd3f81927c57368bcac3d0e5e7a40f652a693522c3d60b1a345042d5",
+  "schema": "qwm.bench.result.v1",
+  "snapshot": {
+    "evidence/E-0001.json": "e80ee62ba927748944b904c8b961dba244fdb4e30100e2334e728898ae1c027a",
+    "evidence/E-0002.json": "db4a11b4f41393dbef970324ece8e8631ab53af26ff109c740f61252a3d96cc1",
+    "evidence/E-0003.json": "2fc5fab053e986fefc49c591d694e71ce70dbdab18618aa9fc61012aa10a3108",
+    "evidence/E-0004.json": "1c1c5f35a02335d928502567da46ef6977cd75592e0ff666f2ca9c8427a40672",
+    "evidence/E-0005.json": "7c0d5a86a93ed213cda6b135f81d97f9517123a7c589fb2e3eb000feefd21522",
+    "evidence/E-0006.json": "971c7b5c8a72ebea56a01b03c14ef19ca941cf57a1e3ad4eebd2ae4342ff32f4",
+    "evidence/E-0007.json": "ce9dce16c21bd9388c0ab79f7762934cc7e39d21046baf80757962241cee2fbb",
+    "evidence/E-0008.json": "070f285eb83894fe070e42bf0c22aca9ad9044ac7585079f3c485aa23c11ce28",
+    "evidence/E-0009.json": "da90b104e37b8f655e17244c88b5a9b7651f030dc05b370e03792d128aed8498",
+    "evidence/manifest.json": "005b93418ca54ffebdfa1428f027e718cf5a8722b196bad195028e986e7188de",
+    "findings.json": "f0d38d9219a1bc18c0c5400076e55a506c7868f9bd81b64098b7fbe019750f10",
+    "report.json": "2a280402a975ee6bae6f630f97e502b1b5a3e1c001d93d205d06c6fa343088d2",
+    "report.md": "ba4a3535a96a5683909609fab04a7e19e224dea14a499efcada47401ae18c680"
+  },
+  "target": {
+    "accounts": [
+      "alice",
+      "bob"
+    ],
+    "base_url": "http://127.0.0.1:18080",
+    "image": "crapi/crapi-identity:1.1.6-rc8",
+    "kind": "external",
+    "version": "1.1.6-rc8 (identity/community/workshop), postgres:14, mongo:4.4, mailhog:v1.0.1"
+  }
+}

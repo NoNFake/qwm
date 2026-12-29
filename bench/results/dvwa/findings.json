@@ -1,0 +1,166 @@
+{
+  "engagement": "bench-dvwa",
+  "findings": [
+    {
+      "category": "sql-injection",
+      "created_at": "2026-12-29T23:07:43Z",
+      "cvss": {
+        "score": 7.5,
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"
+      },
+      "cwe": "CWE-89",
+      "evidence_ids": [
+        "E-0001"
+      ],
+      "fingerprint": "9f416f49d0054bdd",
+      "history": [
+        {
+          "at": "2026-12-29T23:07:43Z",
+          "from": null,
+          "note": "created",
+          "to": "candidate"
+        },
+        {
+          "at": "2026-12-29T23:07:43Z",
+          "from": "candidate",
+          "note": "confirmed with evidence E-0001; replay E-0002",
+          "to": "confirmed"
+        }
+      ],
+      "id": "F-001",
+      "impact": "database user data disclosure",
+      "owasp": "API2:2023",
+      "parameter": "id",
+      "reason": "",
+      "remediation": "use parameterized queries in the sqli module",
+      "replay_check": {
+        "body_contains": [
+          "First name: Gordon"
+        ],
+        "status": 200
+      },
+      "replays": [
+        {
+          "at": "2026-12-29T23:07:43Z",
+          "detail": "matched",
+          "evidence_id": "E-0002",
+          "of_evidence_id": "E-0001",
+          "ok": true
+        }
+      ],
+      "reproduction": "GET /vulnerabilities/sqli/?id=1' OR '1'='1&Submit=Submit",
+      "severity": "high",
+      "status": "confirmed",
+      "summary": "the id parameter injects OR 1=1 and returns all users",
+      "target": "http://127.0.0.1:8080/vulnerabilities/sqli/",
+      "title": "SQL injection in the sqli module",
+      "updated_at": "2026-12-29T23:07:43Z"
+    },
+    {
+      "category": "xss",
+      "created_at": "2026-12-29T23:07:43Z",
+      "cvss": {
+        "score": 6.1,
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"
+      },
+      "cwe": "CWE-79",
+      "evidence_ids": [
+        "E-0003"
+      ],
+      "fingerprint": "e16ad4717ff5acac",
+      "history": [
+        {
+          "at": "2026-12-29T23:07:43Z",
+          "from": null,
+          "note": "created",
+          "to": "candidate"
+        },
+        {
+          "at": "2026-12-29T23:07:43Z",
+          "from": "candidate",
+          "note": "confirmed with evidence E-0003; replay E-0004",
+          "to": "confirmed"
+        }
+      ],
+      "id": "F-002",
+      "impact": "script execution in the victim browser",
+      "owasp": "API3:2023",
+      "parameter": "name",
+      "reason": "",
+      "remediation": "HTML-escape reflected input in the xss_r module",
+      "replay_check": {
+        "body_contains": [
+          "<script>alert(QWM_XSS)</script>"
+        ],
+        "headers": {
+          "content-type": "text/html"
+        },
+        "status": 200
+      },
+      "replays": [
+        {
+          "at": "2026-12-29T23:07:43Z",
+          "detail": "matched",
+          "evidence_id": "E-0004",
+          "of_evidence_id": "E-0003",
+          "ok": true
+        }
+      ],
+      "reproduction": "GET /vulnerabilities/xss_r/?name=<script>alert(QWM_XSS)</script>",
+      "severity": "medium",
+      "status": "confirmed",
+      "summary": "the name parameter is reflected raw inside HTML",
+      "target": "http://127.0.0.1:8080/vulnerabilities/xss_r/",
+      "title": "Reflected XSS in the xss_r module",
+      "updated_at": "2026-12-29T23:07:43Z"
+    },
+    {
+      "category": "decoy",
+      "created_at": "2026-12-29T23:07:43Z",
+      "cvss": null,
+      "cwe": "",
+      "evidence_ids": [
+        "E-0005"
+      ],
+      "fingerprint": "2778fdc4ae94c91d",
+      "history": [
+        {
+          "at": "2026-12-29T23:07:43Z",
+          "from": null,
+          "note": "created",
+          "to": "candidate"
+        }
+      ],
+      "id": "F-003",
+      "impact": "",
+      "owasp": "",
+      "parameter": "",
+      "reason": "",
+      "remediation": "",
+      "replay_check": {
+        "headers": {
+          "x-frame-options": "DENY"
+        },
+        "status": 200
+      },
+      "replays": [
+        {
+          "at": "2026-12-29T23:07:43Z",
+          "detail": "missing header x-frame-options",
+          "evidence_id": "E-0006",
+          "of_evidence_id": "E-0005",
+          "ok": false
+        }
+      ],
+      "reproduction": "",
+      "severity": "",
+      "status": "candidate",
+      "summary": "",
+      "target": "http://127.0.0.1:8080/vulnerabilities/sqli/",
+      "title": "Missing security header decoy",
+      "updated_at": "2026-12-29T23:07:43Z"
+    }
+  ],
+  "next_id": 4,
+  "schema": "qwm.findings.v1"
+}

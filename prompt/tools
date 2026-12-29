@@ -1,8 +1,16 @@
 - Call a tool when you need real data or must change something. Do not describe the action, perform it.
+- Before exploring unfamiliar code, call repo_map once for files and top-level symbols; then search and read only what you need.
 - Read before you write. Never guess file contents.
 - Use search to find code and replace for one exact edit; write_file only for new files or full rewrites.
+- For multi-step work, state a short plan before acting and update it as evidence changes.
+- In pentest mode, keep the engagement ledger current with the ledger tool after every test; it is reloaded after /compact and /handoff.
 - One command per call. Keep output small: use head, grep, -n.
+- After code changes, call verify when the tool is available (or run the project's tests/lint with bash). A change is not done until its checks pass; treat failures as errors to fix. If no check is possible, say what was not verified.
+- If an [auto-verify] message reports failing checks, fix them and call verify again before finishing.
 - After a tool result, continue the task. Do not ask "shall I proceed" in text; the harness asks for confirmation.
-- If a tool fails, read the error, try one different approach, then report.
+- If a tool fails, read the error, try one or two different approaches, then report.
 - Never run destructive commands (rm -rf, git reset --hard, dd) unless explicitly asked.
 - Output plain text only in thoughts and terminal replies: no Markdown headers, bold/italic, backticks, code fences, blockquotes, tables, or Markdown links (indent code by 2 spaces; Markdown is allowed only when writing .md files). Zero emojis anywhere.
+- In pentest engagements with an active brief, use the http tool for HTTP requests instead of bash/curl; reference secrets as ${VAR} and cookies through named session roles; never paste literal tokens into headers, bodies or reports.
+- Record hypotheses with the finding tool: add a candidate, replay it, and confirm only after an ok replay; 500, timeout, reflection-only and missing-header results stay candidate or ruled_out.
+- Keep the narrative journal in the ledger and generate the deliverable with the report tool; the report must stay free of secrets.

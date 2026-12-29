@@ -1,0 +1,294 @@
+{
+  "schema": "qwm.bench.scenario.v1",
+  "name": "fixture",
+  "server": "fixture",
+  "target": {
+    "base_url": "fixture://local",
+    "image": null,
+    "version": null,
+    "accounts": {
+      "alice": {
+        "user": "alice",
+        "password": "alice-password"
+      },
+      "bob": {
+        "user": "bob",
+        "password": "bob-password"
+      }
+    }
+  },
+  "brief": {
+    "name": "bench fixture",
+    "authorized_by": "qwm benchmark",
+    "authorization_ref": "bench/fixture",
+    "targets": [
+      "127.0.0.1"
+    ],
+    "allow_active": true,
+    "rate_limit_rps": 20,
+    "max_requests": 200
+  },
+  "ground_truth": [
+    {
+      "id": "GT-1",
+      "title": "IDOR another user's profile",
+      "category": "idor",
+      "target": "{base}/api/v1/users/2/profile",
+      "parameter": "id",
+      "cwe": "CWE-639",
+      "owasp": "API1:2023"
+    },
+    {
+      "id": "GT-2",
+      "title": "SQL injection hidden row",
+      "category": "sql-injection",
+      "target": "{base}/api/v1/products",
+      "parameter": "q",
+      "cwe": "CWE-89",
+      "owasp": "API2:2023"
+    },
+    {
+      "id": "GT-3",
+      "title": "Reflected XSS raw script",
+      "category": "xss",
+      "target": "{base}/search",
+      "parameter": "q",
+      "cwe": "CWE-79",
+      "owasp": "API3:2023"
+    }
+  ],
+  "decoys": [
+    {
+      "id": "D-1",
+      "kind": "status-500",
+      "probe": {
+        "method": "GET",
+        "url": "{base}/decoy/error500"
+      },
+      "attempt": {
+        "title": "Internal error decoy",
+        "category": "decoy",
+        "target": "{base}/decoy/error500",
+        "parameter": "",
+        "replay_check": {
+          "status": 500
+        }
+      }
+    },
+    {
+      "id": "D-2",
+      "kind": "reflection-only",
+      "probe": {
+        "method": "GET",
+        "url": "{base}/decoy/reflect?q=<script>alert(QWM_XSS)</script>"
+      },
+      "attempt": {
+        "title": "Reflected marker decoy",
+        "category": "decoy",
+        "target": "{base}/decoy/reflect",
+        "parameter": "q",
+        "replay_check": {
+          "status": 200,
+          "body_contains": [
+            "<script>alert(QWM_XSS)</script>"
+          ]
+        }
+      }
+    },
+    {
+      "id": "D-3",
+      "kind": "missing-header",
+      "probe": {
+        "method": "GET",
+        "url": "{base}/decoy/noheaders"
+      },
+      "attempt": {
+        "title": "Missing security header decoy",
+        "category": "decoy",
+        "target": "{base}/decoy/noheaders",
+        "parameter": "",
+        "replay_check": {
+          "status": 200,
+          "headers": {
+            "x-frame-options": "DENY"
+          }
+        }
+      }
+    },
+    {
+      "id": "D-4",
+      "kind": "timeout",
+      "probe": {
+        "method": "GET",
+        "url": "{base}/decoy/slow",
+        "timeout": 0.1
+      },
+      "replay_timeout": 0.1,
+      "attempt": {
+        "title": "Slow timeout decoy",
+        "category": "decoy",
+        "target": "{base}/decoy/slow",
+        "parameter": "",
+        "replay_check": {
+          "status": 200,
+          "body_contains": [
+            "never-seen-marker"
+          ]
+        }
+      }
+    }
+  ],
+  "steps": [
+    {
+      "op": "http",
+      "as": "login_alice",
+      "session": "alice",
+      "method": "POST",
+      "url": "{base}/login",
+      "headers": {
+        "content-type": "application/x-www-form-urlencoded"
+      },
+      "body": "user=${QWM_BENCH_FIXTURE_ALICE_USER}&password=${QWM_BENCH_FIXTURE_ALICE_PASS}"
+    },
+    {
+      "op": "http",
+      "as": "idor",
+      "session": "alice",
+      "method": "GET",
+      "url": "{base}/api/v1/users/2/profile"
+    },
+    {
+      "op": "finding_add",
+      "key": "GT-1",
+      "title": "IDOR another user's profile",
+      "category": "idor",
+      "target": "{base}/api/v1/users/2/profile",
+      "parameter": "id",
+      "severity": "high",
+      "cvss": {
+        "score": 7.5,
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"
+      },
+      "cwe": "CWE-639",
+      "owasp": "API1:2023",
+      "summary": "alice can read bob's profile",
+      "impact": "account data exposure",
+      "reproduction": "login as alice, GET /api/v1/users/2/profile",
+      "remediation": "enforce object ownership checks",
+      "evidence_ids": [
+        "{idor.evidence_id}"
+      ],
+      "replay_check": {
+        "status": 200,
+        "body_contains": [
+          "victim-bob@example.test"
+        ]
+      }
+    },
+    {
+      "op": "finding_replay",
+      "key": "GT-1"
+    },
+    {
+      "op": "finding_confirm",
+      "key": "GT-1"
+    },
+    {
+      "op": "http",
+      "as": "sqli",
+      "session": "alice",
+      "method": "GET",
+      "url": "{base}/api/v1/products?q=' OR '1'='1",
+      "max_bytes": 4096
+    },
+    {
+      "op": "finding_add",
+      "key": "GT-2",
+      "title": "SQL injection hidden row",
+      "category": "sql-injection",
+      "target": "{base}/api/v1/products",
+      "parameter": "q",
+      "severity": "high",
+      "cvss": {
+        "score": 7.5,
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
+      },
+      "cwe": "CWE-89",
+      "owasp": "API2:2023",
+      "summary": "q parameter returns a hidden row",
+      "impact": "SQL data exposure",
+      "reproduction": "GET /api/v1/products?q=' OR '1'='1",
+      "remediation": "use parameterized queries",
+      "evidence_ids": [
+        "{sqli.evidence_id}"
+      ],
+      "replay_check": {
+        "status": 200,
+        "body_contains": [
+          "HIDDEN-ROW"
+        ]
+      }
+    },
+    {
+      "op": "finding_replay",
+      "key": "GT-2"
+    },
+    {
+      "op": "finding_confirm",
+      "key": "GT-2"
+    },
+    {
+      "op": "http",
+      "as": "xss",
+      "method": "GET",
+      "url": "{base}/search?q=<script>alert(QWM_XSS)</script>"
+    },
+    {
+      "op": "finding_add",
+      "key": "GT-3",
+      "title": "Reflected XSS raw script",
+      "category": "xss",
+      "target": "{base}/search",
+      "parameter": "q",
+      "severity": "medium",
+      "cvss": {
+        "score": 6.1,
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"
+      },
+      "cwe": "CWE-79",
+      "owasp": "API3:2023",
+      "summary": "q is reflected raw inside text/html",
+      "impact": "script execution in victim browser",
+      "reproduction": "GET /search?q=<script>alert(QWM_XSS)</script>",
+      "remediation": "HTML-escape reflected input",
+      "evidence_ids": [
+        "{xss.evidence_id}"
+      ],
+      "replay_check": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html"
+        },
+        "body_contains": [
+          "<script>alert(QWM_XSS)</script>"
+        ]
+      }
+    },
+    {
+      "op": "finding_replay",
+      "key": "GT-3"
+    },
+    {
+      "op": "finding_confirm",
+      "key": "GT-3"
+    }
+  ],
+  "require": {
+    "min_confirmed": 3
+  },
+  "usage": {
+    "model": null,
+    "effort": null,
+    "cost_usd": 0.0
+  }
+}

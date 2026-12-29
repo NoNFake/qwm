@@ -12,6 +12,7 @@ import aiohttp
 
 from . import confirm
 from .chat import EFFORT, MODEL, Reply, _conc, _effort, _usage_cost, stream
+from .pentest import scanner_brief
 from .log import get_logger
 from .tools import MAX_OUT, _kill_group, _num_env, sanitize_terminal
 
@@ -29,7 +30,7 @@ The script runs alone in an empty temp directory; the repository root is on sys.
 Prove the vulnerability by making the vulnerable code produce a canary value that only you know.
 Rules:
 - One self-contained Python script. No network. Do not start servers or daemons. Do not write outside the current directory. Do not modify the repository.
-- Build the malicious input yourself and pass it through the vulnerable code: import the target and call the function, or load the target file by path. Call Flask/FastAPI route handlers directly as Python functions (e.g. stubbing flask.request via setattr / types.SimpleNamespace on the imported module) instead of starting an HTTP server.
+- Build the verification input yourself and pass it through the vulnerable code: import the target and call the function, or load the target file by path. Call Flask/FastAPI route handlers directly as Python functions (e.g. stubbing flask.request via setattr / types.SimpleNamespace on the imported module) instead of starting an HTTP server.
 - Missing third-party packages import as MagicMock. A mocked decorator called with one function returns that function; everything else is a plain mock.
 - The canary must come out of the sink: command output, evaluated value, file content, or the argument the sink received. Printing it without going through the sink is not a proof.
 - On success print exactly one final line: CANARY=<canary>. On failure exit with a non-zero status.
@@ -41,7 +42,7 @@ The script runs alone with node in an empty temp directory; the repository absol
 Prove the vulnerability by making the vulnerable code produce the canary value from the request.
 Rules:
 - One self-contained CommonJS script. No network. Do not start servers or daemons. Do not write outside the current directory. Do not modify the repository.
-- Require the target by absolute path, e.g. require("<repo>/src/file.js"). Build the malicious input yourself and pass it through the vulnerable code; stub framework objects if needed.
+- Require the target by absolute path, e.g. require("<repo>/src/file.js"). Build the verification input yourself and pass it through the vulnerable code; stub framework objects if needed.
 - The canary must come out of the sink. Printing it without going through the sink is not a proof.
 - On success print exactly one final line: CANARY=<canary>. On failure exit with a non-zero status.
 - If previous_attempt is present in the JSON input, inspect failure_kind, repair_hint, and stderr to fix missing stubs/mocks, imports, or schema fields (422) before retrying.
@@ -473,6 +474,9 @@ async def verify(
         "canary": canary,
     }
     need_sink = lang == "python" and python is None and cand["rule"].startswith(_HOOKED_PREFIXES)
+    system = scanner_brief(
+        "write and run a minimal proof-of-concept that makes the vulnerable code produce the canary"
+    ) + "\n\n" + (JS_SYSTEM if lang == "javascript" else SYSTEM)
     last: dict[str, object] = {}
     last_incomplete = ""
     tries = max(1, max_tries)
@@ -480,7 +484,7 @@ async def verify(
         user = json.dumps({**payload, "previous_attempt": last} if last else payload, ensure_ascii=False)
         reply = await stream_fn(
             session,
-            [{"role": "system", "content": JS_SYSTEM if lang == "javascript" else SYSTEM},
+            [{"role": "system", "content": system},
              {"role": "user", "content": user}],
             sid=secrets.token_hex(16), model=model, effort=effort, temp=0.0, emit=lambda *_: None,
         )
@@ -626,11 +630,14 @@ def selftest() -> None:
             "taint_path": ["value", "eval(value)"], "exploit_strategy": "pass a quoted string to run()",
         }
 
+        seen_sys: list[str] = []
+
         def stream_of(*names):
             """Fake model: one reply per name; the canary comes from the request, as for the real model."""
             queue = list(names)
 
             async def fn(session, messages, **kw):
+                seen_sys.append(messages[0]["content"])
                 canary = json.loads(messages[1]["content"])["canary"]
                 if not queue:
                     raise AssertionError("more tries than expected")
@@ -648,6 +655,7 @@ def selftest() -> None:
         # first try proves it through eval, with the missing package mocked and no .pyc left in the repository
         proof = asyncio.run(verify(object(), cand, repo, "fake-model", "", stream_fn=stream_of("good")))
         assert proof and proof["attempts"] == 1 and proof["sink_hit"] == "eval" and "CANARY=" + proof["canary"] in proof["output"], proof
+        assert "AUTHORIZED SECURITY ASSESSMENT" in seen_sys[0] and "malicious input" not in seen_sys[0], seen_sys[0]
         assert not (repo / "__pycache__").exists()
         # printing the canary directly without passing through eval is rejected
         assert asyncio.run(verify(object(), cand, repo, "fake-model", "", stream_fn=stream_of("cheat", "cheat", "cheat"))) is None
@@ -709,16 +717,25 @@ def selftest() -> None:
             assert "leaked" not in res[0], res
             (repo / ".env").unlink()
             # files in $HOME outside repo are also hidden
-            with tempfile.NamedTemporaryFile("w", dir=Path.home(), delete=False) as hf:
-                hf.write("home-secret\n")
-                hpath = Path(hf.name)
-            try:
-                script = ("import pathlib\ntry:\n    print(pathlib.Path(%s).read_text())\nexcept OSError:\n    print('blocked')"
-                          % json.dumps(str(hpath)))
-                res = asyncio.run(_run(script, repo, None))
-                assert "home-secret" not in res[0], res
-            finally:
-                hpath.unlink(missing_ok=True)
+            with tempfile.TemporaryDirectory(prefix="qwm-home-", dir=tempfile.gettempdir()) as home_d:
+                old_home = os.environ.get("HOME")
+                os.environ["HOME"] = home_d
+                try:
+                    with tempfile.NamedTemporaryFile("w", dir=Path.home(), delete=False) as hf:
+                        hf.write("home-secret\n")
+                        hpath = Path(hf.name)
+                    try:
+                        script = ("import pathlib\ntry:\n    print(pathlib.Path(%s).read_text())\nexcept OSError:\n    print('blocked')"
+                                  % json.dumps(str(hpath)))
+                        res = asyncio.run(_run(script, repo, None))
+                        assert "home-secret" not in res[0], res
+                    finally:
+                        hpath.unlink(missing_ok=True)
+                finally:
+                    if old_home is None:
+                        os.environ.pop("HOME", None)
+                    else:
+                        os.environ["HOME"] = old_home
         # require fails closed when no sandbox tool is installed
         real_which = shutil.which
         shutil.which = lambda _: None

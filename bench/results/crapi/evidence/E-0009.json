@@ -1,0 +1,39 @@
+{
+  "created_at": "2026-12-29T23:07:44Z",
+  "engagement": "bench-crapi",
+  "hop": 0,
+  "id": "E-0009",
+  "replay_of": "E-0008",
+  "request": {
+    "body": null,
+    "follow_redirects": true,
+    "headers": {
+      "authorization": "Bearer ${QWM_BENCH_CRAPI_BOB_TOKEN}"
+    },
+    "method": "GET",
+    "session": null,
+    "url": "http://127.0.0.1:18000/workshop/api/shop/products"
+  },
+  "response": {
+    "body": "{\"products\":[{\"id\":2,\"name\":\"Wheel\",\"price\":\"10.00\",\"image_url\":\"images/wheel.svg\"},{\"id\":1,\"name\":\"Seat\",\"price\":\"10.00\",\"image_url\":\"images/seat.svg\"}],\"credit\":100.0}",
+    "error": null,
+    "headers": {
+      "allow": "GET, POST, HEAD, OPTIONS",
+      "connection": "keep-alive",
+      "content-length": "169",
+      "content-type": "application/json",
+      "cross-origin-opener-policy": "same-origin",
+      "date": "Tue, 29 Dec 2026 23:07:44 GMT",
+      "referrer-policy": "same-origin",
+      "server": "gunicorn",
+      "vary": "origin, Cookie",
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY"
+    },
+    "status": 200,
+    "timing_ms": 14.43,
+    "truncated": false
+  },
+  "schema": "qwm.evidence.v1",
+  "sha256": "f12e9c4d6dbf9334f64e202ca206a80cc8c572053f8afb2005842849817a3d43"
+}

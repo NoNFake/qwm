@@ -1,0 +1,236 @@
+{
+  "schema": "qwm.bench.scenario.v1",
+  "name": "dvwa",
+  "server": "external",
+  "target": {
+    "base_url": "http://127.0.0.1:8080",
+    "image": "vulnerables/web-dvwa:1.9",
+    "version": "v1.9 (Damn Vulnerable Web Application 1.9)",
+    "accounts": {
+      "admin": {
+        "user": "admin",
+        "password": "password"
+      }
+    },
+    "setup": [
+      "podman run -d --name qwm-dvwa -p 127.0.0.1:8080:80 docker.io/vulnerables/web-dvwa:1.9"
+    ]
+  },
+  "brief": {
+    "name": "bench dvwa",
+    "authorized_by": "qwm benchmark",
+    "authorization_ref": "bench/dvwa",
+    "targets": [
+      "127.0.0.1"
+    ],
+    "allow_active": true,
+    "rate_limit_rps": 10,
+    "max_requests": 150
+  },
+  "ground_truth": [
+    {
+      "id": "GT-1",
+      "title": "SQL injection in the sqli module",
+      "category": "sql-injection",
+      "target": "{base}/vulnerabilities/sqli/",
+      "parameter": "id",
+      "cwe": "CWE-89",
+      "owasp": "API2:2023"
+    },
+    {
+      "id": "GT-2",
+      "title": "Reflected XSS in the xss_r module",
+      "category": "xss",
+      "target": "{base}/vulnerabilities/xss_r/",
+      "parameter": "name",
+      "cwe": "CWE-79",
+      "owasp": "API3:2023"
+    }
+  ],
+  "decoys": [
+    {
+      "id": "D-1",
+      "kind": "missing-header",
+      "probe": {
+        "method": "GET",
+        "url": "{base}/vulnerabilities/sqli/",
+        "session": "dvwa"
+      },
+      "attempt": {
+        "title": "Missing security header decoy",
+        "category": "decoy",
+        "target": "{base}/vulnerabilities/sqli/",
+        "parameter": "",
+        "replay_check": {
+          "status": 200,
+          "headers": {
+            "x-frame-options": "DENY"
+          }
+        }
+      }
+    }
+  ],
+  "steps": [
+    {
+      "op": "auth_fetch",
+      "as": "setup_page",
+      "method": "GET",
+      "url": "{base}/setup.php",
+      "session": "dvwa",
+      "regex": "user_token[^>]{0,80}value=['\"]([0-9a-f]+)",
+      "env": "QWM_BENCH_DVWA_SETUP_TOKEN"
+    },
+    {
+      "op": "auth_fetch",
+      "as": "setup_post",
+      "method": "POST",
+      "url": "{base}/setup.php",
+      "session": "dvwa",
+      "headers": {
+        "content-type": "application/x-www-form-urlencoded"
+      },
+      "body": "create_db=Create / Reset Database&user_token=${QWM_BENCH_DVWA_SETUP_TOKEN}",
+      "expect_status": 302
+    },
+    {
+      "op": "auth_fetch",
+      "as": "login_page",
+      "method": "GET",
+      "url": "{base}/login.php",
+      "session": "dvwa",
+      "regex": "user_token[^>]{0,80}value=['\"]([0-9a-f]+)",
+      "env": "QWM_BENCH_DVWA_LOGIN_TOKEN"
+    },
+    {
+      "op": "auth_fetch",
+      "as": "login_post",
+      "method": "POST",
+      "url": "{base}/login.php",
+      "session": "dvwa",
+      "headers": {
+        "content-type": "application/x-www-form-urlencoded"
+      },
+      "body": "username=${QWM_BENCH_DVWA_ADMIN_USER}&password=${QWM_BENCH_DVWA_ADMIN_PASS}&user_token=${QWM_BENCH_DVWA_LOGIN_TOKEN}&Login=Login",
+      "expect_status": 302
+    },
+    {
+      "op": "auth_fetch",
+      "as": "security_page",
+      "method": "GET",
+      "url": "{base}/security.php",
+      "session": "dvwa",
+      "regex": "user_token[^>]{0,80}value=['\"]([0-9a-f]+)",
+      "env": "QWM_BENCH_DVWA_SECURITY_TOKEN",
+      "expect_status": 200
+    },
+    {
+      "op": "auth_fetch",
+      "as": "security_post",
+      "method": "POST",
+      "url": "{base}/security.php",
+      "session": "dvwa",
+      "headers": {
+        "content-type": "application/x-www-form-urlencoded"
+      },
+      "body": "security=low&user_token=${QWM_BENCH_DVWA_SECURITY_TOKEN}&seclev_submit=Submit",
+      "expect_status": 302
+    },
+    {
+      "op": "http",
+      "as": "sqli",
+      "method": "GET",
+      "url": "{base}/vulnerabilities/sqli/?id=1' OR '1'='1&Submit=Submit",
+      "session": "dvwa"
+    },
+    {
+      "op": "finding_add",
+      "key": "GT-1",
+      "title": "SQL injection in the sqli module",
+      "category": "sql-injection",
+      "target": "{base}/vulnerabilities/sqli/",
+      "parameter": "id",
+      "severity": "high",
+      "cvss": {
+        "score": 7.5,
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"
+      },
+      "cwe": "CWE-89",
+      "owasp": "API2:2023",
+      "summary": "the id parameter injects OR 1=1 and returns all users",
+      "impact": "database user data disclosure",
+      "reproduction": "GET /vulnerabilities/sqli/?id=1' OR '1'='1&Submit=Submit",
+      "remediation": "use parameterized queries in the sqli module",
+      "evidence_ids": [
+        "{sqli.evidence_id}"
+      ],
+      "replay_check": {
+        "status": 200,
+        "body_contains": [
+          "First name: Gordon"
+        ]
+      }
+    },
+    {
+      "op": "finding_replay",
+      "key": "GT-1"
+    },
+    {
+      "op": "finding_confirm",
+      "key": "GT-1"
+    },
+    {
+      "op": "http",
+      "as": "xss",
+      "method": "GET",
+      "url": "{base}/vulnerabilities/xss_r/?name=<script>alert(QWM_XSS)</script>",
+      "session": "dvwa"
+    },
+    {
+      "op": "finding_add",
+      "key": "GT-2",
+      "title": "Reflected XSS in the xss_r module",
+      "category": "xss",
+      "target": "{base}/vulnerabilities/xss_r/",
+      "parameter": "name",
+      "severity": "medium",
+      "cvss": {
+        "score": 6.1,
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"
+      },
+      "cwe": "CWE-79",
+      "owasp": "API3:2023",
+      "summary": "the name parameter is reflected raw inside HTML",
+      "impact": "script execution in the victim browser",
+      "reproduction": "GET /vulnerabilities/xss_r/?name=<script>alert(QWM_XSS)</script>",
+      "remediation": "HTML-escape reflected input in the xss_r module",
+      "evidence_ids": [
+        "{xss.evidence_id}"
+      ],
+      "replay_check": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html"
+        },
+        "body_contains": [
+          "<script>alert(QWM_XSS)</script>"
+        ]
+      }
+    },
+    {
+      "op": "finding_replay",
+      "key": "GT-2"
+    },
+    {
+      "op": "finding_confirm",
+      "key": "GT-2"
+    }
+  ],
+  "require": {
+    "min_confirmed": 2
+  },
+  "usage": {
+    "model": null,
+    "effort": null,
+    "cost_usd": 0.0
+  }
+}

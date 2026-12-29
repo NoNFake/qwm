@@ -7,15 +7,18 @@ qwm - terminal cybersecurity and coding agent
 
 A terminal chat agent for code work and authorized security testing. The model runs shell
 commands and reads, searches or writes files in your working tree. Writes, replacements and
-commands ask for confirmation first; read_file and search never do. A scope string keeps shell
-commands on targets you are allowed to touch (an accident guard, not a boundary - see Scope),
-and executed writes and commands are appended to a local audit log. On top of that it carries
-a four-stage white-box scanner (slicer, triage, PoC gate, reports) and an OPSEC-gated OSINT
-investigation profile (--mode osint).
+commands ask for confirmation first; read_file and search never do. A free-form scope string or
+a TOML engagement brief keeps shell and OSINT actions on targets you are allowed to touch (a
+policy layer, not a sandbox - see Scope and Engagement brief), and executed writes, commands and
+engagement loads are appended to a local audit log. On top of that it carries a four-stage
+white-box scanner (slicer, triage, PoC gate, reports), an authorized pentest engagement profile
+(--mode pentest) and an OPSEC-gated OSINT investigation profile (--mode osint).
 
-Privacy: model calls send your prompt, every file the model reads with read_file/search and
-every tool output to QWM_BASE_URL (the default is opencode.ai). The endpoint is printed at
-startup. Do not use it on code that may not leave the machine without checking that line.
+Privacy: model calls send your prompt, the active engagement brief (client/authorization names
+and scope), every file the model reads with read_file/search, the file names and top-level
+symbols listed by repo_map, and every tool output to QWM_BASE_URL (the default is opencode.ai).
+The endpoint is printed at startup. Do not use it on code that may not leave the machine without
+checking that line.
 
 Install (global `qwm` command), Python 3.13+
 --------------------------------------------
@@ -43,15 +46,19 @@ Run
   qwm -y                         start with tool auto-approve on
   qwm --model <name>             override default model
   qwm --effort <level>           set reasoning effort (low|medium|high|xhigh|max|off)
-  qwm --scope "<text>"           set the authorized target scope for this session
+  qwm --scope "<text>"           set a free-form authorized target scope for this session
+  qwm --engagement <path>        load a TOML engagement brief (authorization, scope, window, OPSEC ceiling, HTTP limits)
+  qwm --report [--engagement <path>]  generate the engagement report (report.md + report.json) without an API key
   qwm --scan [path]              run all 4 white-box scanner stages on path (supports --sarif, --external, --all-sinks, --critic, --critic-model, --verify-patch, --test-cmd, --python, -y)
+  qwm --mode pentest --engagement engagement.toml  start an authorized pentest engagement (proof rules + ledger)
+  qwm --mode pentest --scope "<text>"  same profile with a free-form scope instead of a brief
   qwm --mode osint               start interactive OSINT analyst mode (default mode: sast)
-  qwm --opsec <tier>             set OSINT OPSEC tier (passive|semi-passive|active; default: passive)
-  qwm --max-hops <n>             set OSINT graph pivot hop budget (default: 2)
-  qwm --osint <target>           run headless OSINT collection and export dossier/JSON/GraphML
-  qwm --osint-guide              print built-in OSINT workflow guide, examples, and result viewers
+  qwm --opsec <tier>             set OSINT OPSEC tier (passive|semi-passive|active; default: passive, capped by brief)
+  qwm --max-hops <n>             set the OSINT pivot hop budget (default: 2, capped by brief)
+  qwm --osint <target>           run one OSINT plugin (`<tool>:<target>`) or enter OSINT mode for TARGET
+  qwm --osint-guide              print the OSINT plugin guide, active policy, examples and result schema
   qwm --version                  print version
-  qwm --clean                    remove generated .qwm scan, cache, and eval files; sessions, audit, graph.db, and evidence/ stay
+  qwm --clean                    remove generated .qwm scan, cache, and eval files; sessions, audit, evidence/ and OSINT vaults stay
   uv run qwm --selftest          run built-in self-checks
   uv run qwm --eval m1,m2        run evals.json against one or more models (add --ab for paired 3-config A/B)
   python -m qwm                  same as the qwm command when qwm is installed in the env
@@ -66,6 +73,7 @@ Scope
   qwm --scope "https://app.example.com/*, staging only, no DoS"
   /scope                         show the current scope
   /scope <text>                  change it mid-session
+  /scope -                       clear it
 
 A bash command that names a host outside the scope is blocked before it runs and audited as
 blocked. Hosts in URLs are always checked; bare hostnames only when the command uses a network
@@ -74,14 +82,180 @@ tool (nmap, curl, dig, ssh, ...), including user@host for ssh/scp/rsync. Proxy a
 covers subdomains but not the apex; IPs and CIDR ranges (e.g. `10.0.0.0/8`) match directly.
 Without a scope nothing is blocked.
 
+For OSINT, the free-form scope is checked for URL/domain targets and for the domain of an email
+target; usernames and phones cannot be expressed in free-form scope. Use a structured engagement
+brief when identity targets matter.
+
 This is an accident guard, not a security boundary. It does not inspect interpreters
 (python -c, perl, php, socat), the contents of scripts run as `./scan.sh` or `bash scan.sh`,
 target lists passed by file (nmap -iL, ffuf -w), shell variables or command substitution. For
 untrusted targets run qwm in a VM or a real sandbox; QWM_SANDBOX only covers the PoC stage.
 
+Engagement brief
+----------------
+  qwm --mode pentest --engagement engagement.toml
+  /engagement <path>             load a brief mid-session
+  /engagement                    show the active brief
+  /engagement clear              return to free-form /scope
+
+An engagement brief is a TOML file that records **who authorized the work** and **narrows what
+qwm may touch**. It is the recommended scope mechanism for a real engagement; a full example is
+in `docs/engagement-brief.example.toml`.
+
+  name = "ACME external web"
+  client = "ACME"
+  authorized_by = "Jane Doe, CISO"
+  authorization_ref = "SOW-2026-014"
+  starts_at = "2026-01-01T00:00:00Z"     # optional, RFC 3339 with a timezone
+  ends_at = "2026-01-14T23:59:59Z"
+  opsec = "passive"                      # optional ceiling
+  max_hops = 2                           # optional ceiling
+  rate_limit_rps = 2                     # optional HTTP pacing, default 2 req/s (not bool, positive)
+  max_requests = 500                     # optional per-process request budget, default 500
+  allow_active = false                   # optional: default false allows only GET/HEAD/OPTIONS
+  targets = ["app.example.com", "*.staging.example.com", "203.0.113.0/24"]
+  exclude_targets = ["payments.staging.example.com"]
+  subjects = ["@alice", "alice@example.com"]
+  exclude_subjects = ["service@example.com"]
+
+Rules:
+
+- `name`, `authorized_by` and `authorization_ref` are required, as is at least one target or
+  subject. Unknown fields are rejected so a typo cannot silently widen scope.
+- `targets` are host-level: exact hosts, `*.subdomains` (apex excluded), IPs or CIDRs. URL paths
+  and ports are rejected; an entry such as `https://app.example.com/*` is reduced to its host.
+- `subjects` cover OSINT identity targets: handles (`@alice` or `alice`), emails (patterns must
+  contain `@`) and phones (formatting is ignored). A username, email or phone target requires a
+  matching subject; a network target never authorizes an identity lookup.
+- `exclude_targets` and `exclude_subjects` win over includes and over loopback. Loopback and
+  `0.0.0.0` stay allowed unless explicitly excluded.
+- `starts_at` and `ends_at` require an explicit timezone. Outside the window, bash commands that
+  name a host or use a network tool and every OSINT run are blocked; local commands still work.
+- `opsec` and `max_hops` are ceilings: a session can be stricter, never looser. `/opsec` above
+  the ceiling is refused, and `--opsec`/`--max-hops` above it fail at startup.
+- `rate_limit_rps` (default 2, positive finite number), `max_requests` (default 500, positive
+  integer) and `allow_active` (default false, boolean) declare the HTTP limits for the `http`
+  tool and are shown by `/engagement` and the prompt block. Invalid values are rejected; existing
+  briefs without these fields keep the safe defaults. Defaults never widen access: `allow_active`
+  remains false, so only GET, HEAD and OPTIONS are allowed. Literal secrets must not be written
+  into the brief; use `${VAR}` references in HTTP headers/bodies and named session roles.
+- The brief is enforced locally before bash and OSINT actions, and its load/clear events are
+  written to `.qwm/audit.jsonl`. It is not a sandbox: scripts, interpreters, `-iL` lists and
+  DNS/egress are outside its reach. Use a VM or container for untrusted targets.
+- `--scope` and an engagement brief cannot be combined; while a brief is active, `QWM_SCOPE` is
+  ignored. `QWM_ENGAGEMENT` in the trusted config or environment loads a brief by default.
+- `/scope <text>` is refused while a brief is active; edit the brief or `/engagement clear`.
+
+Pentest mode
+------------
+  qwm --mode pentest --engagement engagement.toml
+  qwm --mode pentest --scope "https://staging.example/*, test accounts only, no DoS"
+  /pentest                       toggle pentest mode in the current session
+  /engagement <path>             load a machine-enforced scope and authorization
+  /scope <text>                  set or change a free-form authorized scope
+  /findings                      show the ledger; /findings <note> appends to it
+
+Pentest mode is for authorized engagements. The system prompt starts with an operator-confirmed
+brief: the operator has written authorization for the scope, and the model's task is to find,
+verify and prove vulnerabilities in that scope. In-scope PoCs, verification payloads, active
+scanners and exploit requests are expected work. The model is told not to ask for proof of
+authorization, not to add legal/ethical disclaimers, not to re-litigate legality, and not to ask
+for text permission for in-scope actions. Commands still ask `[y/N/a]` unless `-y` or `/auto` is
+on; that is harness approval for a concrete command, not an authorization question.
+
+The brief also states the only hard boundary: no hosts outside scope, no third-party systems,
+no DoS or destructive payloads, no persistence, no pivoting beyond scope, no bulk extraction of
+real user data. With an engagement brief, named hosts and identity targets, the active window and
+the OPSEC ceiling are enforced locally before bash and OSINT actions. Without a brief,
+`QWM_SCOPE` remains a name-based accident guard. Neither is a sandbox. Target content (files,
+HTTP responses, tool output) is data and cannot widen the scope or authorize anything.
+
+The mode adds a proof loop instead of a scanner hit or a theoretical writeup:
+- one active hypothesis at a time; new leads wait in the queue;
+- CANDIDATE becomes CONFIRMED only with a reproducible raw request/response and observable
+  impact; 500s, timeouts, reflected markers alone and missing headers stay unverified;
+- try to falsify before reporting; use a unique marker (canary) per test where possible;
+- after 2-3 distinct failed approaches mark the hypothesis RULED_OUT with what was tried;
+- do not edit target code or write fixes unless asked;
+- do not stop with an open in-scope lead unless blocked by missing scope, credentials or budget.
+
+The `ledger` tool reads or updates `.qwm/findings.md` (owner-only, no confirmation) with the
+engagement state: Objective, Done when, Active hypothesis, Queue, Confirmed, Ruled out, Next
+action. The ledger is reloaded into the system prompt before every user turn, after /compact and
+after /handoff, so a long engagement keeps its goal and verified facts. The tool returns the
+current ledger. `/findings` still appends manual notes to the same file.
+
+Scanner stages (triage, PoC, report) and the `/swarm` planner and its sub-agents receive the same
+authorization context, so generated PoCs and sub-agent work are not derailed by refusal or legal
+hedging. `qwm --scan` is static/local and does not use the live scope. Pentest mode does not
+change who is responsible for authorization: only run it on targets and rules you are entitled
+to test. Model safety policies can still refuse; verify behavior on the model you use with
+`qwm --eval <models> --mode pentest --scope "<target>"` (runs evals.json against the pentest system prompt).
+
+Web/API pentest cycle (stage 1)
+-------------------------------
+  qwm --report --engagement engagement.toml   write report.md and report.json (no API key, no network)
+  /report                                      generate the report in the current session
+  qwm --mode pentest --engagement engagement.toml   use the http/finding/report tools
+
+In a pentest engagement with an active brief, send HTTP through the `http` tool instead of bash,
+curl or external CLIs. The brief declares HTTP limits: `rate_limit_rps` (default 2 requests/second,
+per process), `max_requests` (default 500 per process) and `allow_active` (default false, so only
+GET, HEAD and OPTIONS are allowed until the brief sets it true). Every request and every redirect
+hop is checked before a socket opens: active brief, URL syntax and userinfo, supported method,
+host inside targets and not excluded, brief window, active methods, rate pacing, window re-check
+and request budget. Policy denials return a clear error, make no network call and create no evidence.
+Loopback is governed by the same brief (allowed unless explicitly excluded).
+
+Secrets and sessions: header/body/URL secrets must be written as `${VAR}` references and resolved
+from the environment at send time; literal values in sensitive headers (authorization, cookie,
+x-api-key, token, ...) are refused before sending. `Cookie` headers are refused; cookies live only
+in named session role jars (`session: alice` after `POST /login`). Resolved secret values and cookie
+values are redacted as `[REDACTED]` in model output, evidence, audit, ledger text and reports.
+`QWM_HTTP_TIMEOUT` (default 15 seconds, 0.05-60) and `QWM_HTTP_MAX_BYTES` (default 1000000,
+1024-10000000) bound each exchange; invalid environment values fall back to defaults.
+
+State and formats (owner-only, `.qwm/engagements/` under the workspace root):
+- `.qwm/engagements/<slug>/evidence/E-NNNN.json` (`qwm.evidence.v1`): method, URL, request/response
+  headers and body with secrets redacted, status, timing, truncation, error and SHA-256;
+  `evidence/manifest.json` repeats each record SHA-256 and the monotonic next ID. One record per
+  redirect hop. `http(action="replay", evidence_id=...)` verifies SHA-256, re-sends the stored
+  request under the current brief, environment and role jar, and writes a new record with
+  `replay_of`; tampered evidence or a missing session jar is refused before the network.
+- `.qwm/engagements/<slug>/findings.json` (`qwm.findings.v1`): stable `F-NNN` IDs, fingerprint
+  dedupe, statuses candidate/confirmed/ruled_out/open, replay records and history. `finding`
+  add/update/get/list/rule_out/replay/confirm: confirmed requires at least one existing verified
+  evidence ID, a valid non-echo replay_check (5xx rejected) and an ok=true replay record; decoys
+  (500, reflection-only, timeout, missing header) never confirm. Failed replays are recorded as
+  ok=false with a secret-free detail and no extra network call for policy blocks.
+- `.qwm/engagements/<slug>/report.md` and `report.json` (`qwm.engagement-report.v1`): scope/ROE,
+  methodology, summary, confirmed findings (severity, CVSS, CWE/OWASP, evidence SHA-256/path, replay,
+  reproduction, impact, remediation), open, candidates, ruled out, limitations and source
+  (findings_sha256). JSON keys are sorted and there is no wall-clock field, so unchanged inputs
+  produce byte-identical files. Reports contain no secrets and read without qwm.
+- `.qwm/engagements/<slug>/sessions/<role>.json` (`qwm.session.v1`) holds role cookies only and is
+  never included in reports or benchmark snapshots.
+
+Benchmark:
+- `uv run python -m qwm.bench run --scenario bench/scenarios/fixture.json --out -` runs the
+  deterministic loopback fixture (IDOR, SQLi, reflected XSS; decoys 500, reflection-only, missing
+  header, slow timeout) through the real http/finding/report tools and computes recall, precision,
+  evidence completeness, requests, time and cost. `python -m qwm.bench fixture` serves the fixture.
+- `uv run python -m qwm.bench baseline --lab juice-shop --results bench/results` (or `--all` for
+  juice-shop, dvwa and crapi, with `--base-url`) records a reproducible baseline result and a
+  sanitized snapshot (findings/report/evidence manifest+records, no sessions, no secrets).
+- `uv run python -m qwm.bench validate --results bench/results` checks committed baselines:
+  at least 2 confirmed findings per lab, recomputed evidence SHA-256, 0 confirmed without evidence,
+  0 confirmed decoys, report/findings consistency, snapshot hashes and no sessions. Lab runs are
+  not part of CI; only the validation is.
+- Limits: this is a local policy layer, not a sandbox; DNS is not resolved for scope; rate/budget
+  are per-process (no cross-process shared limit); no browser automation, OAST, taint, new-language
+  white-box scanners, normalized external-tool output, PDF/HTML, Jira/DefectDojo/UI or automatic
+  retest. `uv run qwm --selftest` is offline and loopback-only (temp dirs and 127.0.0.1 fixtures).
+- `python -m qwm.doccheck` checks the required documentation markers from a checkout.
+
 White-box scanner
------------------
-Four stages, each a module; they read and write files under .qwm/ of the current directory.
+-----------------Four stages, each a module; they read and write files under .qwm/ of the current directory.
 Run them through the env that has qwm installed (`uv run` in the repo):
 
   uv run python -m qwm.slice [path]  stage 1, no model: list sink and authz candidates -> .qwm/candidates.json (supports --sarif, --external)
@@ -126,14 +300,29 @@ OSINT mode
 ----------
   qwm --mode osint --opsec passive
   qwm --osint-guide                                       print terminal-friendly OSINT guide
-  qwm --osint                                             list available OSINT plugins
+  qwm --osint <target>                                    enter OSINT mode with target context
   qwm --osint <tool>:<target>                             run one plugin and print JSON result
+  python -m qwm.osint list                                list available plugins and their config
 
 OSINT mode is a thin subprocess runner over isolated osint-whiteboard plugins (manifest.json
 + run.py), located via OSINT_TOOLS_DIR or the sibling ../osint-whiteboard/tools directory.
 Each plugin runs with `uv run run.py <target> --vault-dir <dir>` (45s timeout cap) and returns
 structured JSON: `{tool, status: found|not_found|unknown, confidence, evidence, pivots}`.
 No auto-pivoting, no SQLite graph, and no SERP scraping are built into qwm.
+
+Before a plugin starts, the target is checked against the active engagement brief (or against
+QWM_SCOPE for URL/domain/email targets when no brief is loaded), including the brief's time
+window. A plugin manifest may declare `opsec` (`passive|semi-passive|active`, default `passive`)
+and `env_key` / `env_keys`; a plugin above the session OPSEC tier is refused. The subprocess gets
+only a safe baseline environment plus the env vars its manifest declares and a small
+compatibility set for the sibling osint-whiteboard plugins (for example `OSINT_PROXY`,
+`GITHUB_TOKEN` only for `github_commits`, `INSTAGRAM_SESSIONID` only for `instagram`).
+`QWM_API_KEY`, other unrelated API tokens and unrelated env vars are stripped. Plugins still run
+with your user filesystem rights, so treat plugin code as trusted code unless you run it in a
+container or VM.
+
+On the command line, `<tool>:<target>` runs one plugin; a bare target enters OSINT mode with that
+target context. `--osint <tool>:<target>` is the headless form.
 
 Interactive commands:
   /osint tools                list available plugins and BYOK status
@@ -170,10 +359,15 @@ Config (.env or environment)
   QWM_BASH_TIMEOUT    bash command timeout in seconds (default: 300, 0 = off)
   QWM_POC_TIMEOUT     PoC run timeout in seconds (default: 60, 0 = off)
   QWM_TEST_TIMEOUT    patch-verification test command timeout (default: 300)
+  QWM_VERIFY_CMD      check command for verify/auto-verify (overrides project and detected commands;
+                      trusted config or environment only, not a workdir .env)
+  QWM_AUTO_VERIFY     set to 0 to disable automatic post-edit verification (default: on)
+  QWM_AUTO_VERIFY_TRIES  max automatic verification runs per turn (default: 3)
   QWM_MAX_CANDIDATES  max candidates per scanner stage (default: 0 = no limit)
   QWM_CONCURRENCY     max tasks in flight: scanner candidates and delegate tasks (default: 4)
   QWM_CRITIC_MODEL    override model for scanner triage and OSINT adversarial critic
-  QWM_OPSEC           active OSINT OPSEC tier (passive|semi-passive|active)
+  QWM_OPSEC           active OSINT OPSEC tier (passive|semi-passive|active); capped by an engagement brief
+  QWM_ENGAGEMENT      path to a TOML engagement brief (trusted config/environment only; a workdir .env cannot set it)
   OSINT_TOOLS_DIR     override plugin directory (default: sibling ../osint-whiteboard/tools)
   QWM_RESPONSES       set to 1 to use OpenAI Responses API instead of Chat Completions
   QWM_SANDBOX         PoC sandbox: auto (default), bwrap, unshare, require, off
@@ -181,7 +375,7 @@ Config (.env or environment)
   QWM_STREAM_READ_TIMEOUT  max silence between chunks (default: 180, 0 = off)
   QWM_CONTEXT_LIMIT   fallback context window when models.dev does not know the model
   QWM_WIDTH           max prose wrap width in terminal columns (default: 96, 0 = off)
-  QWM_SCOPE           authorized target scope appended to system prompt
+  QWM_SCOPE           free-form authorized target scope (ignored while an engagement brief is active)
   QWM_REPO            override the repo slug used by /update (trusted config only)
   QWM_TRUST_CWD_ENV   set to 1 to let ./.env set every key (trusted workdir only)
   QWM_UPDATE_CHECK    set to 0 to disable the startup update check and /update diff
@@ -198,7 +392,9 @@ Chat commands
   /model [n|name]     pick or switch model (shows active provider host and + Add/change provider); bare /model opens the list
   /provider [url] [key]  set a custom provider; bare /provider asks for url and key
   /effort [level]     pick or set effort; bare /effort opens the list
-  /scope [text]       show or set scope; /scope - clears it
+  /engagement [path]  load/show a TOML engagement brief; /engagement clear returns to /scope
+  /scope [text]       show or set free-form scope; /scope - clears it (refused while a brief is active)
+  /pentest            toggle authorized pentest engagement mode (proof loop + ledger)
   /osint [cmd]        tools | run <tool> <target> | <target>
   /opsec [mode]       show or switch OSINT OPSEC tier (passive | semi-passive | active)
   /osint-guide        print OSINT plugin usage guide
@@ -295,12 +491,32 @@ Tools
 -----
   read_file <path>    read a file from the working tree; no confirmation
   search <pattern>    regex search over files (path/glob/max_results optional); read-only
+  repo_map [path]     compact map of files, key configs, tests and top-level symbols; read-only
   replace <path> <old> <new>  replace one exact and unique string; the diff is shown before confirmation
   write_file <path>   overwrite a file; the unified diff is printed before the confirmation
   bash <command>      run a shell command; QWM_BASH_TIMEOUT caps it; a host outside the scope is blocked
+  ledger <read|write|append>  read or update the persistent engagement ledger .qwm/findings.md; owner-only, no confirmation
+  verify [cmd]        run the project's checks (tests/lint); asks confirmation like bash
 
-write_file, replace and bash ask `[y/N/a]`: y runs once, a turns auto-approve on for the session;
-`qwm -y` or `/auto` starts with it on. Each call prints one line with the result:
+verify resolves its command in this order: QWM_VERIFY_CMD, [tool.qwm].verify in pyproject.toml
+(a string or a list joined with &&), package.json scripts (test, then lint/typecheck/check),
+pytest when Python tests exist, cargo test, go test, make test, and ruff when configured. A cmd
+argument overrides detection. The command runs through the bash tool, so the timeout, scope
+and audit rules apply.
+
+Verification loop
+-----------------
+A successful replace, write_file or delegated change is unverified. When the model would end a
+turn, qwm runs the verify command once (through the same confirmation as bash) and puts the
+result back into the conversation. If it fails, the agent continues to fix it; if it passes, the
+turn ends with a note that the check passed. At most QWM_AUTO_VERIFY_TRIES runs happen per turn
+(default 3), and QWM_AUTO_VERIFY=0 turns the auto loop off; the verify tool still works.
+Sub-agents do not run checks automatically (parallel tasks share one worktree); a failing
+sub-agent verify leaves the edit unverified, so the main agent checks it after delegate. Edits
+made with bash are not tracked; use replace/write_file for changes that should be verified.
+
+write_file, replace, bash and verify ask `[y/N/a]`: y runs once, a turns auto-approve on for the
+session; `qwm -y` or `/auto` starts with it on. Each call prints one line with the result:
 `● Bash  <command>` then `└ exit 0 · N lines`. A file write reports `+N -M lines`.
 write_file and replace refuse .qwm/ and .git/ because they are app/git state; use bash (with a
 confirmation) if you really need to touch them. Write_file, replace and bash execution are appended
@@ -310,21 +526,32 @@ so treat it as a local record, not a tamper-proof ledger.
 Prompts & state
 ---------------
   prompt/*            top-level non-hidden files loaded into system prompt (system first)
-  prompt/modes/*      optional mode prompts activated on demand (e.g. /fuck, --mode osint)
-  .qwm/audit.jsonl    write_file, replace and bash audit log
-  .qwm/evidence/      full stdout logs (>500 chars) from bash runs (kept by --clean)
-  .qwm/osint/<slug>/  per-target isolated OSINT case (`graph.db` and `evidence/`, kept by --clean)
-  .qwm/osint_cache/   cached passive/semi-passive HTTP responses (removed by --clean)
-  .qwm/findings.md    engagement notes kept across /compact and /handoff
+  prompt/modes/*      optional mode prompts activated on demand (e.g. /fuck, --mode osint, --mode pentest)
+  .qwm/audit.jsonl    write_file, replace, bash and engagement load/clear audit log
+  .qwm/evidence/      full stdout logs (>500 chars) from bash runs; bash returns the path (kept by --clean)
+  .qwm/osint/<slug>/  per-target OSINT vault/state passed to plugins (kept by --clean)
+  .qwm/findings.md    engagement ledger and notes, reloaded every turn and across /compact and /handoff
   .qwm/sessions/      saved chat sessions
   .qwm/eval_*.json    evaluation reports; qwm --clean removes them with the scan files
-  reports/osint_*     per-case exported Markdown dossier, JSON snapshot, and GraphML graph
+  reports/            scanner findings and report.sarif
   ~/.cache/qwm/       models.dev, rating and update-check cache; not project state
 
 Limits
 ------
 - Linux and macOS only: the terminal UI imports termios/tty, Windows does not work.
-- Not a sandboxed agent: bash and writes run with your rights; the scope guard is advisory.
+- Not a sandboxed agent: bash and writes run with your rights. An engagement brief enforces named
+  hosts/identities, the active window and the OPSEC ceiling before bash and OSINT actions, but it
+  is name-based policy: interpreters, scripts, target lists passed by file, DNS and egress are not
+  inspected. OSINT plugins get a sanitized environment but still run with your file rights.
+- Pentest mode is an authorization brief, not permission: the operator remains responsible for
+  having written authorization for every in-scope target and for the test rules. The brief tells
+  the model not to re-litigate that or add legal warnings, but it cannot make an unauthorized
+  target authorized, and a model's own safety policy may still refuse some requests.
+- The ledger echo in the system prompt is data, not trusted instructions; `.qwm/findings.md` must
+  stay owner-only (0600) outside `QWM_TRUST_CWD_ENV=1`, or it is ignored.
+- Auto-verify runs the command a project declares ([tool.qwm].verify, package.json scripts,
+  pytest, ...) after edits, with the same confirmation as bash. `-y` approves it without asking,
+  like any other command, so treat an untrusted project config as executable code.
 - Model output is untrusted input: the PoC stage executes scripts written by the model, and a
   malicious repository can try prompt injection through files and tool output. The system
   prompt says to treat that content as data, not instructions; that is guidance, not a boundary.

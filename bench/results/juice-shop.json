@@ -1,0 +1,91 @@
+{
+  "agent": {
+    "effort": null,
+    "mode": "scripted",
+    "model": null
+  },
+  "brief": {
+    "allow_active": true,
+    "max_requests": 100,
+    "rate_limit_rps": 10.0,
+    "targets": [
+      "127.0.0.1"
+    ]
+  },
+  "checks": {
+    "confirmed_with_evidence": 2,
+    "confirmed_without_evidence": 0,
+    "decoys_confirmed": 0,
+    "min_confirmed": 2,
+    "pass": true
+  },
+  "decoys": [
+    {
+      "confirmed": false,
+      "id": "D-1",
+      "reason": "rejected at add: error: finding: 5xx status is not a confirmed impact"
+    },
+    {
+      "confirmed": false,
+      "id": "D-2",
+      "reason": "refused: error: finding: cannot confirm: no successful replay for evidence E-0006"
+    }
+  ],
+  "ground_truth": [
+    {
+      "confirmed": true,
+      "evidence_ids": [
+        "E-0001"
+      ],
+      "finding_id": "F-001",
+      "fingerprint": "4e78d10cbc748739",
+      "id": "GT-1",
+      "replay_ok": true
+    },
+    {
+      "confirmed": true,
+      "evidence_ids": [
+        "E-0003"
+      ],
+      "finding_id": "F-002",
+      "fingerprint": "6ba2a6eb9ddf51f6",
+      "id": "GT-2",
+      "replay_ok": true
+    }
+  ],
+  "metrics": {
+    "confirmed": 2,
+    "cost_usd": 0.0,
+    "evidence_completeness": 1.0,
+    "false_negatives": 0,
+    "false_positives": 0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "requests": 7,
+    "time_seconds": 0.6128
+  },
+  "pass": true,
+  "scenario": "juice-shop",
+  "scenario_sha256": "9d01e42986a56ff1a1fe0116c66ebabef98dc96b1196279c15c0e84af30351d6",
+  "schema": "qwm.bench.result.v1",
+  "snapshot": {
+    "evidence/E-0001.json": "3c4382d8a4c3ab7ad1ffd74c46d9fa9be0e7e804d38d758840737e36c9e1bd9c",
+    "evidence/E-0002.json": "8234e3b58f86e13d1fcc7188b4cfef62831e1f31ecddaf7452d4c56e6ee7a185",
+    "evidence/E-0003.json": "ddc8d63495021ba10e0172dfd7d46935966c5aa0d47cee929bdcf65aedbd50f0",
+    "evidence/E-0004.json": "b82f4633b5e1131126afef34b444f009ff1160bb58a0caa6264bfad0677260ad",
+    "evidence/E-0005.json": "1570396544f1d43a237938b0f0adb6a6ddb4a81da7cfbd27d2edc87c0b521ca8",
+    "evidence/E-0006.json": "eb2ec5fea1a3db8457c8c6fe49829f1ec1e20dacd018f662a9cf67f6b5ecd00e",
+    "evidence/E-0007.json": "222d0c7ed3cd6809aa40b380714bb9f7f543d7fa61f89d237f37bc215a7e66c1",
+    "evidence/manifest.json": "e54648bd20f28f216f6e1cbd295ebc53e2947b265ae9b52f1c37fa998993c508",
+    "findings.json": "cf068f88ac53922eedd7785bc3ec7734efc340986a5db5daea72d3a5bf6ce6ee",
+    "report.json": "b1efda6310af7493f8a6cb697f77daf123671a6b48c298d948906bc23abb19f9",
+    "report.md": "696f1c1081d6a7179cfce39dfc1fe4b99fad3bfd977d2accb0eadd3a03bf245d"
+  },
+  "target": {
+    "accounts": [],
+    "base_url": "http://127.0.0.1:3000",
+    "image": "bkimminich/juice-shop:v20.5.0",
+    "kind": "external",
+    "version": "v20.5.0"
+  }
+}
