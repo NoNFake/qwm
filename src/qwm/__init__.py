@@ -1042,7 +1042,8 @@ async def _latest_tag(session) -> str:
         if cp.is_file() and time.time() - cp.stat().st_mtime < 3600:
             cached = json.loads(cp.read_text(encoding="utf-8"))
             if isinstance(cached, dict):
-                return cached.get("latest", "")
+                tag = cached.get("latest", "")
+                return tag if _ver(tag) > _ver(VER) else ""
     except (OSError, ValueError):
         pass
     try:
