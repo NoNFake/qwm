@@ -124,76 +124,26 @@ bwrap when available, network disabled, and API keys stripped). Each module has 
 
 OSINT mode
 ----------
-  qwm --mode osint --opsec passive --max-hops 2
+  qwm --mode osint --opsec passive
   qwm --osint-guide                                       print terminal-friendly OSINT guide
-  qwm --osint @Demo_User --opsec passive                  run 2/3-wave sweep + synthesis + export
-  qwm --osint example.com --opsec semi-passive --scope "*.example.com"
+  qwm --osint                                             list available OSINT plugins
+  qwm --osint <tool>:<target>                             run one plugin and print JSON result
 
-Interactive workflow (single-command autonomous):
-  /opsec passive
-  /osint alice_example instagram: _example_alice_; city: Berlin; phone: +15550100200; 2022..2026
+OSINT mode is a thin subprocess runner over isolated osint-whiteboard plugins (manifest.json
++ run.py), located via OSINT_TOOLS_DIR or the sibling ../osint-whiteboard/tools directory.
+Each plugin runs with `uv run run.py <target> --vault-dir <dir>` (45s timeout cap) and returns
+structured JSON: `{tool, status: found|not_found|unknown, confidence, evidence, pivots}`.
+No auto-pivoting, no SQLite graph, and no SERP scraping are built into qwm.
 
-Optional manual overrides:
-  /case goal="Verify footprint" object="alice_example" hypothesis="Single operator" time_range="2022..2026"
-  /pivot <value> [--type email|phone|domain|url|username|repo|crypto_addr|ip]
-
-Phase 2 adds a deterministic Context/Relevance Gate (quarantines homonyms before pivoting)
-and an Entity-Typed Transform Registry unifying OSINT with passive AppSec surface checks:
-  web_surface       tracker IDs, robots.txt/sitemap.xml, same-origin JS bundle emails/APIs/subdomains
-  github_commits    non-noreply commit author emails from public PushEvents
-  doc_metadata      stdlib .docx/.xlsx/.pptx (core.xml) and .pdf (/Author, /Creator) metadata
-  btc_trace         passive mempool.space counterparty graph with < 1000 sats dust filtering
-
-OSINT mode runs a deterministic multi-wave Python pipeline (osint-recon) under per-target
-case isolation (.qwm/osint/<slug>/graph.db + evidence/): automatic Case Charter (source=auto,
-preserving manual /case overrides), Wave 1/2 sweep, bounded 3-target auto-pivot, deterministic
-correlation/conflict detection, single-call LLM synthesis on a <= 10 KB Investigation Digest
-(no multi-turn tool loop), and export of .md, .html, .json, .graphml, and .zip deliverables:
-
-  Wave 1   extended 677-site username sweep (explicit brief handles prioritized, soft-404
-           and login/captcha gating), batched social/document/Telegram dorks, phone/email
-           checks, zero-key Reddit JSON, and optional key-gated connectors
-  Wave 2   auto-pivot bio/social links, download genuine avatars (logos/placeholders
-           filtered), compute perceptual dHash, probe newly discovered emails/phones
-  Wave 3   recursive @tag handle pivot (top 5 discovered handles) across high-signal
-           platforms and targeted dorks, linked via related_handle edges
-
-Search backends (in priority order):
-  QWM_SEARXNG_URL -> BRAVE_API_KEY / SERPER_API_KEY -> HTTP fallbacks (ddg_html, ddg_lite,
-  bing, mojeek, startpage, yandex) -> headless Playwright (disable with QWM_BROWSER_SEARCH=0).
-  In OSINT mode, qwm auto-probes http://127.0.0.1:8888 on startup; run /searxng to re-check.
-
-  Local SearXNG quickstart:
-    sudo systemctl start docker
-    mkdir -p ~/.config/searxng && printf 'use_default_settings: true\nserver:\n  secret_key: "%s"\n  limiter: false\nsearch:\n  formats: [html, json]\n' "$(openssl rand -hex 32)" > ~/.config/searxng/settings.yml
-    docker run -d --name searxng -p 127.0.0.1:8888:8080 -v ~/.config/searxng/settings.yml:/etc/searxng/settings.yml:ro searxng/searxng:latest
-    export QWM_SEARXNG_URL="http://127.0.0.1:8888"
-
-Optional session cookies and connector keys:
-  ~/.config/qwm/osint_sessions.json   instagram_sessionid, x_auth_token, linkedin_li_at
-  INTELX_API_KEY                      two-step Intelligence X search
-  OPENCORPORATES_API_KEY              OpenCorporates company/officer lookup
-  SECURITYTRAILS_API_KEY / VT_API_KEY passive DNS history
-  SHODAN_API_KEY / HIBP_API_KEY       Shodan enrichment / breach checks
-  TG_API_ID / TG_API_HASH             optional Telethon phone contact resolver
-
-OPSEC tiers:
-  passive        zero direct target contact (3rd-party APIs/platforms only)
-  semi-passive   adds standard public lookups (rdap, dns)
-  active         adds direct HTTP inspection (http_trackers, direct fetch_page) and bash
-                 strictly inside --scope
+Interactive commands:
+  /osint tools                list available plugins and BYOK status
+  /osint run <tool> <target>  run one plugin and print JSON result
+  /osint <target>             enter OSINT mode with target context
+  /opsec [mode]               show or switch OPSEC tier (passive | semi-passive | active)
+  /osint-guide                print OSINT plugin usage guide
 
 In passive and semi-passive modes, bash, write_file, and replace are removed from the
-model's tool schemas altogether. Every artifact is saved immutable under
-.qwm/osint/<slug>/evidence/<sha256>.* (0o600), and deterministic checks detect geo
-(>100 km), identity, timeline, and RDAP ownership conflicts while quarantining homonyms.
-
-Deliverables are exported per case to:
-  reports/osint_dossier_<slug>.md      Markdown dossier, Investigation Log, Chain of Custody
-  reports/osint_dossier_<slug>.html    self-contained HTML report (inline CSS)
-  reports/osint_graph_<slug>.json      full JSON snapshot
-  reports/osint_graph_<slug>.graphml   GraphML 1.0 XML (Gephi / yEd / Cytoscape)
-  reports/osint_case_<slug>.zip        ZIP bundle with WAL-checkpointed graph.db and evidence/
+model's tool schemas altogether.
 
 Config files
 ------------
@@ -224,8 +174,7 @@ Config (.env or environment)
   QWM_CONCURRENCY     max tasks in flight: scanner candidates and delegate tasks (default: 4)
   QWM_CRITIC_MODEL    override model for scanner triage and OSINT adversarial critic
   QWM_OPSEC           active OSINT OPSEC tier (passive|semi-passive|active)
-  QWM_OSINT_SESSIONS  override path to osint_sessions.json cookie vault
-  QWM_RENDER_JS       set to 1/true/yes to enable Playwright JS rendering in osint-recon
+  OSINT_TOOLS_DIR     override plugin directory (default: sibling ../osint-whiteboard/tools)
   QWM_RESPONSES       set to 1 to use OpenAI Responses API instead of Chat Completions
   QWM_SANDBOX         PoC sandbox: auto (default), bwrap, unshare, require, off
   QWM_STREAM_TIMEOUT  total stream timeout in seconds (default: 600, 0 = off)
@@ -250,14 +199,9 @@ Chat commands
   /provider [url] [key]  set a custom provider; bare /provider asks for url and key
   /effort [level]     pick or set effort; bare /effort opens the list
   /scope [text]       show or set scope; /scope - clears it
-  /osint <target>     switch to OSINT mode, isolate case, and run autonomous investigation
-  /pivot <val>        run a targeted follow-up probe on a handle or URL in the active case
-  /brief [text|clear] show, append to, or clear operator_brief in the current OSINT case
-  /case [k=v ...]     show or set OSINT Case Charter fields (goal, object, hypothesis, time_range, data_types)
+  /osint [cmd]        tools | run <tool> <target> | <target>
   /opsec [mode]       show or switch OSINT OPSEC tier (passive | semi-passive | active)
-  /dossier [dir]      export current OSINT case dossier, JSON, and GraphML (default: reports)
-  /osint-guide        print OSINT usage guide, examples, and result viewers
-  /searxng            check local SearXNG health or print docker setup snippet
+  /osint-guide        print OSINT plugin usage guide
   /reconnect          retry the last prompt after a network/DNS failure
   /findings [note|clear]  show, append to, or clear .qwm/findings.md
   /orch               pick the main model, then the sub-agent; /orch off disables
@@ -400,9 +344,9 @@ Development
 
 Every module ships its own selftest; none of them call the network. The poc selftest also runs
 the whole slice -> triage -> poc -> report pipeline with a fake model. CI
-(.github/workflows/ci.yml) runs the six selftests and osint-recon pytest on Linux (3.13, 3.14) and macOS (3.13),
-lints src and packages/osint-recon/src with ruff, audits dependencies with pip-audit, then builds the wheel,
-checks that prompt/ and osint_recon are inside it and runs qwm selftests from the installed wheel. Release notes are in CHANGELOG.
+(.github/workflows/ci.yml) runs the six selftests on Linux (3.13, 3.14) and macOS (3.13),
+lints src with ruff, audits dependencies with pip-audit, then builds the wheel,
+checks that prompt/ is inside it and runs qwm selftests from the installed wheel. Release notes are in CHANGELOG.
 
 Changelog
 ---------
