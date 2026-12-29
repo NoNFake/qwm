@@ -136,9 +136,11 @@ def _load_findings(cap: int = 4000) -> str:
     return text[-cap:] if len(text) > cap else text
 
 
-def _system(scope: str = "", mode: str = "") -> str:
+def _system(scope: str = "", mode: str = "", *, fuck: bool = False) -> str:
     scope = scope.strip()
     prompt = (mode and _load_mode(mode)) or SYSTEM
+    if fuck and (extra := _load_mode("fuck")):
+        prompt = f"{prompt}\n\n{extra}" if prompt else extra
     if scope:
         prompt += f"\n\nAuthorized scope: {scope}"
     if notes := _load_findings():
@@ -1401,6 +1403,12 @@ def _list_sessions(root: Path = SESSIONS_DIR) -> list[dict]:
 
 def _mascot(mode: str = "") -> tuple[str, str, str]:
     """Three-line 9-column mascot: cat normally, detective in osint mode, devil in /fuck mode."""
+    if mode == "osint+fuck":
+        return random.choice((
+            (" \\/_\\/ ? ", "( o_O )  ", " /> -E   "),
+            (" \\/_\\/ . ", "( x_O )  ", " />  Q   "),
+            (" \\/_\\/ ? ", "( >_O )  ", " />--O   "),
+        ))
     if mode == "fuck":
         top = random.choice((" \\/_\\/   ", " \\/_\\/ ~ "))
         eyes = random.choice((">_<", ">_>", "o_O", "x_x", "-_-"))
@@ -1493,22 +1501,31 @@ async def loop(
         "case": "",
     }
     mode_name = "osint" if profile == "osint" else ""
+    fuck_on = False
     pending_prompt: list[str] = []
     last_failed_prompt = ""
     exit_after_initial = False
+
+    def _active_mode() -> str:
+        if mode_name == "osint" and fuck_on:
+            return "osint+fuck"
+        if fuck_on:
+            return "fuck"
+        return mode_name
+
     ps = _prompt_session(
         lambda: models_cache,
         lambda: sessions_cache or _list_sessions(),
         lambda: _toolbar_text(stats),
-        lambda: mode_name,
+        lambda: "fuck" if fuck_on else mode_name,
         lambda: (orch_off() or True) if stats["sub"] else orch_on(),
     ) if sys.stdin.isatty() else None
     prefill = ""
-    base = [{"role": "system", "content": _system(scope, mode_name)}] if SYSTEM else []
+    base = [{"role": "system", "content": _system(scope, mode_name, fuck=fuck_on)}] if SYSTEM else []
     messages = list(base)
 
     def sync_system() -> None:
-        base[:] = [{"role": "system", "content": _system(scope, mode_name)}] if SYSTEM else []
+        base[:] = [{"role": "system", "content": _system(scope, mode_name, fuck=fuck_on)}] if SYSTEM else []
         messages[:] = list(base) + [m for m in messages if m.get("role") != "system"]
 
     def activate_osint(raw: str) -> None:
@@ -1705,7 +1722,7 @@ async def loop(
 
     async def command(text: str) -> str | None:
         """Run a slash command: "" when it was handled, "exit" to quit, None when the text is a message."""
-        nonlocal model, messages, sid, scope, mode_name, sessions_cache, models_cache
+        nonlocal model, messages, sid, scope, mode_name, fuck_on, sessions_cache, models_cache
         if text in ("/", "/help"):
             print(_format_command_groups())
             return ""
@@ -1957,20 +1974,19 @@ async def loop(
             return ""
         if text == "/fuck" or text.startswith("/fuck "):
             arg = text[5:].strip().lower()
-            default_mode = "osint" if stats["profile"] == "osint" else ""
             if arg in ("", "toggle"):
-                want = default_mode if mode_name == "fuck" else "fuck"
+                want = not fuck_on
             elif arg in ("on", "1"):
-                want = "fuck"
+                want = True
             elif arg in ("off", "-", "0", "none"):
-                want = default_mode
+                want = False
             else:
                 print("fuck: use /fuck, /fuck on, or /fuck off")
                 return ""
-            if want and not _load_mode(want):
+            if want and not _load_mode("fuck"):
                 print("fuck: prompt/modes/fuck not found")
                 return ""
-            mode_name = want
+            fuck_on = want
             sync_system()
             return ""
         if text == "/findings":
@@ -2107,7 +2123,7 @@ async def loop(
             "\033[2m/ commands · Tab complete · Shift+Tab orchestrator\033[0m",
         )
         if sys.stdout.isatty():
-            for art, row in zip(_mascot(mode_name), banner, strict=False):
+            for art, row in zip(_mascot(_active_mode()), banner, strict=False):
                 print(f"{art}  {row}")
         else:
             for row in banner:
@@ -2125,12 +2141,14 @@ async def loop(
                     return
                 try:
                     def _prompt_msg():
-                        tags = " ".join(t for t in ("orch" if stats["sub"] else "", mode_name) if t)
+                        tags = " ".join(
+                            t for t in ("orch" if stats["sub"] else "", mode_name, "fuck" if fuck_on else "") if t
+                        )
                         msg = f"\n{tags} > " if tags else "\n> "
-                        return [("class:fuck-prompt", msg)] if mode_name == "fuck" else msg
+                        return [("class:fuck-prompt", msg)] if fuck_on else msg
                     raw = await ps.prompt_async(_prompt_msg, default=prefill) if ps else input(
-                        f"\n{' '.join(t for t in ('orch' if stats['sub'] else '', mode_name) if t)} > "
-                        if (stats["sub"] or mode_name) else "\n> "
+                        f"\n{' '.join(t for t in ('orch' if stats['sub'] else '', mode_name, 'fuck' if fuck_on else '') if t)} > "
+                        if (stats["sub"] or mode_name or fuck_on) else "\n> "
                     )
                     prefill = ""
                 except (EOFError, KeyboardInterrupt):

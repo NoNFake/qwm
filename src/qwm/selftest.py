@@ -1199,6 +1199,9 @@ def selftest() -> None:
     devil = _mascot("fuck")
     assert len(devil) == 3 and all(len(row) == 9 for row in devil), devil
     assert devil[0].startswith(" \\/_\\/") and devil[1].startswith("("), devil
+    combo = _mascot("osint+fuck")
+    assert len(combo) == 3 and all(len(row) == 9 for row in combo), combo
+    assert combo[0].startswith(" \\/_\\/") and combo[1].startswith("("), combo
 
     # prose word-wrapping across streamed chunks: keeps words whole, no trailing space, skips indented code
     assert "QWM_WIDTH" in _SAFE_CWD_KEYS
@@ -1240,6 +1243,8 @@ def selftest() -> None:
         finally:
             builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old
         assert "IDOR on /api/invoices/1" not in _system()
+        sys_combo = _system(mode="osint", fuck=True)
+        assert "osint_list_tools" in sys_combo and len(sys_combo) > len(_system(mode="osint")), len(sys_combo)
         assert "IDOR on /api/invoices/1" in f_buf.getvalue()
         assert "IDOR on /api/invoices/1" in seen_sys_f[0]
         assert "IDOR on /api/invoices/1" in seen_sys_f[2]  # persisted after /handoff
