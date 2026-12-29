@@ -9,7 +9,7 @@ Apply when modifying banner, prompt, reasoning stream, or per-turn footer output
 
 ## Rules
 1. **Banner**: show `qwm {VER} · {model}{eff_tag} · {mode}` on line 1, only the endpoint host (`urlsplit(BASE).netloc`) on line 2, and concise key hints on line 3.
-2. **Prompt**: keep it minimal (`> `, or `orch > ` / `fuck > ` when active) so model and effort are not duplicated three times per screen. Toggling orchestrator mode (`Shift+Tab` or `/orch off`) updates the prompt in place via `on_toggle` + `event.app.invalidate()` without printing a new status line.
+2. **Prompt**: keep it minimal (`> `, or `orch > ` / `fuck > ` / `osint > ` when active) so model and effort are not duplicated three times per screen. Mode toggles (`Shift+Tab` / `/orch off`, `/fuck`, bare `/osint`) are silent and shown only via the prompt tag (no mascot banner or status line).
 3. **Reasoning**: prefix dim reasoning lines with `  │ ` and leave one blank line before the answer.
 4. **Footer**: use `reply.line(..., compact=True)` indented by 2 spaces (`  1.1s · 37 out (28r) · 198 t/s · ctx <1% · $0.0003`) without repeating the model name.
 
