@@ -205,6 +205,7 @@ Chat commands
   /reconnect          retry the last prompt after a network/DNS failure
   /findings [note|clear]  show, append to, or clear .qwm/findings.md
   /orch               pick the main model, then the sub-agent; /orch off disables
+  /swarm <goal>       auto-plan and run parallel pentest/CVE sub-agents (or t1 | t2 | ...)
   /tasks [n]          show status of last parallel sub-agents or inspect task n
   /session [n|id]     pick or load a session; its history is reprinted
   /cd [path]          change working directory; bare /cd opens the folder picker

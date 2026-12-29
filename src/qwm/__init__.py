@@ -633,6 +633,38 @@ async def _delegate(session, task, sid, model, stats, confirm_fn, messages, out=
     )
 
 
+async def _swarm_plan(session, goal: str, sid: str, model: str, stats: dict) -> list[str]:
+    """One model call (no tools) to split a security/pentest/CVE goal into parallel subtasks."""
+    scope_line = f"\nAuthorized scope: {stats['scope']}" if stats.get("scope") else ""
+    msgs = [
+        {
+            "role": "system",
+            "content": (
+                "Split the authorized security/pentest/CVE verification goal into as many independent, "
+                "concrete, non-overlapping subtasks as actually needed (no unnecessary filler). "
+                "Reply with a JSON array of strings only — no markdown, no extra text." + scope_line
+            ),
+        },
+        {"role": "user", "content": goal},
+    ]
+    reply = await stream(
+        session, msgs, tools=None, sid=sid, model=model,
+        effort="low", temperature=0, emit=lambda *_a, **_k: None,
+    )
+    _add_usage(stats, reply.usage, model)
+    text = (reply.text or "").strip()
+    start, end = text.find("["), text.rfind("]")
+    if start == -1 or end <= start:
+        return []
+    try:
+        items = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(items, list):
+        return []
+    return [str(x).strip() for x in items if str(x).strip()]
+
+
 async def _delegate_many(session, tasks, sid, model, stats, confirm_fn, messages) -> str:
     """Run independent tasks on sub-agents at once; each task's output is tagged and line-atomic."""
     global _BG_UI, _LAST_BG
@@ -894,6 +926,7 @@ COMMANDS = {
     "/provider": "set a custom base URL and API key",
     "/orch": "pick the orchestrator and sub-agent models",
     "/tasks": "inspect output from the last parallel sub-agent batch",
+    "/swarm": "auto-plan and run parallel pentest/CVE sub-agents",
     "/auto": "toggle auto-approve for tools",
     "/osint": "OSINT: run | tools | opsec | guide",
     "/scope": "show or set authorized scope (<text>)",
@@ -912,7 +945,7 @@ COMMANDS = {
     "/exit": "quit (alias: /q)",
 }
 COMMAND_GROUPS: tuple[tuple[str, tuple], ...] = (
-    ("model & agent", ("/model", "/effort", "/provider", "/orch", "/tasks", "/auto")),
+    ("model & agent", ("/model", "/effort", "/provider", "/orch", "/swarm", "/tasks", "/auto")),
     ("osint", (
         ("run", ("/osint run", "/osint tools")),
         ("config", ("/osint opsec", "/osint guide")),
@@ -954,6 +987,7 @@ USAGE = {
     "/findings": "/findings [note|clear]  show, append to, or clear .qwm/findings.md",
     "/orch": "/orch                pick the main model, then the sub-agent; /orch off disables",
     "/tasks": "/tasks [n]           show status of last parallel sub-agents or inspect task n",
+    "/swarm": "/swarm <goal> | t1 | t2  auto-plan parallel sub-agents (or pass explicit tasks separated by |)",
     "/session": "/session [n|id]    load a saved session; bare /session opens the picker",
     "/cd": "/cd [path]           change working directory; bare /cd opens the folder picker",
     "/ls": "/ls [path]           list entries with permissions (rwx) and human-readable size",
@@ -1937,6 +1971,30 @@ async def loop(
             if stats["profile"] == "osint":
                 os.environ["QWM_OPSEC"] = arg
             print(f"opsec: {arg}")
+            return ""
+        if text == "/swarm" or text.startswith("/swarm "):
+            raw_sw = text[6:].strip()
+            if not raw_sw:
+                print(f"  {USAGE['/swarm']}")
+                return ""
+            if "|" in raw_sw:
+                tasks = [t.strip() for t in raw_sw.split("|") if t.strip()]
+            else:
+                try:
+                    tasks = await _swarm_plan(session, raw_sw, sid, model, stats)
+                except Exception as e:
+                    print(f"swarm: plan error: {e}")
+                    return ""
+            if not tasks:
+                print("swarm: could not split goal into subtasks")
+                return ""
+            for i, t in enumerate(tasks, 1):
+                print(f"  {i}. {t}")
+            sub_model = stats["sub"] or model
+            result = await _delegate_many(session, tasks, sid, sub_model, stats, confirm, messages)
+            messages.append({"role": "user", "content": f"/swarm {raw_sw}"})
+            messages.append({"role": "assistant", "content": result})
+            print(f"\n{result}")
             return ""
         if text == "/tasks" or text.startswith("/tasks "):
             arg = text[6:].strip()
