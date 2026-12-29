@@ -1,0 +1,40 @@
+# qwm engagement brief (TOML).
+# Load it with: qwm --mode pentest --engagement docs/engagement-brief.example.toml
+# or inside a session: /engagement docs/engagement-brief.example.toml
+# QWM_ENGAGEMENT in the trusted home config or environment loads one by default.
+#
+# A brief records who authorized the work and narrows what qwm may touch. It is
+# enforced locally before bash and OSINT actions. It is not a sandbox: interpreters,
+# scripts, target lists passed by file, and DNS/egress stay outside its reach.
+
+name = "ACME external web"
+client = "ACME"
+authorized_by = "Jane Doe, CISO"
+authorization_ref = "SOW-2026-014"
+
+# Optional. RFC 3339 timestamps with an explicit timezone (Z or +02:00).
+starts_at = "2026-01-01T00:00:00Z"
+ends_at = "2026-01-14T23:59:59Z"
+
+# Optional ceilings. A session may be stricter than the brief, never looser.
+opsec = "passive"
+max_hops = 2
+
+# Network scope: exact hosts, wildcard subdomains (apex excluded), IPs or CIDRs.
+# URL paths and ports are rejected; an entry such as https://app.example.com/*
+# is accepted and reduced to its host.
+targets = [
+  "app.example.com",
+  "*.staging.example.com",
+  "203.0.113.0/24",
+]
+exclude_targets = ["payments.staging.example.com"]
+
+# OSINT identity scope: handles, emails, phones; globs allowed.
+# Emails match only patterns containing '@'; handles match '@handle' or 'handle';
+# phone patterns ignore spaces, dots, dashes and parentheses.
+subjects = [
+  "@alice",
+  "alice@example.com",
+]
+exclude_subjects = ["service@example.com"]
