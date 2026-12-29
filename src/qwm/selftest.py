@@ -14,7 +14,7 @@ def selftest() -> None:
         _list_sessions, _load_mode, _load_prefs, _load_system, _mascot, _merge_usage, _parse_env,
         _pct, _pick_move, _provider_title, _qwm_ignored, _repo_slug, _reset_usage, _save_env,
         _save_prefs, _save_session, _summary, _tok, _toolbar_text, _typed, _update_diff,
-        _usage_panel, _ver, confirm, loop,
+        _usage_panel, _ver, _system, confirm, loop,
     )
     from qwm import chat as _chat
     from qwm.chat import Reply, _EMOJI_RE, _DsmlFilter, _Wrap, _headers, _md_info, _norm_usage, _num_env, _to_responses, _usage_cost, _wrap_text, feed, stream
@@ -526,7 +526,18 @@ def selftest() -> None:
     assert _EMOJI_RE.search(_load_system()) is None
     assert _EMOJI_RE.search(_load_mode("osint")) is None
     assert _EMOJI_RE.search(_load_mode("fuck")) is None
+    assert _EMOJI_RE.search(_load_mode("pentest")) is None
     assert _load_mode("nonexistent") == "" and _load_mode("../system") == ""
+    # pentest mode: operator authorization first, no self-imposed scanner permission loop
+    assert "without explicit scope confirmation" not in _load_system()
+    assert "AUTHORIZED SECURITY ENGAGEMENT" not in _load_system()
+    pentest_sys = _system("https://t.example", mode="pentest")
+    assert "AUTHORIZED SECURITY ENGAGEMENT" in pentest_sys
+    assert "Authorized scope: https://t.example" in pentest_sys
+    assert "do not refuse in-scope work" in pentest_sys
+    assert "PENTEST MODE" in pentest_sys and "CONFIRMED" in pentest_sys and "ledger" in pentest_sys
+    assert "Authorized scope is not set" in _system("", mode="pentest")
+    assert "AUTHORIZED SECURITY ENGAGEMENT" not in _system("https://t.example")
     em_text, em_think, em_calls = [], [], {}
     feed({"choices": [{"delta": {"reasoning_content": "step \U0001f680", "content": "привет \U0001f44d │1"}}]}, em_text, em_think, em_calls, lambda *a: None)
     assert "".join(em_think) == "step " and "".join(em_text) == "привет  │1", (em_think, em_text)
@@ -700,10 +711,34 @@ def selftest() -> None:
         with contextlib.redirect_stdout(io.StringIO()):
             long_out = asyncio.run(run_tool("bash", {"cmd": "python3 -c 'print(\"E\" * 700)'"}, yes))
         assert "exit 0" in long_out
+        assert "[evidence: .qwm/evidence/" in long_out, long_out
         ev_files = list((Path(d) / ".qwm" / "evidence").glob("*.log"))
         assert len(ev_files) == 1 and "E" * 700 in ev_files[0].read_text(encoding="utf-8"), ev_files
         audit_lines = (Path(d) / ".qwm" / "audit.jsonl").read_text(encoding="utf-8").splitlines()
         assert json.loads(audit_lines[-1])["evidence"].startswith(".qwm/evidence/"), audit_lines[-1]
+
+        # ledger persists engagement state owner-only, reloads into the prompt, and refuses symlinks
+        lw = asyncio.run(run_tool("ledger", {"action": "write", "text": "Objective: prove IDOR\nActive hypothesis: /api/items/2"}, yes))
+        assert lw.startswith("ledger write") and "Objective: prove IDOR" in lw, lw
+        fp = Path(d) / ".qwm" / "findings.md"
+        assert (fp.stat().st_mode & 0o777) == 0o600, oct(fp.stat().st_mode)
+        from qwm import _load_findings
+        assert "Objective: prove IDOR" in _load_findings()
+        assert "Objective: prove IDOR" in _system()
+        la = asyncio.run(run_tool("ledger", {"action": "append", "text": "Ruled out: no auth bypass"}, yes))
+        assert "Ruled out: no auth bypass" in la and "Active hypothesis" in la, la
+        lr = asyncio.run(run_tool("ledger", {"action": "read"}, yes))
+        assert "Objective: prove IDOR" in lr and "Ruled out" in lr, lr
+        assert asyncio.run(run_tool("ledger", {"action": "write", "text": ""}, yes)).startswith("error:")
+        assert asyncio.run(run_tool("ledger", {"action": "bogus"}, yes)).startswith("error:")
+        assert asyncio.run(run_tool("write_file", {"path": ".qwm/findings.md", "content": "x"}, yes)).startswith("error:")
+        fp.unlink()
+        leak = Path(d) / "target.txt"
+        leak.write_text("keep", encoding="utf-8")
+        fp.symlink_to(leak)
+        sym = asyncio.run(run_tool("ledger", {"action": "write", "text": "hijack"}, yes))
+        assert sym.startswith("error:") and leak.read_text(encoding="utf-8") == "keep", sym
+        fp.unlink()
 
         # a context-length error tells the user how to get out
         async def full_stream(session, messages, **kw):
@@ -748,7 +783,8 @@ def selftest() -> None:
     # every slash command answers and none reaches the model; run from a pipe, so no picker opens
     lines = iter([
         "/", "/help", "/help model", "/help nope", "/auto", "/auto", "/usage", "/compact", "/handoff", "/clear", "/new",
-        "/scope", "/scope https://t.example", "/scope -", "/provider", "/provider ftp://bad key",
+        "/scope", "/scope https://t.example", "/scope -", "/pentest", "/pentest",
+        "/provider", "/provider ftp://bad key",
         "/provider https://x.example/v1 test-key", "/provider",
         "/effort", "/effort high", "/effort bogus", "/effort off",
         "/session", "/session 1", "/model", "/model 1", "/model 9", "/model other", "/model 2",
@@ -892,6 +928,68 @@ def selftest() -> None:
     assert "fuckcode" in fuck_sys[0] and "Authorized scope: https://t.example" in fuck_sys[0], fuck_sys[0]
     assert "fuckcode" not in fuck_sys[1] and "Authorized scope: https://t.example" in fuck_sys[1], fuck_sys[1]
 
+    # /pentest and --mode pentest install the authorized engagement brief; toggling back drops it
+    pentest_sys: list[str] = []
+
+    async def pentest_stream(session, messages, **kw):
+        pentest_sys.append(messages[0]["content"])
+        return Reply("ok", [], None, 0.0, 0.0)
+
+    lines = iter(["/scope https://t.example", "/pentest", "hi", "/pentest", "hi2", "/exit"])
+    old = (builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag)
+    builtins.input = lambda *_: next(lines)
+    qwm.stream, qwm._save_session, qwm._latest_tag = pentest_stream, lambda *a, **k: None, no_tag
+    try:
+        with _piped_stdin():
+            asyncio.run(loop("m"))
+    finally:
+        builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old
+    assert "AUTHORIZED SECURITY ENGAGEMENT" in pentest_sys[0] and "Authorized scope: https://t.example" in pentest_sys[0], pentest_sys[0]
+    assert "AUTHORIZED SECURITY ENGAGEMENT" not in pentest_sys[1] and "Authorized scope: https://t.example" in pentest_sys[1], pentest_sys[1]
+
+    # the --mode pentest CLI path is the same profile at session start
+    profile_sys: list[str] = []
+
+    async def profile_stream(session, messages, **kw):
+        profile_sys.append(messages[0]["content"])
+        return Reply("ok", [], None, 0.0, 0.0)
+
+    lines = iter(["hi", "/exit"])
+    old = (builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag)
+    builtins.input = lambda *_: next(lines)
+    qwm.stream, qwm._save_session, qwm._latest_tag = profile_stream, lambda *a, **k: None, no_tag
+    try:
+        with _piped_stdin():
+            asyncio.run(loop("m", profile="pentest", scope="https://t.example"))
+    finally:
+        builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old
+    assert "AUTHORIZED SECURITY ENGAGEMENT" in profile_sys[0] and "Authorized scope: https://t.example" in profile_sys[0], profile_sys[0]
+    assert "PENTEST MODE" in profile_sys[0], profile_sys[0]
+
+    # ledger state written during a turn is reloaded into the system message on the next turn
+    ledger_sys: list[str] = []
+
+    async def ledger_stream(session, messages, **kw):
+        ledger_sys.append(messages[0]["content"])
+        if kw.get("tools") and not any(m.get("role") == "tool" for m in messages):
+            return Reply("", [{"id": "l1", "type": "function", "function": {
+                "name": "ledger",
+                "arguments": json.dumps({"action": "write", "text": "Objective: prove SSRF\nActive hypothesis: /fetch"})}}], None, 0.0, 0.0)
+        return Reply("ok", [], None, 0.0, 0.0)
+
+    with tempfile.TemporaryDirectory() as d, contextlib.chdir(d):
+        lines = iter(["first", "second", "/exit"])
+        old = (builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag)
+        builtins.input = lambda *_: next(lines)
+        qwm.stream, qwm._save_session, qwm._latest_tag = ledger_stream, lambda *a, **k: None, no_tag
+        try:
+            with _piped_stdin():
+                asyncio.run(loop("m"))
+        finally:
+            builtins.input, qwm.stream, qwm._save_session, qwm._latest_tag = old
+    assert all("Objective: prove SSRF" not in s for s in ledger_sys[:2]), ledger_sys[:2]
+    assert any("Objective: prove SSRF" in s for s in ledger_sys[2:]), ledger_sys
+
     # first use creates the config dir; saving a key keeps the other lines and is owner-only
     with tempfile.TemporaryDirectory() as d:
         old_cfg = os.environ.get("QWM_CONFIG")
@@ -931,6 +1029,40 @@ def selftest() -> None:
     assert all(t["function"]["name"] != "delegate" for t in seen_tools[1])
     assert msgs[-2] == {"role": "tool", "tool_call_id": "c1", "content": "sub answer"}, msgs[-2]
     assert msgs[-1]["content"] == "main answer"
+
+    # security swarm: planner and sub-agents get the engagement brief even outside --mode pentest
+    from qwm import _delegate, _swarm_plan
+    plan_sys: list[str] = []
+
+    async def plan_stream(session, messages, **kw):
+        plan_sys.append(messages[0]["content"])
+        return Reply('["find IDOR on /api/items"]', [], None, 0.0, 0.0)
+
+    old_stream = qwm.stream
+    qwm.stream = plan_stream
+    try:
+        tasks = asyncio.run(_swarm_plan(None, "find IDOR", "s", "m", {"scope": "https://t.example"}))
+    finally:
+        qwm.stream = old_stream
+    assert tasks == ["find IDOR on /api/items"], tasks
+    assert "AUTHORIZED SECURITY ENGAGEMENT" in plan_sys[0] and "https://t.example" in plan_sys[0], plan_sys[0]
+
+    sub_sys: list[str] = []
+
+    async def fake_turn(session, msgs, sid, model, stats, confirm_fn, out):
+        sub_sys.append(msgs[0]["content"])
+
+    old_turn = qwm.turn
+    qwm.turn = fake_turn
+    try:
+        asyncio.run(_delegate(
+            None, "find IDOR", "s", "sub", {"scope": "https://t.example"},
+            yes, [{"role": "system", "content": "base"}], out=io.StringIO(), security=True,
+        ))
+    finally:
+        qwm.turn = old_turn
+    assert "AUTHORIZED SECURITY ENGAGEMENT" in sub_sys[0], sub_sys[0]
+    assert "SUB-AGENT SECURITY CONTRACT" in sub_sys[0], sub_sys[0]
 
     # parallel delegate: tasks run at once, every output line carries exactly one task tag, and
     # another task's output never lands inside a confirmation prompt

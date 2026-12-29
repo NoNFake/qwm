@@ -12,6 +12,7 @@ import aiohttp
 
 from . import poc
 from .chat import EFFORT, MODEL, Reply, _conc, _effort, _usage_cost, stream
+from .pentest import scanner_brief
 from .progress import Progress, quiet
 from .triage import _cap, _valid_cand
 from .tools import _SECRET_ENV
@@ -272,9 +273,12 @@ async def _assess(session, cand: dict, model: str, effort: str, stream_fn=stream
         k: cand.get(k)
         for k in ("vuln_type", "rule", "file", "line", "source", "sink", "taint_path", "exploit_strategy", "code_slice", "poc", "output")
     }
+    system = scanner_brief(
+        "assess severity, write the finding report and a minimal fix patch for a verified vulnerability"
+    ) + "\n\n" + SYSTEM
     reply = await stream_fn(
         session,
-        [{"role": "system", "content": SYSTEM}, {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+        [{"role": "system", "content": system}, {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
         sid=secrets.token_hex(16), model=model, effort=effort, temp=0.0, emit=lambda *_: None,
     )
     if stats is not None:

@@ -9,6 +9,7 @@ from pathlib import Path
 import aiohttp
 
 from .chat import EFFORT, MODEL, Reply, _conc, _effort, _num_env, _usage_cost, stream
+from .pentest import scanner_brief
 from .progress import Progress
 from .tools import SCHEMAS, run as run_tool
 
@@ -256,7 +257,7 @@ async def _critique(
         "code_slice": cand.get("code_slice", ""),
         "auditor_claim": verdict,
     }
-    sys_prompt = CRITIC_SYSTEM + (
+    sys_prompt = scanner_brief("refute a triage candidate and decide whether the claimed vulnerability is real") + "\n\n" + CRITIC_SYSTEM + (
         f"\nYou may call read_file or search (up to {MAX_LOOKUPS} lookups) to verify guards before replying."
         if repo is not None else ""
     )
@@ -289,7 +290,7 @@ async def _verdict(
         "code_slice": cand.get("code_slice", ""),
     }
     base_sys = LEGACY_SYSTEM if prompt_mode == "legacy" else SYSTEM
-    sys_prompt = base_sys + (
+    sys_prompt = scanner_brief("triage a candidate from the code slice and decide whether it is a real vulnerability") + "\n\n" + base_sys + (
         f"\nYou may call read_file or search (up to {MAX_LOOKUPS} lookups) to inspect callers, "
         "middleware, or sanitizers before replying with the final JSON verdict."
         if repo is not None else ""
@@ -388,9 +389,11 @@ def selftest() -> None:
     })
     queue = [good_drop, good_cand, "not json at all", '{"verdict": "DROP", "reason": "ok on retry"}', "garbage", "still garbage"]
     calls = []
+    systems: list[str] = []
 
     async def fake_stream(session, messages, *, sid, model=None, effort=None, emit=None, **kw):
         calls.append((model, [m["role"] for m in messages], kw.get("tools")))
+        systems.append(messages[0]["content"])
         return Reply(queue.pop(0), [], {"opencode": {"allowance": 0.01}}, 0.0, 0.0)
 
     cands = [
@@ -412,6 +415,7 @@ def selftest() -> None:
     assert kept[0]["vuln_type"] == "path_traversal" and kept[0]["taint_path"]
     assert len(calls) == 6, calls  # DROP, CANDIDATE, bad+retry, bad+retry(invalid_json DROP)
     assert all(roles == ["system", "user"] for _, roles, _ in calls), calls  # fully isolated contexts
+    assert all("AUTHORIZED SECURITY ASSESSMENT" in s for s in systems), systems[0]  # scan is authorized work
     assert all(tools is None for _, _, tools in calls), calls  # no tools: a denied tool call must not cost extra rounds
     queue.append(good_drop)
     cost = {"cost": 0.0}

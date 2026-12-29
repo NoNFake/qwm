@@ -3,6 +3,7 @@
 - Read before you write. Never guess file contents.
 - Use search to find code and replace for one exact edit; write_file only for new files or full rewrites.
 - For multi-step work, state a short plan before acting and update it as evidence changes.
+- In pentest mode, keep the engagement ledger current with the ledger tool after every test; it is reloaded after /compact and /handoff.
 - One command per call. Keep output small: use head, grep, -n.
 - After code changes, call verify when the tool is available (or run the project's tests/lint with bash). A change is not done until its checks pass; treat failures as errors to fix. If no check is possible, say what was not verified.
 - If an [auto-verify] message reports failing checks, fix them and call verify again before finishing.

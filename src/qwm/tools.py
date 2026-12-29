@@ -4,6 +4,7 @@ from collections import deque
 from pathlib import Path
 
 from .chat import _num_env
+from .pentest import findings_path, load_findings
 from .repo_map import build_repo_map
 from .verify import detect as detect_verify
 
@@ -256,6 +257,23 @@ SCHEMAS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "ledger",
+            "description": "Read or update the persistent engagement ledger in .qwm/findings.md "
+                           "(owner-only, no confirmation). In pentest mode write the full ledger after every test: "
+                           "Objective, Done when, Active hypothesis, Queue, Confirmed, Ruled out, Next action",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["read", "write", "append"], "description": "read, replace with write, or add with append"},
+                    "text": {"type": "string", "description": "ledger text for write or append"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
 ]
 
 
@@ -312,10 +330,12 @@ def _open_private(path: Path, append: bool = False):
         raise
 
 
-def _audit(tool: str, args: dict, outcome: str, full: str | None = None) -> None:
+def _audit(tool: str, args: dict, outcome: str, full: str | None = None) -> str | None:
+    """Append one audit record; return the evidence path when full output was saved."""
     qwm_dir = Path.cwd() / ".qwm"
     p = qwm_dir / "audit.jsonl"
     rec: dict[str, object] = {"ts": int(time.time()), "tool": tool, "args": args, "out": outcome[:500]}
+    evidence: str | None = None
     try:
         if full is not None and len(full) > 500:
             ev_dir = qwm_dir / "evidence"
@@ -325,11 +345,13 @@ def _audit(tool: str, args: dict, outcome: str, full: str | None = None) -> None
             with _open_private(ev) as ef:
                 ef.write(full)
             rec["evidence"] = f".qwm/evidence/{ev.name}"
+            evidence = str(rec["evidence"])
         p.parent.mkdir(parents=True, exist_ok=True)
         with _open_private(p, append=True) as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except OSError:
         pass
+    return evidence
 
 
 def _kill_group(proc: asyncio.subprocess.Process) -> None:
@@ -438,6 +460,32 @@ async def run(
         return await run_osint_tool(name, args, confirm, case=case, root=root)
     base = (root or Path.cwd()).resolve()
     try:
+        if name == "ledger":
+            action = str(args.get("action") or "read").strip().lower()
+            if action not in ("read", "write", "append"):
+                return "error: action must be read, write or append"
+            p = findings_path(base)
+            if action == "read":
+                if current := load_findings(root=base):
+                    return current
+                return "(ledger is empty or not owner-only)" if p.exists() else "(ledger is empty)"
+            text = args.get("text")
+            if not isinstance(text, str) or not text.strip():
+                return "error: 'text' must be a non-empty string"
+            if p.is_symlink():
+                return "error: refusing to write a symlinked ledger"
+            try:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                prefix = "\n" if action == "append" and p.is_file() and p.stat().st_size else ""
+                with _open_private(p, append=(action == "append")) as f:
+                    f.write(prefix + text.rstrip() + "\n")
+            except OSError as e:
+                return f"error: {e}"
+            current = load_findings(root=base)
+            res = f"ledger {action} ({len(text)} chars) -> .qwm/findings.md"
+            _audit("ledger", {"action": action}, res)
+            return f"{res}\n{current}" if current else res
+
         if name == "read_file":
             path = safe(args["path"], base)
             offset = max(1, int(args.get("offset") or 1))
@@ -615,8 +663,8 @@ async def run(
                 res = f"timeout after {TIMEOUT:g}s\n{body()}"
             else:
                 res = f"exit {proc.returncode}\n{body()}"
-            _audit(name, {"cmd": cmd}, res, full="".join(ev_parts))
-            return res
+            evidence = _audit(name, {"cmd": cmd}, res, full="".join(ev_parts))
+            return f"{res}\n[evidence: {evidence}]" if evidence else res
 
         if name == "verify":
             raw = args.get("cmd")
