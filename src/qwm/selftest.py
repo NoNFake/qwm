@@ -19,7 +19,9 @@ def selftest() -> None:
     from qwm import chat as _chat
     from qwm.chat import Reply, _EMOJI_RE, _DsmlFilter, _Wrap, _headers, _md_info, _norm_usage, _num_env, _to_responses, _usage_cost, _wrap_text, feed, stream
     from qwm.eval import check_case
+    from qwm.repo_map import build_repo_map
     from qwm.tools import MAX_FILE as _mf, _read_text, out_of_scope, run as run_tool, safe, sanitize_terminal
+    from qwm.verify import detect as detect_verify
 
     @contextlib.contextmanager
     def _piped_stdin():
@@ -370,6 +372,17 @@ def selftest() -> None:
     ]
     assert _drop_oldest(one_turn) == 1 and len(one_turn[3]["content"]) < 600, one_turn
     assert _drop_oldest(one_turn) == 0, one_turn
+    auto_hist = [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "u1"},
+        {"role": "assistant", "content": "a1"},
+        {"role": "user", "content": "u2"},
+        {"role": "assistant", "content": "a2"},
+        {"role": "user", "content": "[auto-verify] command: x\nexit 0"},
+        {"role": "user", "content": "u3"},
+        {"role": "assistant", "content": "a3"},
+    ]
+    assert _drop_oldest(auto_hist) == 5 and auto_hist[1]["content"] == "u3", auto_hist
     assert _full_context(RuntimeError("400: context length exceeded")) and not _full_context(RuntimeError("429 rate limit"))
 
     seen: list[list[str]] = []
@@ -1431,6 +1444,269 @@ def selftest() -> None:
         written = asyncio.run(_report.run([trav_cand], Path(d), "m", "", out_dir, session=object(), stream_fn=fake_rep))
         assert len(written) == 1 and written[0].resolve().is_relative_to(out_dir.resolve()), written
         assert not (Path(d) / "escaped_Code_Injection.md").exists()
+
+    # repo_map: files, key configs, tests and top-level symbols, without skipped or venv paths
+    with tempfile.TemporaryDirectory() as d, contextlib.chdir(d):
+        root = Path(d)
+        (root / "src").mkdir()
+        (root / "src" / "app.py").write_text("class App:\n    pass\n\nasync def run(x):\n    return x\n", encoding="utf-8")
+        (root / "src" / "broken.py").write_text("def oops(:\n    pass\n", encoding="utf-8")
+        (root / "test_app.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+        (root / "web.js").write_text("export function alpha() {}\nconst beta = () => 1;\n", encoding="utf-8")
+        (root / "README.md").write_text("# x\n", encoding="utf-8")
+        (root / "node_modules").mkdir()
+        (root / "node_modules" / "hidden.js").write_text("function hidden() {}\n", encoding="utf-8")
+        (root / ".qwm").mkdir()
+        (root / ".qwm" / "secret.py").write_text("def secret(): pass\n", encoding="utf-8")
+        m = build_repo_map(root)
+        assert m.startswith("repo map: 5 files"), m
+        assert "src/app.py: App, run" in m and "src/broken.py: oops" in m, m
+        assert "web.js: alpha, beta" in m and "test_app.py" in m and "README.md" in m, m
+        assert "node_modules" not in m and ".qwm" not in m, m
+        small = build_repo_map(root, max_chars=80)
+        assert small.startswith("repo map: 5 files") and "[repo map truncated" in small, small
+
+        async def deny(_):
+            return False
+
+        mapped = asyncio.run(run_tool("repo_map", {}, deny, out=lambda *a, **k: None))
+        assert "src/app.py: App, run" in mapped, mapped
+
+    # git-backed repo_map must not run a repo-local fsmonitor hook and must not fall back to
+    # walking ignored files when git succeeds with an empty listing
+    if shutil.which("git"):
+        with tempfile.TemporaryDirectory() as d:
+            g = Path(d)
+
+            def git(*args):
+                return subprocess.run(["git", "-C", str(g), *args], check=True, capture_output=True)
+
+            git("init", "-q")
+            (g / "a.py").write_text("def a(): pass\n", encoding="utf-8")
+            hook = g / "hook.sh"
+            hook.write_text('#!/bin/sh\ntouch "$PWD/FSMON_RAN"\necho "{}"\n', encoding="utf-8")
+            hook.chmod(0o755)
+            git("config", "core.fsmonitor", str(hook))
+            m = build_repo_map(g)
+            assert "a.py" in m and not (g / "FSMON_RAN").exists(), m
+            git("config", "--unset", "core.fsmonitor")
+            hook.unlink()
+            (g / "a.py").unlink()
+            (g / "secret.txt").write_text("x\n", encoding="utf-8")
+            (g / ".git" / "info" / "exclude").write_text("secret.txt\n", encoding="utf-8")
+            m = build_repo_map(g)
+            assert "secret.txt" not in m and "no files" in m, m
+
+    # verify command precedence and tool execution, with isolated config files
+    with tempfile.TemporaryDirectory() as d, contextlib.chdir(d):
+        root = Path.cwd()
+        keep_cmd = os.environ.pop("QWM_VERIFY_CMD", None)
+
+        async def accept(_):
+            return True
+
+        def quiet(*a, **k):
+            return None
+
+        import qwm.verify as verify_mod
+        from qwm.verify import _has_python_tests
+
+        # hermetic runner availability: CI may not have npm/pnpm installed
+        real_which = verify_mod.shutil.which
+        verify_mod.shutil.which = lambda name: real_which(name) or f"/usr/bin/{name}"
+
+        try:
+            assert detect_verify(root) == ("", ""), detect_verify(root)
+            res = asyncio.run(run_tool("verify", {}, accept, out=quiet))
+            assert "no verification command detected" in res, res
+            (root / "pyproject.toml").write_text('[tool.qwm]\nverify = "pytest -q"\n', encoding="utf-8")
+            assert detect_verify(root) == ("pytest -q", "pyproject [tool.qwm]"), detect_verify(root)
+            os.environ["QWM_VERIFY_CMD"] = "make check"
+            assert detect_verify(root) == ("make check", "QWM_VERIFY_CMD"), detect_verify(root)
+            os.environ.pop("QWM_VERIFY_CMD")
+            (root / "pyproject.toml").unlink()
+            (root / "package.json").write_text(json.dumps({"scripts": {"test": "vitest run"}}), encoding="utf-8")
+            assert detect_verify(root) == ("npm test", "package.json scripts.test"), detect_verify(root)
+            verify_mod.shutil.which = lambda name: None if name == "npm" else f"/usr/bin/{name}"
+            try:
+                assert detect_verify(root) == ("", ""), detect_verify(root)  # no manager, no command
+            finally:
+                verify_mod.shutil.which = lambda name: real_which(name) or f"/usr/bin/{name}"
+            (root / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+            assert detect_verify(root) == ("pnpm test", "package.json scripts.test"), detect_verify(root)
+            (root / "package.json").write_text(json.dumps({"scripts": {
+                "test": 'echo "Error: no test specified" && exit 1', "lint": "eslint .",
+            }}), encoding="utf-8")
+            assert detect_verify(root) == ("pnpm run lint", "package.json scripts.lint"), detect_verify(root)
+
+            # a broken (non-UTF-8) pyproject is ignored, and tests are found in nested packages
+            (root / "package.json").unlink()
+            (root / "pnpm-lock.yaml").unlink()
+            (root / "pyproject.toml").write_bytes(b"\xff\xfe\x00broken")
+            assert detect_verify(root) == ("", ""), detect_verify(root)
+            (root / "src" / "pkg" / "tests").mkdir(parents=True)
+            (root / "src" / "pkg" / "tests" / "test_a.py").write_text(
+                "def test_a():\n    assert True\n", encoding="utf-8"
+            )
+            assert _has_python_tests(root), "nested tests not found"
+            (root / ".venv" / "tests").mkdir(parents=True)
+            (root / ".venv" / "tests" / "test_hidden.py").write_text("def test_hidden(): pass\n", encoding="utf-8")
+            (root / "src" / "pkg" / "tests" / "test_a.py").unlink()
+            assert not _has_python_tests(root), "skipped dir test was detected"
+        finally:
+            verify_mod.shutil.which = real_which
+            os.environ.pop("QWM_VERIFY_CMD", None)
+            if keep_cmd is not None:
+                os.environ["QWM_VERIFY_CMD"] = keep_cmd
+
+    with tempfile.TemporaryDirectory() as d, contextlib.chdir(d):
+        async def allow(_):
+            return True
+
+        def quiet(*a, **k):
+            return None
+
+        res = asyncio.run(run_tool("verify", {"cmd": "printf ok"}, allow, out=quiet))
+        assert res.startswith("exit 0") and "ok" in res, res
+        res = asyncio.run(run_tool("verify", {"cmd": "printf nope; exit 3"}, allow, out=quiet))
+        assert res.startswith("exit 3"), res
+
+        async def refuse(_):
+            return False
+
+        assert asyncio.run(run_tool("verify", {"cmd": "true"}, refuse, out=quiet)) == "denied by user"
+
+    # auto-verify: a successful write cannot end the turn before the project's check runs
+    with tempfile.TemporaryDirectory() as d, contextlib.chdir(d):
+        keep_env = {k: os.environ.get(k) for k in ("QWM_VERIFY_CMD", "QWM_AUTO_VERIFY", "QWM_AUTO_VERIFY_TRIES")}
+        os.environ["QWM_VERIFY_CMD"] = "fake-check"
+        os.environ["QWM_AUTO_VERIFY_TRIES"] = "3"
+
+        async def allow(_):
+            return True
+
+        def write_call(cid: str = "w1"):
+            return Reply("", [{"id": cid, "type": "function", "function": {
+                "name": "write_file", "arguments": '{"path": "f.py", "content": "x = 1\\n"}',
+            }}], None, 0.0, 0.0)
+
+        def gate_case(auto: str, checks: list[str], replies: list[Reply], *, tries: int = 3, max_rounds: int | None = None):
+            os.environ["QWM_AUTO_VERIFY"] = auto
+            os.environ["QWM_AUTO_VERIFY_TRIES"] = str(tries)
+            reply_it, check_it = iter(replies), iter(checks)
+            seen: list[tuple[str, dict]] = []
+
+            async def fake_stream(session, messages, **kw):
+                return next(reply_it)
+
+            async def fake_run(name, args, confirm_fn, out=print, *a, **k):
+                seen.append((name, dict(args)))
+                if name == "write_file":
+                    return "written 5 chars (new file)"
+                return next(check_it)
+
+            msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+            old_stream, old_run, old_rounds = qwm.stream, qwm.run, qwm.MAX_ROUNDS
+            qwm.stream, qwm.run = fake_stream, fake_run
+            if max_rounds is not None:
+                qwm.MAX_ROUNDS = max_rounds
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    asyncio.run(qwm.turn(None, msgs, "s", "m", {"cost": 0.0, "ctx": 0}, allow))
+            finally:
+                qwm.stream, qwm.run, qwm.MAX_ROUNDS = old_stream, old_run, old_rounds
+            return msgs, seen
+
+        try:
+            msgs, seen = gate_case("1", ["exit 0\nall good"], [write_call(), Reply("done", [], None, 0.0, 0.0)])
+            assert [n for n, _ in seen] == ["write_file", "bash"], seen
+            assert seen[1][1] == {"cmd": "fake-check"}, seen
+            assert msgs[-2] == {"role": "assistant", "content": "done"}, msgs[-2]
+            assert msgs[-1]["role"] == "user" and "check passed" in msgs[-1]["content"], msgs[-1]
+
+            # a failed check keeps the edit unverified: the agent gets another round and another check
+            replies = [write_call(), Reply("done", [], None, 0.0, 0.0), write_call("w2"), Reply("fixed", [], None, 0.0, 0.0)]
+            msgs, seen = gate_case("1", ["exit 1\nboom", "exit 0\nall good"], replies, tries=2)
+            assert [n for n, _ in seen] == ["write_file", "bash", "write_file", "bash"], seen
+            notes = [m["content"] for m in msgs if m.get("role") == "user" and m["content"].startswith("[auto-verify]")]
+            assert len(notes) == 2 and "check failed" in notes[0] and "check passed" in notes[1], notes
+            assert msgs[-2] == {"role": "assistant", "content": "fixed"}, msgs[-2]
+            assert msgs[-1]["role"] == "user" and "check passed" in msgs[-1]["content"], msgs[-1]
+
+            # the attempt cap stops the gate without looping forever
+            msgs, seen = gate_case(
+                "1", ["exit 1\nboom"],
+                [write_call(), Reply("done", [], None, 0.0, 0.0), Reply("give up", [], None, 0.0, 0.0)], tries=1,
+            )
+            assert [n for n, _ in seen] == ["write_file", "bash"], seen
+            assert msgs[-1] == {"role": "assistant", "content": "give up"}, msgs[-1]
+
+            # the round cap runs checks before the tools-free summary round
+            msgs, seen = gate_case("1", ["exit 0\nall good"], [write_call(), Reply("summary", [], None, 0.0, 0.0)], max_rounds=1)
+            assert [n for n, _ in seen] == ["write_file", "bash"], seen
+            assert msgs[-1] == {"role": "assistant", "content": "summary"}, msgs[-1]
+            assert any(m.get("role") == "user" and "check passed" in m["content"] for m in msgs), msgs
+
+            # a DSML loop stop still verifies edits before the turn is abandoned
+            msgs, seen = gate_case(
+                "1", ["exit 0\nall good"],
+                [write_call(), Reply("oops", [], None, 0.0, 0.0, incomplete="dsml_loop")],
+            )
+            assert [n for n, _ in seen] == ["write_file", "bash"], seen
+            assert msgs[-1]["role"] == "user" and "check passed" in msgs[-1]["content"], msgs[-1]
+
+            # auto-verify off: edits are not checked automatically
+            msgs, seen = gate_case("0", [], [write_call(), Reply("done", [], None, 0.0, 0.0)])
+            assert [n for n, _ in seen] == ["write_file"], seen
+            assert msgs[-1] == {"role": "assistant", "content": "done"}, msgs[-1]
+
+            # a sub-agent edit is verified by the main agent after delegate; a failed sub verify
+            # does not clear the dirty flag, so the parent still checks
+            main_replies = iter([
+                Reply("", [{"id": "d1", "type": "function", "function": {
+                    "name": "delegate", "arguments": '{"task": "edit f.py"}',
+                }}], None, 0.0, 0.0),
+                Reply("main answer", [], None, 0.0, 0.0),
+            ])
+            sub_replies = iter([
+                write_call(),
+                Reply("", [{"id": "v1", "type": "function", "function": {"name": "verify", "arguments": "{}"}}], None, 0.0, 0.0),
+                Reply("sub done", [], None, 0.0, 0.0),
+            ])
+            seen = []
+
+            async def orch_stream(session, messages, **kw):
+                if "You are a sub-agent" in messages[0]["content"]:
+                    return next(sub_replies)
+                return next(main_replies)
+
+            async def orch_run(name, args, confirm_fn, out=print, *a, **k):
+                seen.append((name, dict(args)))
+                if name == "write_file":
+                    return "written 5 chars (new file)"
+                if name == "verify":
+                    return "exit 1\nboom"
+                return "exit 0\nall good"
+
+            os.environ["QWM_AUTO_VERIFY"] = "1"
+            os.environ["QWM_AUTO_VERIFY_TRIES"] = "3"
+            msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+            old_stream, old_run = qwm.stream, qwm.run
+            qwm.stream, qwm.run = orch_stream, orch_run
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    asyncio.run(qwm.turn(None, msgs, "s", "main", {"cost": 0.0, "ctx": 0, "sub": "cheap"}, allow))
+            finally:
+                qwm.stream, qwm.run = old_stream, old_run
+            assert [n for n, _ in seen] == ["write_file", "verify", "bash"], seen
+            assert seen[-1] == ("bash", {"cmd": "fake-check"}), seen[-1]
+            assert msgs[-1]["role"] == "user" and "check passed" in msgs[-1]["content"], msgs[-1]
+        finally:
+            for k, v in keep_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
     from qwm.osint.__main__ import selftest as osint_selftest
     osint_selftest()

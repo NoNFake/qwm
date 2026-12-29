@@ -13,9 +13,10 @@ and executed writes and commands are appended to a local audit log. On top of th
 a four-stage white-box scanner (slicer, triage, PoC gate, reports) and an OPSEC-gated OSINT
 investigation profile (--mode osint).
 
-Privacy: model calls send your prompt, every file the model reads with read_file/search and
-every tool output to QWM_BASE_URL (the default is opencode.ai). The endpoint is printed at
-startup. Do not use it on code that may not leave the machine without checking that line.
+Privacy: model calls send your prompt, every file the model reads with read_file/search, the
+file names and top-level symbols listed by repo_map, and every tool output to QWM_BASE_URL
+(the default is opencode.ai). The endpoint is printed at startup. Do not use it on code that
+may not leave the machine without checking that line.
 
 Install (global `qwm` command), Python 3.13+
 --------------------------------------------
@@ -170,6 +171,10 @@ Config (.env or environment)
   QWM_BASH_TIMEOUT    bash command timeout in seconds (default: 300, 0 = off)
   QWM_POC_TIMEOUT     PoC run timeout in seconds (default: 60, 0 = off)
   QWM_TEST_TIMEOUT    patch-verification test command timeout (default: 300)
+  QWM_VERIFY_CMD      check command for verify/auto-verify (overrides project and detected commands;
+                      trusted config or environment only, not a workdir .env)
+  QWM_AUTO_VERIFY     set to 0 to disable automatic post-edit verification (default: on)
+  QWM_AUTO_VERIFY_TRIES  max automatic verification runs per turn (default: 3)
   QWM_MAX_CANDIDATES  max candidates per scanner stage (default: 0 = no limit)
   QWM_CONCURRENCY     max tasks in flight: scanner candidates and delegate tasks (default: 4)
   QWM_CRITIC_MODEL    override model for scanner triage and OSINT adversarial critic
@@ -295,12 +300,31 @@ Tools
 -----
   read_file <path>    read a file from the working tree; no confirmation
   search <pattern>    regex search over files (path/glob/max_results optional); read-only
+  repo_map [path]     compact map of files, key configs, tests and top-level symbols; read-only
   replace <path> <old> <new>  replace one exact and unique string; the diff is shown before confirmation
   write_file <path>   overwrite a file; the unified diff is printed before the confirmation
   bash <command>      run a shell command; QWM_BASH_TIMEOUT caps it; a host outside the scope is blocked
+  verify [cmd]        run the project's checks (tests/lint); asks confirmation like bash
 
-write_file, replace and bash ask `[y/N/a]`: y runs once, a turns auto-approve on for the session;
-`qwm -y` or `/auto` starts with it on. Each call prints one line with the result:
+verify resolves its command in this order: QWM_VERIFY_CMD, [tool.qwm].verify in pyproject.toml
+(a string or a list joined with &&), package.json scripts (test, then lint/typecheck/check),
+pytest when Python tests exist, cargo test, go test, make test, and ruff when configured. A cmd
+argument overrides detection. The command runs through the bash tool, so the timeout, scope
+and audit rules apply.
+
+Verification loop
+-----------------
+A successful replace, write_file or delegated change is unverified. When the model would end a
+turn, qwm runs the verify command once (through the same confirmation as bash) and puts the
+result back into the conversation. If it fails, the agent continues to fix it; if it passes, the
+turn ends with a note that the check passed. At most QWM_AUTO_VERIFY_TRIES runs happen per turn
+(default 3), and QWM_AUTO_VERIFY=0 turns the auto loop off; the verify tool still works.
+Sub-agents do not run checks automatically (parallel tasks share one worktree); a failing
+sub-agent verify leaves the edit unverified, so the main agent checks it after delegate. Edits
+made with bash are not tracked; use replace/write_file for changes that should be verified.
+
+write_file, replace, bash and verify ask `[y/N/a]`: y runs once, a turns auto-approve on for the
+session; `qwm -y` or `/auto` starts with it on. Each call prints one line with the result:
 `● Bash  <command>` then `└ exit 0 · N lines`. A file write reports `+N -M lines`.
 write_file and replace refuse .qwm/ and .git/ because they are app/git state; use bash (with a
 confirmation) if you really need to touch them. Write_file, replace and bash execution are appended
@@ -325,6 +349,9 @@ Limits
 ------
 - Linux and macOS only: the terminal UI imports termios/tty, Windows does not work.
 - Not a sandboxed agent: bash and writes run with your rights; the scope guard is advisory.
+- Auto-verify runs the command a project declares ([tool.qwm].verify, package.json scripts,
+  pytest, ...) after edits, with the same confirmation as bash. `-y` approves it without asking,
+  like any other command, so treat an untrusted project config as executable code.
 - Model output is untrusted input: the PoC stage executes scripts written by the model, and a
   malicious repository can try prompt injection through files and tool output. The system
   prompt says to treat that content as data, not instructions; that is guidance, not a boundary.

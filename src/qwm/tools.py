@@ -4,6 +4,8 @@ from collections import deque
 from pathlib import Path
 
 from .chat import _num_env
+from .repo_map import build_repo_map
+from .verify import detect as detect_verify
 
 MAX_FILE = 15_000
 MAX_OUT  = 8_000
@@ -184,6 +186,20 @@ SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "repo_map",
+            "description": "Map the repository: files, key configs, tests and top-level symbols. "
+                           "Read-only. Call once before exploring unfamiliar code, then search/read targeted files",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "optional subdirectory to map"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "replace",
             "description": "Replace one exact and unique string in a file; the diff is shown before confirmation",
             "parameters": {
@@ -221,6 +237,22 @@ SCHEMAS = [
                 "type": "object",
                 "properties": {"cmd": {"type": "string"}},
                 "required": ["cmd"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "verify",
+            "description": "Run the project's verification checks (tests/lint): QWM_VERIFY_CMD, "
+                           "[tool.qwm].verify in pyproject.toml, or auto-detected (package.json, pytest, "
+                           "cargo, go, make, ruff). Optional cmd overrides. Failing checks must be fixed "
+                           "before reporting the work as done",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cmd": {"type": "string", "description": "optional command to run instead of the detected one"},
+                },
             },
         },
     },
@@ -425,6 +457,12 @@ async def run(
             cap = max(1, min(int(args.get("max_results") or 100), 500))
             return await asyncio.to_thread(_search_files, target, base, rx, str(args.get("glob") or "*"), cap)
 
+        if name == "repo_map":
+            target = safe(args.get("path") or ".", base)
+            if target.is_file():
+                target = target.parent
+            return await asyncio.to_thread(build_repo_map, target)
+
         if name == "replace":
             path = safe(args["path"], base)
             if err := _check_writable(path, base):
@@ -579,6 +617,27 @@ async def run(
                 res = f"exit {proc.returncode}\n{body()}"
             _audit(name, {"cmd": cmd}, res, full="".join(ev_parts))
             return res
+
+        if name == "verify":
+            raw = args.get("cmd")
+            if raw is None or raw == "":
+                cmd, _ = detect_verify(base)
+                if not cmd:
+                    return (
+                        "error: no verification command detected; pass cmd (for example 'pytest -q') "
+                        "or set QWM_VERIFY_CMD / [tool.qwm].verify in pyproject.toml"
+                    )
+            elif not isinstance(raw, str):
+                return "error: 'cmd' must be a string"
+            else:
+                cmd = raw.strip()
+                if not cmd:
+                    return "error: 'cmd' must be a non-empty string"
+            return await run(
+                "bash", {"cmd": cmd}, confirm, out, root=base,
+                session=session, model=model, effort=effort, opsec_mode=opsec_mode,
+                scope=scope, max_hops=max_hops, case=case, stats=stats,
+            )
 
         return f"unknown tool: {name}"
     except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError) as e:

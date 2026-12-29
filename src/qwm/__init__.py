@@ -79,6 +79,7 @@ from .chat import EFFORT, MODEL, _conc, _effort, _num_env, _pct, _print, _tok, l
 from .osint import DEFAULT_MAX_HOPS, OPSEC_MODES, detect_target as _detect_osint_target
 from .osint.tools import OSINT_LABELS, osint_tool_schemas, run_osint_tool
 from .tools import DELEGATE, SCHEMAS, _open_private, run, sanitize_terminal
+from .verify import detect as detect_verify
 
 DEFAULT = (
     "You are qwm, a terse terminal security and coding agent. "
@@ -207,7 +208,11 @@ def _drop_oldest(messages: list[dict]) -> int:
     The cut is at a user message, so no tool result is left without the call that made it.
     When only one user turn remains, shrink oversized tool outputs so the turn can still fit.
     """
-    users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    # harness verification notes are not user turns; never cut on them and leave the task behind
+    users = [
+        i for i, m in enumerate(messages)
+        if m.get("role") == "user" and not str(m.get("content", "")).startswith("[auto-verify]")
+    ]
     cut = users[-max(1, len(users) // 2)] if users else 0
     head = [m for m in messages[:cut] if m.get("role") == "system"]
     if cut > len(head):
@@ -222,8 +227,8 @@ def _drop_oldest(messages: list[dict]) -> int:
 
 
 LABELS = {
-    "bash": "Bash", "read_file": "Read", "search": "Search",
-    "replace": "Replace", "write_file": "Write", "delegate": "Delegate",
+    "bash": "Bash", "read_file": "Read", "search": "Search", "repo_map": "Map",
+    "replace": "Replace", "write_file": "Write", "delegate": "Delegate", "verify": "Verify",
     **OSINT_LABELS,
 }
 
@@ -234,7 +239,7 @@ def _summary(name: str, result: str) -> str:
     first = lines[0] if lines else ""
     if first.startswith(("error:", "denied", "blocked:", "timeout")):
         return first[:300]
-    if name == "bash":
+    if name in ("bash", "verify"):
         return f"{first} · {len(lines) - 1} lines"
     if name == "read_file":
         return f"{len(lines)} lines"
@@ -626,6 +631,8 @@ async def _delegate(session, task, sid, model, stats, confirm_fn, messages, out=
     say = out or _Prefixed("  │ ")
     await turn(session, msgs, sid, model, sub, confirm_fn, say)
     say.flush()
+    if sub.get("dirty"):
+        stats["dirty"] = True
     _merge_usage(stats, sub)
     return next(
         (m["content"] for m in reversed(msgs) if m["role"] == "assistant" and m.get("content")),
@@ -761,6 +768,50 @@ async def turn(
         if out is not None:
             out.flush()
 
+    # after an edit, a turn may not end until the project's checks have run once; sub-agents
+    # report their edits to the parent instead of running checks in parallel on one workspace
+    auto_verify = out is None and os.getenv("QWM_AUTO_VERIFY", "1").strip().lower() not in ("0", "false", "no", "off")
+    verify_tries = max(0, int(_num_env("QWM_AUTO_VERIFY_TRIES", 3) or 0))
+    unverified = False
+    verify_runs = 0
+
+    async def auto_check() -> str:
+        """Run one verification attempt for unverified edits; return pass, fail or skip."""
+        nonlocal unverified, verify_runs
+        try:
+            cmd, _ = detect_verify(Path.cwd())
+        except (OSError, ValueError):  # a broken project config must not drop the turn
+            cmd = ""
+        if not cmd:
+            fresh()
+            say(
+                "\033[2m[auto-verify] skipped: no test/lint command detected "
+                "(set QWM_VERIFY_CMD or [tool.qwm].verify in pyproject.toml)\033[0m"
+            )
+            return "skip"
+        if verify_runs >= verify_tries:
+            fresh()
+            say(f"\033[2m[auto-verify] skipped: {verify_runs} attempts reached\033[0m")
+            return "skip"
+        verify_runs += 1
+        fresh()
+        say(f"\n\033[2m● Auto-verify  {sanitize_terminal(cmd)}\033[0m")
+        result = await run("bash", {"cmd": cmd}, confirm_fn, say)
+        if result == "denied by user":
+            unverified = False
+            fresh()
+            say("\033[2m[auto-verify] skipped (declined)\033[0m")
+            return "skip"
+        ok = result.startswith("exit 0")
+        messages.append({"role": "user", "content": _verify_note(cmd, result, ok)})
+        fresh()
+        if ok:
+            unverified = False
+            say("\033[2m[auto-verify] passed\033[0m")
+            return "pass"
+        say("\033[2m[auto-verify] failed; asking the agent to fix it\033[0m")
+        return "fail"
+
     # one extra tools-free round so the cap still ends with an answer, not a dangling tool result;
     # QWM_MAX_ROUNDS=0 turns the cap off
     rnd = 0
@@ -771,6 +822,8 @@ async def turn(
         if final:
             fresh()
             say(f"{gap}[stop: {MAX_ROUNDS} tool rounds, asking for summary]")
+            if unverified and auto_verify and verify_tries > 0:
+                await auto_check()  # check before the summary, since this round has no tools
         # in orchestrator mode the main model may read; every command and write goes through the sub-agent
         profile = stats.get("profile", "sast")
         if final:
@@ -798,6 +851,8 @@ async def turn(
             say("\033[2m[stopped: aborted DSML repetition loop; retry or lower /effort]\033[0m")
             if clean:
                 messages.append({"role": "assistant", "content": clean})
+            if unverified and auto_verify and verify_tries > 0:
+                await auto_check()
             return
         if final:
             # no tools were offered on this round, so a call written anyway is not run
@@ -808,6 +863,8 @@ async def turn(
         calls = reply.calls or leaked
         if not calls:
             messages.append({"role": "assistant", "content": clean})
+            if unverified and auto_verify and verify_tries > 0 and await auto_check() == "fail":
+                continue
             return
 
 
@@ -870,6 +927,19 @@ async def turn(
             messages.append(
                 {"role": "tool", "tool_call_id": call["id"], "content": result}
             )
+            if name in ("replace", "write_file") and result.startswith(("replaced ", "written ")):
+                unverified = True
+                if out is not None:
+                    stats["dirty"] = True
+            elif name == "verify":
+                # only a passing check (or an explicit denial) settles the edit; a failed one stays
+                # unverified so the turn cannot end without another attempt
+                if result.startswith("exit 0") or result == "denied by user":
+                    unverified = False
+                    if out is not None:
+                        stats["dirty"] = False
+            elif name == "delegate" and out is None and stats.pop("dirty", False):
+                unverified = True
 
 
 _COMPACT_PROMPT = (
@@ -882,6 +952,22 @@ _HANDOFF_PROMPT = (
     "Include: current state, relevant exact file paths and symbols, verified facts/constraints, "
     "and concrete next steps. Plain text only (no Markdown, no emojis)."
 )
+_AUTO_VERIFY_MAX = 4_000
+
+
+def _verify_note(cmd: str, result: str, ok: bool) -> str:
+    """Context note fed back after the harness runs the project's checks."""
+    cmd = sanitize_terminal(cmd[:300])
+    if len(result) > _AUTO_VERIFY_MAX:
+        half = _AUTO_VERIFY_MAX // 2
+        result = result[:half] + "\n[...]\n" + result[-half:]
+    if ok:
+        return f"[auto-verify] command: {cmd}\n{result}\nThe check passed; the work is verified."
+    return (
+        f"[auto-verify] command: {cmd}\n{result}\n"
+        "The check failed. Fix the failure, call verify again, and do not report the work as done "
+        "until it passes or you explain why it cannot."
+    )
 
 
 async def _summarize(session, messages: list[dict], sid: str, model: str, stats: dict, instruction: str) -> str:
@@ -1995,6 +2081,7 @@ async def loop(
                     print(f"  {i}. {t}")
                 sub_model = stats["sub"] or model
                 result = await _delegate_many(session, tasks, sid, sub_model, stats, ask, messages)
+                stats.pop("dirty", None)  # /swarm changes are reported, not gated by the next turn
                 messages.append({"role": "user", "content": f"/swarm {raw_sw}"})
                 messages.append({"role": "assistant", "content": result})
                 print(f"\n{result}")

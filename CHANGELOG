@@ -1,6 +1,17 @@
 Changelog
 =========
 
+Unreleased
+----------
+added
+  - `repo_map` tool: bounded, read-only map of files, key configs, tests and top-level symbols (Python AST, JS/TS/Go/Rust regexes) so the model orients before search/read; sends paths and symbol names only
+  - `verify` tool and auto-verify loop: after a successful replace, write_file or delegated edit, the harness runs the project's checks (QWM_VERIFY_CMD, `[tool.qwm].verify`, package.json test/lint, pytest anywhere in the tree, cargo, go, make, ruff), feeds failures back and keeps the edit unverified until a check passes; also runs before round-cap summaries and on DSML-loop stops; success ends the turn with a verification note
+  - repo_map uses `-c core.fsmonitor=false` plus isolated git config env and never falls back to an unfiltered walk when git returns an empty file list
+  - selftests for repo map bounds/skips, verify detection precedence and tool execution, and the auto-verify pass/fail/off paths
+changed
+  - `prompt/tools` now asks the model to map before exploring, plan multi-step work, verify after edits and never claim success without a passing check
+  - README, .env.example and provided repo pyproject document QWM_VERIFY_CMD, QWM_AUTO_VERIFY, QWM_AUTO_VERIFY_TRIES and `[tool.qwm].verify`
+
 0.3.8 - 2026-12-29
 ------------------
 added
