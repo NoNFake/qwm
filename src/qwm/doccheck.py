@@ -90,6 +90,9 @@ def check_docs(root=None) -> list[str]:
     else:
         start = changelog.find("Unreleased")
         if start < 0:
+            first_version = _VERSION_LINE_RE.search(changelog)
+            start = first_version.start() + 1 if first_version else -1
+        if start < 0:
             items.append("CHANGELOG: Unreleased")
         else:
             section = changelog[start:]
