@@ -4224,6 +4224,14 @@ def _tap_story_9() -> None:
             )
         missing = doccheck.check_docs(root)
         assert missing == [], missing
+        (root / "CHANGELOG").write_text(
+            "Changelog\n=========\n\n0.3.9 - 2026-12-30\n------------------\nadded\n"
+            "  - rate_limit_rps max_requests allow_active http finding report bench\n\n"
+            "0.3.8 - 2026-12-29\n------------------\n",
+            encoding="utf-8",
+        )
+        missing = doccheck.check_docs(root)
+        assert missing == [], missing
         env_file = root / ".env.example"
         env_text = env_file.read_text(encoding="utf-8")
         env_file.write_text(env_text.replace("QWM_HTTP_MAX_BYTES", "QWM_HTTP_OTHER"), encoding="utf-8")
