@@ -1,8 +1,8 @@
 Changelog
 =========
 
-Unreleased
-----------
+0.3.9 - 2026-12-30
+------------------
 added
   - Web/API pentest cycle (stage 1 MVP): engagement brief HTTP limits (`rate_limit_rps` default 2, `max_requests` default 500, `allow_active` default false), the `http` tool (pre-network and per-redirect-hop scope/window/active/rate/budget gate, owner-only SHA-256 evidence with manifest, named session role jars, `${VAR}` secret references, redaction, timeout/byte caps, replay), the `finding` tool (stable F-NNN IDs, fingerprint dedupe, statuses, replay-backed confirmation gate rejecting 5xx/reflection-only/timeout/missing-header decoys), the `report` tool / `/report` / `qwm --report` (Markdown + deterministic JSON, no secrets), and `bench` fixture server + benchmark runner with recorded Juice Shop/DVWA/crAPI baseline validation
   - `repo_map` tool: bounded, read-only map of files, key configs, tests and top-level symbols (Python AST, JS/TS/Go/Rust regexes) so the model orients before search/read; sends paths and symbol names only
